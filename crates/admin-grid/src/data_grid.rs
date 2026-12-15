@@ -47,7 +47,11 @@ pub fn virtual_data_grid<T: AdminResource>(
 ) -> impl IntoView {
     let (scroll_top, set_scroll_top) = signal(0.0f64);
     let columns = T::columns();
-    let col_span = columns.len() + 2;
+    let col_span = columns.len() + 3;
+    let detail_span = col_span - 1;
+    // Which row is expanded inline. One at a time keeps the window height
+    // predictable for the virtualizer.
+    let expanded = RwSignal::new(Option::<RecordId>::None);
 
     // Density is a real layout change: the virtualizer is re-measured with the
     // new row height, so row counts per window stay correct.
@@ -180,6 +184,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                 <table class="w-full border-collapse text-left text-sm">
                     <thead class="sticky top-0 z-20 select-none border-b border-zinc-200 bg-zinc-50 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
                         <tr>
+                            <th class="w-6 p-1 text-center"></th>
                             <th class="w-10 p-3 text-center">
                                 <Checkbox
                                     checked=crate::selection::all_selected(data, selection)
@@ -303,12 +308,37 @@ pub fn virtual_data_grid<T: AdminResource>(
                                         let id_for_cell = id.clone();
                                         let row_for_edit = row.clone();
                                         let row_for_cells = row.clone();
+                                        let id_for_expand = id.clone();
+                                        let row_for_detail = row.clone();
+                                        let is_expanded = Memo::new({
+                                            let id = id_for_expand.clone();
+                                            move |_| expanded.with(|current| current.as_ref() == Some(&id))
+                                        });
 
                                         view! {
                                             <tr
                                                 style=move || format!("height: {:.0}px;", effective_row_height.get())
                                                 class="group transition-colors hover:bg-zinc-50/80 dark:hover:bg-zinc-900/50"
                                             >
+                                                <td class="p-1 text-center">
+                                                    <button
+                                                        type="button"
+                                                        class="cursor-pointer text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                                                        title="Show every field"
+                                                        on:click=move |_| {
+                                                            let id = id_for_expand.clone();
+                                                            expanded.update(|current| {
+                                                                if current.as_ref() == Some(&id) {
+                                                                    *current = None;
+                                                                } else {
+                                                                    *current = Some(id);
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        {move || if is_expanded.get() { "▾" } else { "▸" }}
+                                                    </button>
+                                                </td>
                                                 <td class="px-3 text-center">
                                                     <Checkbox
                                                         checked=crate::selection::row_selected(selection, id_for_check.clone())
@@ -456,6 +486,44 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                     </Button>
                                                 </td>
                                             </tr>
+
+                                            {move || {
+                                                let detail = row_for_detail.clone();
+                                                is_expanded.get().then(|| {
+                                                    let fields = T::columns()
+                                                        .into_iter()
+                                                        .map(|column| {
+                                                            let value = detail.field_value(column.key);
+                                                            view! {
+                                                                <div class="min-w-0">
+                                                                    <dt class="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                                                                        {column.label}
+                                                                    </dt>
+                                                                    <dd class="truncate font-mono text-xs text-zinc-700 dark:text-zinc-200">
+                                                                        {if value.is_empty() { "—".to_string() } else { value }}
+                                                                    </dd>
+                                                                </div>
+                                                            }
+                                                        })
+                                                        .collect_view();
+                                                    view! {
+                                                        <tr class="bg-zinc-50/70 dark:bg-zinc-900/40">
+                                                            <td></td>
+                                                            <td colspan=detail_span class="px-3 py-3">
+                                                                <div class="mb-2 flex items-center gap-2 text-[11px] text-zinc-500">
+                                                                    <span class="font-semibold uppercase tracking-wide">"Record"</span>
+                                                                    <span class="font-mono">{detail.record_id().to_string()}</span>
+                                                                    <span>"·"</span>
+                                                                    <span>{T::RESOURCE_LABEL}</span>
+                                                                </div>
+                                                                <dl class="grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+                                                                    {fields}
+                                                                </dl>
+                                                            </td>
+                                                        </tr>
+                                                    }
+                                                })
+                                            }}
                                         }
                                     })
                                     .collect_view()
@@ -479,6 +547,7 @@ pub fn virtual_data_grid<T: AdminResource>(
 
                     <tfoot class="sticky bottom-0 z-20 border-t border-zinc-200 bg-zinc-50/95 text-xs font-medium text-zinc-600 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-300">
                         <tr>
+                            <td></td>
                             <td class="px-3 py-2"></td>
                             {columns
                                 .iter()

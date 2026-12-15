@@ -1,6 +1,7 @@
 //! Reactive controllers, hooks and the turnkey resource page.
 
 pub mod auth_context;
+pub mod calendar_view;
 pub mod keyboard;
 pub mod realtime;
 pub mod resource_page;

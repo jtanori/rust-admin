@@ -9,6 +9,7 @@
 //! * `field:>1000`       → numeric greater-than
 //! * `field:<1000`       → numeric less-than
 //! * `field:~substring`  → case-insensitive contains
+//! * quoted values        → `name:"Ada Lovelace"` keeps spaces in one token
 //! * bare words          → free text across `searchable` columns
 
 use crate::resource::AdminResource;
@@ -36,12 +37,147 @@ pub struct ParsedSmartQuery {
     pub free_text_terms: Vec<String>,
 }
 
+/// Splits a query into `(token, was_quoted)` pairs.
+///
+/// Whitespace separates tokens unless it is inside double quotes; `\"` and
+/// `\\` are accepted inside quotes. An unterminated quote is not an error — the
+/// rest of the input becomes the final token — because a partially typed query
+/// should still filter, not reset the grid.
+fn tokenize(raw: &str) -> Vec<(String, bool)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => {
+                in_quotes = !in_quotes;
+                // A quote only marks the token as quoted if it opens or closes
+                // one; `a"b` still counts as quoted content.
+                quoted = true;
+            }
+            ch if ch.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push((std::mem::take(&mut current), quoted));
+                }
+                quoted = false;
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push((current, quoted));
+    }
+    tokens
+}
+
+/// One point-and-click filter, rendered back into the DSL text.
+///
+/// The visual builder and the query bar share this representation, so a filter
+/// created by clicking is the same token the user could have typed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterExpression {
+    pub field: String,
+    pub op: ComparisonOp,
+    pub value: String,
+}
+
+impl FilterExpression {
+    pub fn new(field: impl Into<String>, op: ComparisonOp, value: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            op,
+            value: value.into(),
+        }
+    }
+
+    /// Renders this filter as one DSL token, quoting the value when it would
+    /// otherwise be split or misread as an operator.
+    pub fn to_dsl(&self) -> String {
+        let (prefix, value) = match self.op {
+            ComparisonOp::Equals => ("", quote_if_needed(&self.value, false)),
+            ComparisonOp::NotEquals => ("-", quote_if_needed(&self.value, false)),
+            ComparisonOp::GreaterThan => (">", quote_if_needed(&self.value, false)),
+            ComparisonOp::LessThan => ("<", quote_if_needed(&self.value, false)),
+            ComparisonOp::Contains => ("~", quote_if_needed(&self.value, true)),
+        };
+        format!("{}:{prefix}{value}", self.field)
+    }
+
+    /// Converts to the predicate the parser would produce, so the builder can
+    /// compare drafts with what is already in the query bar.
+    pub fn to_predicate(&self) -> FieldPredicate {
+        FieldPredicate {
+            field: self.field.to_lowercase(),
+            op: self.op.clone(),
+            value: self.value.clone(),
+        }
+    }
+}
+
+fn quote_if_needed(value: &str, is_contains: bool) -> String {
+    let needs_quotes = value.is_empty()
+        || value.chars().any(char::is_whitespace)
+        || value.starts_with(['-', '>', '<', '~', '"'])
+        || (is_contains && value.starts_with('"'));
+    if needs_quotes {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Appends `expression` to `query`, returning the new query text.
+///
+/// Duplicate predicates are ignored: clicking "Add filter" twice for the same
+/// field/op/value should not create a no-op second token.
+pub fn push_expression(query: &str, expression: &FilterExpression) -> String {
+    let parsed = ParsedSmartQuery::parse(query);
+    if parsed.predicates.contains(&expression.to_predicate()) {
+        return query.to_string();
+    }
+    let token = expression.to_dsl();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        token
+    } else {
+        format!("{trimmed} {token}")
+    }
+}
+
+/// Removes the predicate at `index` from the typed query, keeping free text and
+/// the other predicates intact.
+pub fn remove_predicate_at(query: &str, index: usize) -> String {
+    let parsed = ParsedSmartQuery::parse(query);
+    let mut parts: Vec<String> = parsed.free_text_terms.clone();
+    for (position, predicate) in parsed.predicates.iter().enumerate() {
+        if position == index {
+            continue;
+        }
+        parts.push(FilterExpression::new(
+            predicate.field.clone(),
+            predicate.op.clone(),
+            predicate.value.clone(),
+        )
+        .to_dsl());
+    }
+    parts.join(" ")
+}
+
 impl ParsedSmartQuery {
     pub fn parse(raw_query: &str) -> Self {
         let mut predicates = Vec::new();
         let mut free_text_terms = Vec::new();
 
-        for token in raw_query.split_whitespace() {
+        for (token, quoted) in tokenize(raw_query) {
             let Some((raw_field, raw_val)) = token.split_once(':') else {
                 free_text_terms.push(token.to_lowercase());
                 continue;
@@ -65,6 +201,9 @@ impl ParsedSmartQuery {
                 (ComparisonOp::LessThan, rest.to_string())
             } else if let Some(rest) = raw_val.strip_prefix('~') {
                 (ComparisonOp::Contains, rest.to_string())
+            } else if quoted {
+                // A quoted value is literal: `_` stays an underscore.
+                (ComparisonOp::Equals, raw_val.to_string())
             } else {
                 (ComparisonOp::Equals, raw_val.replace('_', " "))
             };
@@ -302,6 +441,73 @@ mod tests {
         assert!(q.matches(&deal(1, "Annual Renewal", "Active", 1.0)));
         assert!(!q.matches(&deal(2, "Annual Renewal", "Lost", 1.0)));
         assert!(!q.matches(&deal(3, "New Logo", "Active", 1.0)));
+    }
+
+
+    #[test]
+    fn quoted_values_keep_their_spaces() {
+        let q = ParsedSmartQuery::parse("name:\"Ada Lovelace\" status:Active");
+        assert_eq!(q.predicates.len(), 2);
+        assert_eq!(q.predicates[0].field, "name");
+        assert_eq!(q.predicates[0].value, "Ada Lovelace");
+        assert_eq!(q.predicates[1].value, "Active");
+        assert!(q.free_text_terms.is_empty());
+    }
+
+    #[test]
+    fn quoted_values_are_literal_underscores_and_all_operators() {
+        let q = ParsedSmartQuery::parse("sku:\"AB_12\" -status:\"On Hold\" amount:>5000 name:~\"Annual Renewal\"");
+        assert_eq!(q.predicates[0].value, "AB_12");
+        assert_eq!(q.predicates[1].op, ComparisonOp::NotEquals);
+        assert_eq!(q.predicates[1].value, "On Hold");
+        assert_eq!(q.predicates[2].op, ComparisonOp::GreaterThan);
+        assert_eq!(q.predicates[3].op, ComparisonOp::Contains);
+        assert_eq!(q.predicates[3].value, "Annual Renewal");
+    }
+
+    #[test]
+    fn unquoted_underscores_become_spaces() {
+        let q = ParsedSmartQuery::parse("status:On_Hold");
+        assert_eq!(q.predicates[0].value, "On Hold");
+    }
+
+    #[test]
+    fn builder_output_round_trips_through_the_parser() {
+        let cases = vec![
+            FilterExpression::new("status", ComparisonOp::Equals, "Active"),
+            FilterExpression::new("amount", ComparisonOp::GreaterThan, "5000"),
+            FilterExpression::new("status", ComparisonOp::NotEquals, "On Hold"),
+            FilterExpression::new("name", ComparisonOp::Contains, "Annual Renewal"),
+            FilterExpression::new("sku", ComparisonOp::Equals, "AB_12"),
+        ];
+        for expression in cases {
+            let dsl = expression.to_dsl();
+            let parsed = ParsedSmartQuery::parse(&dsl);
+            assert_eq!(parsed.predicates.len(), 1, "{dsl}");
+            assert_eq!(parsed.predicates[0], expression.to_predicate(), "{dsl}");
+        }
+    }
+
+    #[test]
+    fn push_and_remove_filters_preserve_free_text() {
+        let query = push_expression("acme", &FilterExpression::new("status", ComparisonOp::Equals, "Active"));
+        assert_eq!(query, "acme status:Active");
+        // Adding the same filter twice is a no-op.
+        let again = push_expression(&query, &FilterExpression::new("status", ComparisonOp::Equals, "Active"));
+        assert_eq!(again, query);
+
+        let with_two = push_expression(&query, &FilterExpression::new("amount", ComparisonOp::GreaterThan, "1000"));
+        let removed_first = remove_predicate_at(&with_two, 0);
+        assert_eq!(removed_first, "acme amount:>1000");
+        let removed_second = remove_predicate_at(&with_two, 1);
+        assert_eq!(removed_second, "acme status:Active");
+    }
+
+    #[test]
+    fn quotes_and_backslashes_survive_the_round_trip() {
+        let expression = FilterExpression::new("note", ComparisonOp::Equals, "say \"hi\" \\ bye");
+        let parsed = ParsedSmartQuery::parse(&expression.to_dsl());
+        assert_eq!(parsed.predicates[0].value, "say \"hi\" \\ bye");
     }
 
     #[test]
