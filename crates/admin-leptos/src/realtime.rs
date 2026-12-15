@@ -233,6 +233,7 @@ impl LiveFeed {
         };
         let ticket = control.advance();
         let _ = self.connected.try_set(false);
+        let _ = self.latest.try_set(None);
 
         let url = format!("{}/events/live-stream", base_url.trim_end_matches('/'));
         let latest = self.latest;
