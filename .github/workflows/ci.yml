@@ -7,6 +7,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # mdbook 0.5.4 is what the sandbox gets from the sandbox-vendor branch.
+  MDBOOK_VERSION: 0.5.4
 
 jobs:
   native:
@@ -64,3 +66,18 @@ jobs:
       - name: Build
         working-directory: examples/crm-demo
         run: trunk build --release
+
+  docs:
+    name: mdbook build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mdbook
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@${{ env.MDBOOK_VERSION }}
+          fallback: none
+
+      - name: Build the book
+        run: mdbook build docs
