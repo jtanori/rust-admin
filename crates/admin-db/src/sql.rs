@@ -186,6 +186,50 @@ macro_rules! sql_driver_ops {
                     .map_err(map_err)
             }
 
+            /// Reads one row of `resource` by id.
+            pub async fn get_record(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+            ) -> Result<Option<(String, String, Option<String>)>, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "SELECT id, payload, deleted_at FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder
+                    .build_query_as::<(String, String, Option<String>)>()
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            /// Compare-and-swap write: replaces the row only while its
+            /// payload still equals `expected`, so a reader that merges a
+            /// snapshot cannot clobber a concurrent commit.
+            pub async fn update_if_payload_unchanged(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+                payload: &str,
+                deleted_at: Option<&str>,
+                expected: &str,
+            ) -> Result<bool, DataError> {
+                let mut builder = QueryBuilder::<$db>::new("UPDATE admin_records SET payload = ");
+                builder.push_bind(payload.to_string());
+                builder.push(", deleted_at = ");
+                builder.push_bind(deleted_at.map(str::to_string));
+                builder.push(" WHERE resource = ");
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder.push(" AND payload = ");
+                builder.push_bind(expected.to_string());
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected() > 0)
+            }
+
             pub async fn get_payload(
                 pool: &Pool,
                 resource: &str,
@@ -416,24 +460,59 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
             .iter()
             .map(|(id, payload, _)| (id.as_str(), payload.as_str()))
             .collect();
-        for (id, stored, deleted_at) in existing {
+        for (id, mut stored, mut deleted_at) in existing {
             let Some(seed_payload) = seed_by_id.get(id.as_str()) else {
                 continue;
             };
-            let Some(merged) = merge_missing_keys(&stored, seed_payload)? else {
-                continue;
-            };
-            let updated = match &self.pool {
-                SqlPool::Sqlite(pool) => {
-                    sqlite_ops::update(pool, self.resource, &id, &merged, deleted_at.as_deref())
+            // Conditional write: if a concurrent pool commits between our
+            // read and this update, the CAS fails — refetch and merge
+            // against the newer snapshot instead of clobbering it.
+            for _ in 0..3 {
+                let Some(merged) = merge_missing_keys(&stored, seed_payload)? else {
+                    break;
+                };
+                let applied = match &self.pool {
+                    SqlPool::Sqlite(pool) => {
+                        sqlite_ops::update_if_payload_unchanged(
+                            pool,
+                            self.resource,
+                            &id,
+                            &merged,
+                            deleted_at.as_deref(),
+                            &stored,
+                        )
                         .await?
-                }
-                SqlPool::Postgres(pool) => {
-                    postgres_ops::update(pool, self.resource, &id, &merged, deleted_at.as_deref())
+                    }
+                    SqlPool::Postgres(pool) => {
+                        postgres_ops::update_if_payload_unchanged(
+                            pool,
+                            self.resource,
+                            &id,
+                            &merged,
+                            deleted_at.as_deref(),
+                            &stored,
+                        )
                         .await?
+                    }
+                };
+                if applied {
+                    break;
                 }
-            };
-            let _ = updated;
+                let fresh = match &self.pool {
+                    SqlPool::Sqlite(pool) => {
+                        sqlite_ops::get_record(pool, self.resource, &id).await?
+                    }
+                    SqlPool::Postgres(pool) => {
+                        postgres_ops::get_record(pool, self.resource, &id).await?
+                    }
+                };
+                let Some((_, fresh_payload, fresh_deleted_at)) = fresh else {
+                    // Row deleted concurrently — nothing left to backfill.
+                    break;
+                };
+                stored = fresh_payload;
+                deleted_at = fresh_deleted_at;
+            }
         }
         Ok(())
     }

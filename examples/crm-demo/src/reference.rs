@@ -22,6 +22,7 @@ use admin_query::QueryClient;
 use crm_shared::{Customer, Order};
 use leptos::prelude::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Fetch state of one reference page, keyed by `target=parent_value`.
@@ -30,7 +31,16 @@ use std::sync::Arc;
 /// against the current values marks the entry stale and forces a refetch.
 #[derive(Clone)]
 pub enum ReferenceState<T> {
-    Loading,
+    Loading {
+        /// Identity of the in-flight request: completions from a request a
+        /// newer one replaced are dropped instead of overwriting it.
+        token: u64,
+        /// Stamps captured when the request started — an invalidation that
+        /// arrives while it is in flight supersedes it with a fresh one.
+        revision: u64,
+        resource_rev: u64,
+        epoch: u64,
+    },
     /// The children plus the pre-pagination `total` reported by the provider.
     Ready {
         rows: Arc<Vec<T>>,
@@ -79,12 +89,16 @@ where
     let columns = T::columns();
     let cache_key = format!("{target}={parent_value}");
     let (retry, set_retry) = signal(0u64);
+    // Identifies in-flight requests so a superseded completion cannot
+    // overwrite its replacement.
+    let request_seq = Arc::new(AtomicU64::new(0));
 
     // One fetch per key, revalidated whenever the data behind it changes.
     // The effect re-runs on scroll rebuilds and view remounts, but a fresh
-    // entry (or an in-flight Loading) short-circuits — requests stay at one
-    // per key. Stale entries are detected by comparing the stamps the entry
-    // was fetched with against the live values.
+    // entry — or an in-flight one whose stamps still match — short-circuits,
+    // so requests stay at one per key. Stale entries are detected by
+    // comparing the stamps the entry was fetched with against the live
+    // values; a changed stamp even supersedes a still-running request.
     let key_for_effect = cache_key.clone();
     Effect::new(move |_| {
         let _attempt = retry.get();
@@ -102,11 +116,18 @@ where
         let cached = cache.with(|map| map.get(&key_for_effect).cloned());
         let needs_fetch = match cached {
             None => true,
-            // In-flight: its completion re-triggers this effect through the
-            // cache signal if the stamps it carries are already outdated.
-            Some(ReferenceState::Loading) => false,
+            // Any entry — including an in-flight one — only short-circuits
+            // while its stamps still match. An invalidation (reconnect,
+            // mutation, lag) that arrives mid-flight supersedes the request
+            // so a stalled one cannot pin the panel on Loading forever.
             Some(
-                ReferenceState::Ready {
+                ReferenceState::Loading {
+                    revision: cached_rev,
+                    resource_rev: cached_resource_rev,
+                    epoch: cached_epoch,
+                    ..
+                }
+                | ReferenceState::Ready {
                     revision: cached_rev,
                     resource_rev: cached_resource_rev,
                     epoch: cached_epoch,
@@ -127,8 +148,17 @@ where
         if !needs_fetch {
             return;
         }
+        let token = request_seq.fetch_add(1, Ordering::SeqCst) + 1;
         cache.update(|map| {
-            map.insert(key_for_effect.clone(), ReferenceState::Loading);
+            map.insert(
+                key_for_effect.clone(),
+                ReferenceState::Loading {
+                    token,
+                    revision,
+                    resource_rev,
+                    epoch,
+                },
+            );
         });
 
         let provider = provider.clone();
@@ -139,6 +169,17 @@ where
             let outcome = provider
                 .get_many_reference::<T>(reference, target, &RecordId::String(parent), params)
                 .await;
+            // A newer request owns this key if ours was superseded — drop
+            // the completion instead of overwriting the replacement.
+            let is_current = cache.with(|map| {
+                matches!(
+                    map.get(&key),
+                    Some(ReferenceState::Loading { token: live, .. }) if *live == token
+                )
+            });
+            if !is_current {
+                return;
+            }
             // If the backing store switched mid-fetch, do not publish rows
             // from an ambiguous store: drop the entry and retry cleanly.
             if provider.source_epoch() != epoch {
@@ -189,7 +230,7 @@ where
             {move || {
                 let state = cache.with(|map| map.get(&key_for_body).cloned());
                 match state {
-                    None | Some(ReferenceState::Loading) => view! {
+                    None | Some(ReferenceState::Loading { .. }) => view! {
                         <div class="rounded-md border border-dashed border-zinc-300 px-3 py-4 text-center text-xs text-zinc-400 dark:border-zinc-700">
                             <span class="animate-pulse">
                                 {"Loading ".to_string() + reference + "…"}
