@@ -167,14 +167,23 @@ pub fn App() -> impl IntoView {
     // Live deltas bump the affected resource's revision app-wide, so caches
     // derived from other pages (reference sub-tables under an expanded row)
     // revalidate too — a mounted resource page only ever sees deltas for its
-    // own resource.
+    // own resource. Reconnecting invalidates everything: the server does not
+    // replay deltas missed while the stream was down.
     let query_client_for_deltas = query_client.clone();
     let live_feed_for_deltas = live_feed;
-    Effect::new(move |_| {
-        let _ = live_feed_for_deltas.seq.get();
-        if let Some(delta) = live_feed_for_deltas.latest.get_untracked() {
-            query_client_for_deltas.bump_resource(&delta.resource);
+    Effect::new(move |prev: Option<(u64, bool)>| {
+        let seq = live_feed_for_deltas.seq.get();
+        let connected = live_feed_for_deltas.connected.get();
+        let prior = prev.unwrap_or((seq, connected));
+        if seq != prior.0 {
+            if let Some(delta) = live_feed_for_deltas.latest.get_untracked() {
+                query_client_for_deltas.bump_resource(&delta.resource);
+            }
         }
+        if !prior.1 && connected {
+            query_client_for_deltas.invalidate_all();
+        }
+        (seq, connected)
     });
 
     // ---- Contexts ---------------------------------------------------------
