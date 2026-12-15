@@ -16,7 +16,9 @@ or CI (reachable) it prints "normal environment detected" and exits 0 without
 changing anything — there, use `rustup` + `cargo` as usual. Override with
 `--restricted` / `--no-restricted` or `RUST_ADMIN_RESTRICTED=1|0`. The host-side
 `scripts/provision_sandbox_vendor.sh` has the inverse guard (refuses to run in
-the sandbox unless `FORCE=1`).
+the sandbox unless `FORCE=1`); on `main`, `.github/workflows/sandbox-vendor.yml`
+runs it in CI to keep the `sandbox-vendor` branch current (push to `main` /
+`workflow_dispatch`).
 
 Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolchain.md`](docs/src/recipes/agent-sandbox-toolchain.md).
 
@@ -42,7 +44,7 @@ Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolc
 | Dep-free Cargo project: `cargo new/build/test/clippy`, `rustc file.rs` | ✅ native and `--target wasm32-unknown-unknown` |
 | `cargo metadata --no-deps --offline` | ✅ |
 | `cargo check/test/clippy --workspace` | ⚠️ works **only if** the repo has a `sandbox-vendor` branch (see below). Otherwise ❌: `Cargo.lock` needs 336 crates from crates.io → `SSL connect error`. |
-| `trunk build` / `trunk serve` | ⚠️ works only with the `sandbox-vendor` branch (`bin.tar.gz` supplies `trunk`); otherwise ❌ — trunk is not installable (crates.io + GitHub releases blocked) |
+| `trunk build` / `trunk serve` | ⚠️ works only with the `sandbox-vendor` branch (`bin.tar.gz` supplies `trunk`, `wasm-bindgen`, `wasm-bindgen-test-runner`, `mdbook`, `cargo-nextest`; the `sandbox-vendor` workflow on `main` publishes it); otherwise ❌ — trunk is not installable (crates.io + GitHub releases blocked) |
 | `scripts/verify.sh` (the acceptance gate) | ❌/⚠️ cannot run end-to-end without vendored sources; CI (`.github/workflows/ci.yml`) runs it on `ubuntu-latest` |
 
 ### Vendored crates and prebuilt tools (optional `sandbox-vendor` branch)
@@ -58,12 +60,22 @@ If `origin/sandbox-vendor` exists, `scripts/bootstrap_rust_npm.sh` (run it with
   --offline` work.
 * `bin.tar.gz` → `$PREFIX/bin` (next to `rustc`): prebuilt `trunk`,
   `wasm-bindgen` (must equal the crate version in `Cargo.lock`, 0.2.130),
-  `mdbook`, `cargo-nextest`. Then `trunk build`, `mdbook build` work.
+  `wasm-bindgen-test-runner` (same release), `mdbook`, `cargo-nextest`. Then
+  `trunk build`, `cargo nextest`, `mdbook build` work.
+* `Cargo.lock.sha256` is compared with the local lock; a mismatch prints a
+  warning (the branch is stale — artifacts were built for another lockfile).
 
-Created **outside** the sandbox by `scripts/provision_sandbox_vendor.sh` (on a
-host with open network). If the branch is missing the script says so and nothing
+The branch is produced **outside** the sandbox by
+`scripts/provision_sandbox_vendor.sh` (host with open network) — and on `main`
+automatically by `.github/workflows/sandbox-vendor.yml` (push to `main` that
+touches `Cargo.lock` / the scripts, or manual `workflow_dispatch`). The
+workflow installs the pinned tools with `taiki-e/install-action@v2`, runs the
+provisioner with `SKIP_IF_UNCHANGED=1`/`REQUIRE_BINS=1`, then re-installs the
+published branch in a simulated sandbox and runs `cargo check --workspace
+--offline --locked`. If the branch is missing the bootstrap says so and nothing
 else changes. Note: vendoring is pinned to `Cargo.lock` — if you edit
-dependencies, the pairing is invalid and you are back to needing CI. Full
+dependencies, the pairing is invalid and you are back to needing CI (or a
+`workflow_dispatch` of `sandbox-vendor` once the change is on `main`). Full
 protocol and caveats: `docs/src/recipes/agent-sandbox-toolchain.md` §2.9.
 
 **Do not claim a check passed if it couldn't run.** If you changed code that
