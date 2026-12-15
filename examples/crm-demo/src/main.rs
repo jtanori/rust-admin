@@ -12,12 +12,13 @@ use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
 use admin_ui::{
     apply_preferences, load_preferences, settings_panel, setup_wizard, toggle_dark_mode,
-    AdminClient, AppShell, AuditDrawer, CommandItem, CommandPalette, LoginScreen,
-    SessionAuthScreen, SessionUser, ToastController, Toaster,
+    AdminClient, AppShell, AuditDrawer, CommandItem, CommandPalette, LoginScreen, NotFoundState,
+    OfflineBanner, SessionAuthScreen, SessionUser, ToastController, Toaster,
 };
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
 use crm_shared::*;
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -107,7 +108,12 @@ pub fn App() -> impl IntoView {
         .with_role_signal(auth.role)
         .with_credentials_signal(include_credentials);
 
-    let resilient = Arc::new(ResilientDataProvider::new(remote, local));
+    let cache_for_state_change = query_client.clone();
+    let resilient = Arc::new(
+        ResilientDataProvider::new(remote, local).with_on_state_change(move |_| {
+            cache_for_state_change.invalidate_all();
+        }),
+    );
     let live = resilient.live();
     let provider: SharedProvider = resilient.clone();
 
@@ -309,15 +315,59 @@ pub fn App() -> impl IntoView {
 
     let on_jump = Callback::new(move |resource: String| navigate.run(resource));
 
+    let (reconnecting, set_reconnecting) = signal(false);
+    let (probe_generation, set_probe_generation) = signal(0u64);
+    let resilient_for_retry = resilient.clone();
+
     let retry_backend = Callback::new(move |_| {
-        resilient.retry_remote();
-        for resource in ["customers", "products", "orders", "categories"] {
-            cache_for_retry.invalidate_resource(resource);
+        if reconnecting.get_untracked() {
+            return;
         }
-        toaster.info(
-            "Reconnecting to Axum…",
-            "The next query, search or refresh will hit the REST backend.",
-        );
+        let token = probe_generation.get_untracked().wrapping_add(1);
+        set_probe_generation.set(token);
+        set_reconnecting.set(true);
+
+        let resilient = resilient_for_retry.clone();
+        let cache = cache_for_retry.clone();
+
+        // Bound the probe so a stalled `/api/health` request cannot leave the
+        // retry buttons disabled indefinitely.
+        leptos::task::spawn_local(async move {
+            TimeoutFuture::new(5_000).await;
+            if probe_generation.get_untracked() == token && reconnecting.get_untracked() {
+                set_probe_generation.set(token.wrapping_add(1));
+                set_reconnecting.set(false);
+                toaster.error(
+                    "Reconnect timed out",
+                    "The backend did not respond within 5 seconds.",
+                );
+            }
+        });
+
+        leptos::task::spawn_local(async move {
+            let result = AdminClient::new(API_BASE).health().await;
+            if probe_generation.get_untracked() != token {
+                return;
+            }
+            set_probe_generation.set(token.wrapping_add(1));
+            match result {
+                Ok(_) => {
+                    let was_live = resilient.live().get_untracked();
+                    resilient.retry_remote();
+                    if was_live {
+                        cache.invalidate_all();
+                    }
+                    toaster.success(
+                        "Reconnected to Axum",
+                        "Live REST queries resumed and open views are refreshing.",
+                    );
+                }
+                Err(error) => {
+                    toaster.error("Backend still unreachable", error.to_string());
+                }
+            }
+            set_reconnecting.set(false);
+        });
     });
 
     view! {
@@ -462,10 +512,11 @@ pub fn App() -> impl IntoView {
                         <div class="flex items-center gap-4">
                             <button
                                 type="button"
-                                class="cursor-pointer rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                                class="cursor-pointer rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                                disabled=move || reconnecting.get()
                                 on:click=move |_| retry_backend.run(())
                             >
-                                "Reconnect"
+                                {move || if reconnecting.get() { "Reconnecting…" } else { "Reconnect" }}
                             </button>
                             <label class="flex cursor-pointer select-none items-center gap-2">
                                 <input
@@ -489,11 +540,19 @@ pub fn App() -> impl IntoView {
                         </div>
                     </div>
 
+                    <OfflineBanner
+                        offline=Signal::derive(move || !live.get())
+                        message="Axum REST backend unreachable — serving the in-memory fallback."
+                        on_retry=retry_backend
+                        retrying=Signal::derive(move || reconnecting.get())
+                    />
+
                     {move || match active_resource.get().as_str() {
                         "dashboard" => view! {
                             <DashboardOverview on_jump_resource=on_jump />
                         }
                         .into_any(),
+                        "customers" => view! { <CustomerPage /> }.into_any(),
                         "products" => view! { <ProductPage /> }.into_any(),
                         "orders" => view! { <OrderPage /> }.into_any(),
                         "categories" => view! { <CategoryPage /> }.into_any(),
@@ -513,7 +572,14 @@ pub fn App() -> impl IntoView {
                         }
                         .into_any(),
                         // <admin:routes>
-                        _ => view! { <CustomerPage /> }.into_any(),
+                        _ => view! {
+                            <NotFoundState
+                                path_or_id=Signal::derive(move || active_resource.get())
+                                on_go_home=Callback::new(move |_| navigate.run("dashboard".into()))
+                                on_open_commands=Callback::new(move |_| cmd_open.set(true))
+                            />
+                        }
+                        .into_any(),
                     }}
                 </AppShell>
 

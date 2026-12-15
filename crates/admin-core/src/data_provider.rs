@@ -119,6 +119,13 @@ pub trait DataProvider: 'static {
         self.get_list_raw(resource, params).await
     }
 
+    /// Monotonic identifier of the active backing store or session (for
+    /// example, bumped whenever a resilient provider switches between remote
+    /// HTTP and an in-memory fallback). Single-store providers return `0`.
+    fn source_epoch(&self) -> u64 {
+        0
+    }
+
     /// Atomic bulk delete. The default implementation loops `delete`.
     async fn delete_many(
         &self,
@@ -129,6 +136,24 @@ pub trait DataProvider: 'static {
             self.delete(resource, id).await?;
         }
         Ok(req.ids.len())
+    }
+
+    /// Like [`Self::delete_many`], but rejects the request if the active
+    /// backing store no longer matches `expected_epoch`. Multi-store providers
+    /// must also refuse to silently fail over to a different store when the
+    /// expected store becomes unreachable.
+    async fn delete_many_in_epoch(
+        &self,
+        resource: &str,
+        req: &BatchDeleteRequest,
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        if self.source_epoch() != expected_epoch {
+            return Err(DataError::Custom(
+                "The active data source changed before the bulk delete ran.".to_string(),
+            ));
+        }
+        self.delete_many(resource, req).await
     }
 
     /// Atomic bulk field update. Overridden by REST/HTTP providers.
@@ -285,12 +310,27 @@ impl<P: DataProvider + ?Sized> DataProvider for std::rc::Rc<P> {
             .await
     }
 
+    fn source_epoch(&self) -> u64 {
+        (**self).source_epoch()
+    }
+
     async fn delete_many(
         &self,
         resource: &str,
         req: &BatchDeleteRequest,
     ) -> Result<usize, DataError> {
         (**self).delete_many(resource, req).await
+    }
+
+    async fn delete_many_in_epoch(
+        &self,
+        resource: &str,
+        req: &BatchDeleteRequest,
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        (**self)
+            .delete_many_in_epoch(resource, req, expected_epoch)
+            .await
     }
 
     async fn update_many(
@@ -361,12 +401,27 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
             .await
     }
 
+    fn source_epoch(&self) -> u64 {
+        (**self).source_epoch()
+    }
+
     async fn delete_many(
         &self,
         resource: &str,
         req: &BatchDeleteRequest,
     ) -> Result<usize, DataError> {
         (**self).delete_many(resource, req).await
+    }
+
+    async fn delete_many_in_epoch(
+        &self,
+        resource: &str,
+        req: &BatchDeleteRequest,
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        (**self)
+            .delete_many_in_epoch(resource, req, expected_epoch)
+            .await
     }
 
     async fn update_many(

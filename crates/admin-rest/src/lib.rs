@@ -4,6 +4,8 @@ use admin_core::*;
 use async_trait::async_trait;
 use gloo_net::http::{Request, RequestBuilder};
 use leptos::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use web_sys::RequestCredentials;
 
 #[derive(Clone)]
@@ -315,6 +317,8 @@ impl DataProvider for RestDataProvider {
     }
 }
 
+type StateChangeHook = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// Tries the real backend first and transparently falls back to an in-memory
 /// provider when the network is unavailable.
 #[derive(Clone)]
@@ -322,6 +326,8 @@ pub struct ResilientDataProvider {
     remote: RestDataProvider,
     local: SharedProvider,
     live: RwSignal<bool>,
+    epoch: Arc<AtomicU64>,
+    on_state_change: Option<StateChangeHook>,
 }
 
 impl ResilientDataProvider {
@@ -330,7 +336,17 @@ impl ResilientDataProvider {
             remote,
             local,
             live: RwSignal::new(true),
+            epoch: Arc::new(AtomicU64::new(0)),
+            on_state_change: None,
         }
+    }
+
+    /// Registers a synchronous hook invoked with the new `live` state whenever
+    /// the provider switches between the remote backend and the local fallback
+    /// (after [`DataProvider::source_epoch`] and [`Self::live`] are updated).
+    pub fn with_on_state_change(mut self, hook: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        self.on_state_change = Some(Arc::new(hook));
+        self
     }
 
     /// `true` while HTTP requests are succeeding.
@@ -339,16 +355,37 @@ impl ResilientDataProvider {
     }
 
     pub fn retry_remote(&self) {
-        self.live.set(true);
+        self.set_live(true);
     }
 
     pub fn remote(&self) -> &RestDataProvider {
         &self.remote
     }
 
+    fn snapshot_state(&self) -> (u64, bool) {
+        self.live
+            .with_untracked(|live| (self.epoch.load(Ordering::SeqCst), *live))
+    }
+
+    fn set_live(&self, next: bool) {
+        let mut changed = false;
+        self.live.update(|live| {
+            if *live != next {
+                *live = next;
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+                changed = true;
+            }
+        });
+        if changed {
+            if let Some(hook) = &self.on_state_change {
+                hook(next);
+            }
+        }
+    }
+
     fn go_offline(&self, error: &DataError) {
         if matches!(error, DataError::Network(_)) {
-            self.live.set(false);
+            self.set_live(false);
         }
     }
 }
@@ -360,7 +397,8 @@ impl DataProvider for ResilientDataProvider {
         resource: &str,
         params: GetListParams,
     ) -> Result<GetListResult<serde_json::Value>, DataError> {
-        if !self.live.get_untracked() {
+        let (start_epoch, is_live) = self.snapshot_state();
+        if !is_live {
             return self.local.get_list_raw(resource, params).await;
         }
 
@@ -368,7 +406,9 @@ impl DataProvider for ResilientDataProvider {
             Ok(result) => Ok(result),
             Err(error) => {
                 if matches!(error, DataError::Network(_)) {
-                    self.go_offline(&error);
+                    if self.source_epoch() == start_epoch {
+                        self.go_offline(&error);
+                    }
                     self.local.get_list_raw(resource, params).await
                 } else {
                     Err(error)
@@ -463,6 +503,10 @@ impl DataProvider for ResilientDataProvider {
         }
     }
 
+    fn source_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
     async fn delete_many(
         &self,
         resource: &str,
@@ -476,6 +520,35 @@ impl DataProvider for ResilientDataProvider {
             Err(error @ DataError::Network(_)) => {
                 self.go_offline(&error);
                 self.local.delete_many(resource, req).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn delete_many_in_epoch(
+        &self,
+        resource: &str,
+        req: &BatchDeleteRequest,
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        let (current_epoch, is_live) = self.snapshot_state();
+        if current_epoch != expected_epoch {
+            return Err(DataError::Custom(
+                "The active data source changed before the bulk delete ran.".to_string(),
+            ));
+        }
+        if !is_live {
+            return self.local.delete_many(resource, req).await;
+        }
+        match self.remote.delete_many(resource, req).await {
+            Ok(count) => Ok(count),
+            Err(error @ DataError::Network(_)) => {
+                // Do not silently fail over to `self.local`: the operator
+                // approved deleting remote records, not browser-memory ones.
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
             }
             Err(error) => Err(error),
         }
@@ -497,5 +570,127 @@ impl DataProvider for ResilientDataProvider {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct RecordingLocal {
+        deleted: Mutex<Vec<RecordId>>,
+    }
+
+    #[async_trait(?Send)]
+    impl DataProvider for RecordingLocal {
+        async fn get_list_raw(
+            &self,
+            _resource: &str,
+            _params: GetListParams,
+        ) -> Result<GetListResult<serde_json::Value>, DataError> {
+            Ok(GetListResult {
+                data: Vec::new(),
+                total: 0,
+            })
+        }
+
+        async fn get_one_raw(
+            &self,
+            _resource: &str,
+            id: &RecordId,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::NotFound(id.to_string()))
+        }
+
+        async fn create_raw(
+            &self,
+            _resource: &str,
+            payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Ok(payload)
+        }
+
+        async fn update_raw(
+            &self,
+            _resource: &str,
+            _id: &RecordId,
+            payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Ok(payload)
+        }
+
+        async fn delete(&self, _resource: &str, id: &RecordId) -> Result<(), DataError> {
+            self.deleted.lock().unwrap().push(id.clone());
+            Ok(())
+        }
+    }
+
+    fn poll_ready<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("test future unexpectedly yielded Pending"),
+        }
+    }
+
+    #[test]
+    fn epoch_tracks_transitions_and_guards_delete_many() {
+        let owner = Owner::new();
+        owner.set();
+
+        let local = Arc::new(RecordingLocal::default());
+        let events = Arc::new(Mutex::new(Vec::<(bool, u64)>::new()));
+        let events_hook = events.clone();
+
+        let provider = Arc::new(
+            ResilientDataProvider::new(
+                RestDataProvider::new("http://127.0.0.1:3000/api"),
+                local.clone(),
+            )
+            .with_on_state_change(move |live| {
+                events_hook.lock().unwrap().push((live, u64::from(live)));
+            }),
+        );
+        let shared: SharedProvider = provider.clone();
+
+        assert_eq!(shared.source_epoch(), 0);
+        // Non-network errors must not flip offline or bump the epoch.
+        provider.go_offline(&DataError::Custom("HTTP 500".into()));
+        assert_eq!(shared.source_epoch(), 0);
+        assert!(provider.live().get_untracked());
+
+        // Network failure switches offline once; repeated calls are idempotent.
+        provider.go_offline(&DataError::Network("refused".into()));
+        provider.go_offline(&DataError::Network("refused".into()));
+        assert_eq!(shared.source_epoch(), 1);
+        assert!(!provider.live().get_untracked());
+
+        let req = BatchDeleteRequest::new(vec![RecordId::Number(1)]);
+        // A delete approved under epoch 0 (remote) must not execute on epoch 1 (local).
+        let stale = poll_ready(shared.delete_many_in_epoch("customers", &req, 0));
+        assert!(stale.is_err());
+        assert!(local.deleted.lock().unwrap().is_empty());
+
+        // A delete approved under epoch 1 (local) executes on local.
+        let fresh = poll_ready(shared.delete_many_in_epoch("customers", &req, 1));
+        assert_eq!(fresh.unwrap(), 1);
+        assert_eq!(*local.deleted.lock().unwrap(), vec![RecordId::Number(1)]);
+
+        // Reconnecting bumps the epoch to 2 and fires the hook again.
+        provider.retry_remote();
+        assert_eq!(shared.source_epoch(), 2);
+        assert!(provider.live().get_untracked());
+
+        // A delete approved under epoch 1 (local) must not hit epoch 2 (remote).
+        let stale_reconnect = poll_ready(shared.delete_many_in_epoch("customers", &req, 1));
+        assert!(stale_reconnect.is_err());
+
+        assert_eq!(*events.lock().unwrap(), vec![(false, 0), (true, 1)]);
     }
 }

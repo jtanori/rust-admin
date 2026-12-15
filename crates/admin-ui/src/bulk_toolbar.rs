@@ -12,6 +12,7 @@ pub fn BulkActionToolbar(
     #[prop(into)] select_fields: Vec<SelectFieldMeta>,
     #[prop(into)] can_edit: Signal<bool>,
     #[prop(into)] can_delete: Signal<bool>,
+    #[prop(optional, into)] delete_blocked: Option<Signal<Option<&'static str>>>,
     on_select_all_filtered: Callback<usize>,
     on_clear_selection: Callback<()>,
     on_bulk_update_field: Callback<(String, String)>,
@@ -149,10 +150,21 @@ pub fn BulkActionToolbar(
                         variant=ButtonVariant::Destructive
                         size=ButtonSize::Sm
                         class="!h-7 !bg-rose-600/90 !px-2.5 !text-xs hover:!bg-rose-500"
-                        disabled=move || !can_delete.get()
+                        disabled=move || {
+                            !can_delete.get()
+                                || delete_blocked.and_then(|signal| signal.get()).is_some()
+                        }
                         on_click=Callback::new(move |_| on_bulk_delete.run(()))
                     >
-                        {move || if can_delete.get() { "🗑 Delete Selected" } else { "🔒 Delete (Admin)" }}
+                        {move || {
+                            if !can_delete.get() {
+                                "🔒 Delete (Admin)"
+                            } else {
+                                delete_blocked
+                                    .and_then(|signal| signal.get())
+                                    .unwrap_or("🗑 Delete Selected")
+                            }
+                        }}
                     </Button>
                 </div>
             }.into_any()
