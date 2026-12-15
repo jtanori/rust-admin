@@ -4,8 +4,8 @@
 //! reflection level, and every value is bound as a parameter.
 
 use admin_core::{AdminResource, BatchDeleteRequest, BatchUpdateRequest, RestListQuery, SortOrder};
-use sqlx::database::{Database, HasArguments};
 use sqlx::QueryBuilder;
+
 
 /// Returns the static column key if `candidate` is a real column on `T`.
 pub fn validate_column_identifier<T: AdminResource>(candidate: &str) -> Option<&'static str> {
@@ -176,15 +176,6 @@ pub mod pg {
     };
 }
 
-/// Compile-time assertion that both database backends implement the traits the
-/// builders rely on.
-pub fn assert_backend<DB>()
-where
-    DB: Database,
-    for<'q> <DB as HasArguments<'q>>::Arguments: Default,
-{
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +257,7 @@ mod tests {
             sort_field: Some("title".into()),
             sort_order: Some(SortOrder::Desc),
             search: Some("acme".into()),
+            ..Default::default()
         };
 
         let builder = build_paginated_select_sql::<Invoice>("invoices", &query);

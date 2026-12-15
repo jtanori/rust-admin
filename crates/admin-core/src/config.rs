@@ -1,0 +1,384 @@
+//! Shared configuration contracts: database drivers, connection profiles,
+//! grid density, mutation mode and workspace preferences.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DatabaseDriver {
+    InMemory,
+    PostgreSQL,
+    SQLite,
+    MongoDB,
+    Firestore,
+    SupabasePostgREST,
+}
+
+impl DatabaseDriver {
+    pub const ALL: [DatabaseDriver; 6] = [
+        DatabaseDriver::InMemory,
+        DatabaseDriver::PostgreSQL,
+        DatabaseDriver::SQLite,
+        DatabaseDriver::MongoDB,
+        DatabaseDriver::Firestore,
+        DatabaseDriver::SupabasePostgREST,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::InMemory => "In-Memory (RwLock Vec)",
+            Self::PostgreSQL => "PostgreSQL (SQLx Pool)",
+            Self::SQLite => "SQLite 3 (Embedded)",
+            Self::MongoDB => "MongoDB (BSON Collection)",
+            Self::Firestore => "Google Cloud Firestore",
+            Self::SupabasePostgREST => "Supabase / PostgREST",
+        }
+    }
+
+    pub fn default_uri_placeholder(&self) -> &'static str {
+        match self {
+            Self::InMemory => "memory://local-seed",
+            Self::PostgreSQL => "postgres://admin:secret@localhost:5432/crm_prod",
+            Self::SQLite => "sqlite://./data/rust_admin.db",
+            Self::MongoDB => "mongodb://localhost:27017/crm_prod",
+            Self::Firestore => "firestore://projects/my-gcp-project/databases/(default)",
+            Self::SupabasePostgREST => "https://xyzcompany.supabase.co/rest/v1",
+        }
+    }
+
+    /// Short key used by the settings UI and the connection API.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::InMemory => "memory",
+            Self::PostgreSQL => "postgres",
+            Self::SQLite => "sqlite",
+            Self::MongoDB => "mongodb",
+            Self::Firestore => "firestore",
+            Self::SupabasePostgREST => "supabase",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "memory" | "inmemory" | "in-memory" => Some(Self::InMemory),
+            "postgres" | "postgresql" => Some(Self::PostgreSQL),
+            "sqlite" => Some(Self::SQLite),
+            "mongodb" | "mongo" => Some(Self::MongoDB),
+            "firestore" => Some(Self::Firestore),
+            "supabase" | "supabasepostgrest" | "postgrest" => Some(Self::SupabasePostgREST),
+            _ => None,
+        }
+    }
+
+    /// Checks only that the URI has the right shape for the driver. This is a
+    /// *validation*, not a connection test — use `ConnectionRegistry::test_profile`
+    /// for a real round trip.
+    pub fn uri_scheme_matches(&self, uri: &str) -> bool {
+        let uri = uri.trim();
+        match self {
+            Self::InMemory => uri.starts_with("memory://"),
+            Self::PostgreSQL => uri.starts_with("postgres://") || uri.starts_with("postgresql://"),
+            Self::SQLite => uri.starts_with("sqlite:"),
+            Self::MongoDB => uri.starts_with("mongodb://") || uri.starts_with("mongodb+srv://"),
+            Self::Firestore => uri.starts_with("firestore://"),
+            Self::SupabasePostgREST => uri.starts_with("http://") || uri.starts_with("https://"),
+        }
+    }
+
+    /// Drivers with an implemented storage adapter in `admin-db`.
+    pub fn has_storage_adapter(&self) -> bool {
+        matches!(self, Self::InMemory | Self::SQLite | Self::PostgreSQL)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionStatus {
+    Connected { latency_ms: u64, record_count: u64 },
+    Disconnected,
+    Error(String),
+}
+
+impl ConnectionStatus {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, ConnectionStatus::Connected { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub driver: DatabaseDriver,
+    /// Connection URI or endpoint.
+    pub connection_uri: String,
+    /// Optional database / project name.
+    pub database_name: String,
+    /// Optional API key / bearer token (never returned to browsers by the server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    pub max_pool_size: u32,
+    pub is_active: bool,
+    pub status: ConnectionStatus,
+}
+
+impl DatabaseConnectionProfile {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        driver: DatabaseDriver,
+        connection_uri: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            driver,
+            connection_uri: connection_uri.into(),
+            database_name: String::new(),
+            auth_token: None,
+            max_pool_size: 16,
+            is_active: false,
+            status: ConnectionStatus::Disconnected,
+        }
+    }
+
+    pub fn with_database(mut self, database_name: impl Into<String>) -> Self {
+        self.database_name = database_name.into();
+        self
+    }
+
+    pub fn with_pool_size(mut self, max_pool_size: u32) -> Self {
+        self.max_pool_size = max_pool_size.max(1);
+        self
+    }
+
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    /// Copy safe for browsers: strips credentials and tokens.
+    pub fn redacted(&self) -> Self {
+        let mut clone = self.clone();
+        clone.auth_token = None;
+        clone.connection_uri = redact_uri(&self.connection_uri);
+        clone
+    }
+}
+
+/// Removes `user:password@` from a URI.
+pub fn redact_uri(uri: &str) -> String {
+    let Some(scheme_end) = uri.find("://") else {
+        return uri.to_string();
+    };
+    let after = &uri[scheme_end + 3..];
+    let authority_end = after.find(['/', '?']).unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!(
+            "{}://***@{}{}",
+            &uri[..scheme_end],
+            host,
+            &after[authority_end..]
+        ),
+        None => uri.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl GridDensity {
+    pub const ALL: [GridDensity; 3] = [
+        GridDensity::Compact,
+        GridDensity::Standard,
+        GridDensity::Comfortable,
+    ];
+
+    pub fn row_height_px(&self) -> f64 {
+        match self {
+            Self::Compact => 28.0,
+            Self::Standard => 36.0,
+            Self::Comfortable => 48.0,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Compact => "Compact (28px)",
+            Self::Standard => "Standard (36px)",
+            Self::Comfortable => "Comfortable (48px)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MutationMode {
+    /// 0ms local cache mutation with automatic rollback on failure.
+    #[default]
+    Optimistic,
+    /// Wait for the server before updating the UI.
+    Pessimistic,
+}
+
+impl MutationMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Optimistic => "Optimistic (0ms UI + rollback)",
+            Self::Pessimistic => "Pessimistic (wait for commit)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceUiConfig {
+    pub resource_name: String,
+    pub hidden_columns: Vec<String>,
+    pub column_order: Vec<String>,
+    /// `"grid" | "kanban" | "tree" | "calendar"`
+    pub default_view: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePreferences {
+    pub dark_mode: bool,
+    pub accent_color: String,
+    pub density: GridDensity,
+    pub mutation_mode: MutationMode,
+    pub enable_realtime_sse: bool,
+    pub enable_sound_effects: bool,
+    pub locale: String,
+    pub resource_configs: HashMap<String, ResourceUiConfig>,
+}
+
+impl Default for WorkspacePreferences {
+    fn default() -> Self {
+        Self {
+            dark_mode: false,
+            accent_color: "indigo".to_string(),
+            density: GridDensity::Standard,
+            mutation_mode: MutationMode::Optimistic,
+            enable_realtime_sse: true,
+            enable_sound_effects: false,
+            locale: "en-US".to_string(),
+            resource_configs: HashMap::new(),
+        }
+    }
+}
+
+impl WorkspacePreferences {
+    pub const ACCENTS: [&'static str; 5] = ["indigo", "emerald", "violet", "amber", "rose"];
+    pub const LOCALES: [&'static str; 5] = ["en-US", "de-DE", "fr-FR", "es-ES", "ja-JP"];
+
+    pub fn resource_config(&self, resource: &str) -> Option<&ResourceUiConfig> {
+        self.resource_configs.get(resource)
+    }
+
+    pub fn hidden_columns_for(&self, resource: &str) -> Vec<String> {
+        self.resource_configs
+            .get(resource)
+            .map(|config| config.hidden_columns.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn row_height_px(&self) -> f64 {
+        self.density.row_height_px()
+    }
+
+    pub fn set_hidden_columns(&mut self, resource: &str, columns: Vec<String>) {
+        self.resource_configs
+            .entry(resource.to_string())
+            .or_insert_with(|| ResourceUiConfig {
+                resource_name: resource.to_string(),
+                default_view: "grid".to_string(),
+                ..Default::default()
+            })
+            .hidden_columns = columns;
+    }
+
+    pub fn set_default_view(&mut self, resource: &str, view: &str) {
+        self.resource_configs
+            .entry(resource.to_string())
+            .or_insert_with(|| ResourceUiConfig {
+                resource_name: resource.to_string(),
+                ..Default::default()
+            })
+            .default_view = view.to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_schemas_round_trip_through_keys() {
+        for driver in DatabaseDriver::ALL {
+            assert_eq!(DatabaseDriver::from_key(driver.key()), Some(driver));
+            assert!(driver.uri_scheme_matches(driver.default_uri_placeholder()));
+        }
+        assert!(DatabaseDriver::PostgreSQL.uri_scheme_matches("postgresql://host/db"));
+        assert!(!DatabaseDriver::PostgreSQL.uri_scheme_matches("mysql://host/db"));
+        assert!(!DatabaseDriver::MongoDB.has_storage_adapter());
+        assert!(DatabaseDriver::SQLite.has_storage_adapter());
+    }
+
+    #[test]
+    fn redacts_credentials_from_uris() {
+        assert_eq!(
+            redact_uri("postgres://admin:secret@localhost:5432/crm_prod"),
+            "postgres://***@localhost:5432/crm_prod"
+        );
+        assert_eq!(
+            redact_uri("sqlite://./data/app.db"),
+            "sqlite://./data/app.db"
+        );
+        assert_eq!(redact_uri("memory://seed"), "memory://seed");
+    }
+
+    #[test]
+    fn redacted_profile_strips_token_and_password() {
+        let profile = DatabaseConnectionProfile::new(
+            "c1",
+            "Prod",
+            DatabaseDriver::PostgreSQL,
+            "postgres://u:p@db.example.com:5432/app",
+        )
+        .with_token(Some("secret".into()))
+        .with_database("app");
+
+        let safe = profile.redacted();
+        assert!(safe.auth_token.is_none());
+        assert!(!safe.connection_uri.contains("u:p"));
+        assert_eq!(safe.database_name, "app");
+    }
+
+    #[test]
+    fn density_maps_to_row_heights() {
+        assert_eq!(GridDensity::Compact.row_height_px(), 28.0);
+        assert_eq!(GridDensity::Standard.row_height_px(), 36.0);
+        assert_eq!(GridDensity::Comfortable.row_height_px(), 48.0);
+    }
+
+    #[test]
+    fn preferences_track_per_resource_config() {
+        let mut prefs = WorkspacePreferences::default();
+        prefs.set_hidden_columns("customers", vec!["email".into()]);
+        prefs.set_default_view("customers", "kanban");
+
+        assert_eq!(prefs.hidden_columns_for("customers"), vec!["email"]);
+        assert_eq!(
+            prefs.resource_config("customers").unwrap().default_view,
+            "kanban"
+        );
+        assert!(prefs.hidden_columns_for("orders").is_empty());
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: WorkspacePreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, prefs);
+    }
+}

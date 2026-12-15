@@ -1,0 +1,470 @@
+//! Server-side list semantics shared by every storage backend.
+//!
+//! Trash filtering, free-text search, structured equality filters, sorting and
+//! pagination are applied here — **before** pagination — so every backend
+//! (in-memory, SQLite, PostgreSQL, the Axum demo router and the WASM fallback)
+//! behaves identically.
+
+use crate::resource::AdminResource;
+use crate::trash::{is_soft_deleted, TrashFilter};
+use crate::types::{GetListResult, RestListQuery, SortOrder};
+use serde_json::Value;
+use std::cmp::Ordering;
+
+/// Reserved filter key carrying the [`TrashFilter`] inside `QueryFilter.fields`.
+pub const TRASH_FILTER_KEY: &str = "__trash";
+
+fn normalize_number(raw: &str) -> Option<f64> {
+    raw.trim()
+        .trim_start_matches(['$', '#', '€', '£'])
+        .replace(',', "")
+        .parse::<f64>()
+        .ok()
+}
+
+/// Numeric-aware comparison: currency/number strings compare numerically,
+/// everything else lexically.
+pub fn smart_cmp(a: &str, b: &str) -> Ordering {
+    match (normalize_number(a), normalize_number(b)) {
+        (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+        _ => a.cmp(b),
+    }
+}
+
+/// Evaluates one structured filter value against a field's string projection.
+///
+/// String values support a tiny operator prefix so the visual filter builder
+/// can express more than equality:
+///
+/// | value            | meaning                          |
+/// | :--------------- | :------------------------------- |
+/// | `"Active"`       | equality (numeric-aware)         |
+/// | `"~acme"`        | case-insensitive contains        |
+/// | `">5000"`        | numeric greater-than             |
+/// | `"<5000"`        | numeric less-than                |
+/// | `"__empty__"`    | field is empty                   |
+/// | `"__not_empty__"`| field is non-empty               |
+pub fn field_matches(actual: &str, expected: &Value) -> bool {
+    match expected {
+        Value::Null => actual.is_empty(),
+        Value::Bool(flag) => actual.eq_ignore_ascii_case(&flag.to_string()),
+        Value::Number(number) => match (normalize_number(actual), number.as_f64()) {
+            (Some(left), Some(right)) => (left - right).abs() < f64::EPSILON,
+            _ => false,
+        },
+        Value::String(raw) => {
+            if raw == "__empty__" {
+                return actual.trim().is_empty();
+            }
+            if raw == "__not_empty__" {
+                return !actual.trim().is_empty();
+            }
+            if let Some(needle) = raw.strip_prefix('~') {
+                return actual.to_lowercase().contains(&needle.to_lowercase());
+            }
+            if let Some(bound) = raw.strip_prefix('>') {
+                return match (normalize_number(actual), normalize_number(bound)) {
+                    (Some(left), Some(right)) => left > right,
+                    _ => actual > raw.as_str(),
+                };
+            }
+            if let Some(bound) = raw.strip_prefix('<') {
+                return match (normalize_number(actual), normalize_number(bound)) {
+                    (Some(left), Some(right)) => left < right,
+                    _ => actual < raw.as_str(),
+                };
+            }
+            match (normalize_number(actual), normalize_number(raw)) {
+                (Some(left), Some(right)) => (left - right).abs() < f64::EPSILON,
+                _ => actual.eq_ignore_ascii_case(raw),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn trash_matches<T: AdminResource>(record: &T, filter: TrashFilter) -> bool {
+    match filter {
+        TrashFilter::All => true,
+        TrashFilter::ActiveOnly => !is_soft_deleted(record),
+        TrashFilter::DeletedOnly => is_soft_deleted(record),
+    }
+}
+
+/// Applies trash/search/filter/sort/pagination to a resource slice.
+pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> GetListResult<T> {
+    let searchable: Vec<&'static str> = T::columns()
+        .into_iter()
+        .filter(|column| column.searchable)
+        .map(|column| column.key)
+        .collect();
+
+    let needle = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase);
+
+    let mut filtered: Vec<&T> = rows
+        .iter()
+        .filter(|row| {
+            if !trash_matches(*row, query.trash) {
+                return false;
+            }
+            if let Some(term) = &needle {
+                let hit = searchable
+                    .iter()
+                    .any(|key| row.field_value(key).to_lowercase().contains(term));
+                if !hit {
+                    return false;
+                }
+            }
+            query
+                .filters
+                .iter()
+                .all(|(field, expected)| field_matches(&row.field_value(field), expected))
+        })
+        .collect();
+
+    if let Some(field) = query.sort_field.as_ref() {
+        let descending = matches!(query.sort_order, Some(SortOrder::Desc));
+        filtered.sort_by(|left, right| {
+            let ordering = smart_cmp(&left.field_value(field), &right.field_value(field));
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+    }
+
+    let total = filtered.len() as u64;
+    let per_page = query.per_page.unwrap_or(100_000).clamp(1, 100_000);
+    let page = query.page.unwrap_or(1).max(1);
+    let start = (page - 1).saturating_mul(per_page) as usize;
+    let end = start.saturating_add(per_page as usize).min(filtered.len());
+    let data = if start < filtered.len() {
+        filtered[start..end]
+            .iter()
+            .map(|row| (*row).clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    GetListResult { data, total }
+}
+
+/// Encodes a [`RestListQuery`] as URL query pairs (shared by `admin-rest` and
+/// the Axum server so both sides always agree).
+pub fn list_query_to_pairs(query: &RestListQuery) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    pairs.push(("page".to_string(), query.page.unwrap_or(1).to_string()));
+    pairs.push((
+        "per_page".to_string(),
+        query.per_page.unwrap_or(25).to_string(),
+    ));
+    if let Some(field) = &query.sort_field {
+        pairs.push(("sort_field".to_string(), field.clone()));
+    }
+    if let Some(order) = query.sort_order {
+        pairs.push(("sort_order".to_string(), order.as_str().to_string()));
+    }
+    if let Some(search) = &query.search {
+        if !search.trim().is_empty() {
+            pairs.push(("search".to_string(), search.clone()));
+        }
+    }
+    if query.trash != TrashFilter::ActiveOnly {
+        pairs.push(("trash".to_string(), query.trash.key().to_string()));
+    }
+    for (field, value) in &query.filters {
+        let encoded = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        pairs.push((format!("f_{field}"), encoded));
+    }
+    pairs
+}
+
+/// Parses the pairs produced by [`list_query_to_pairs`] (also tolerates missing
+/// keys, which is what URL forms produce).
+pub fn list_query_from_pairs<I, K, V>(pairs: I) -> RestListQuery
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut query = RestListQuery::default();
+    for (key, value) in pairs {
+        let key = key.as_ref();
+        let value = value.as_ref();
+        match key {
+            "page" => query.page = value.parse().ok(),
+            "per_page" => query.per_page = value.parse().ok(),
+            "sort_field" => {
+                if !value.is_empty() {
+                    query.sort_field = Some(value.to_string());
+                }
+            }
+            "sort_order" => query.sort_order = Some(SortOrder::from_str_loose(value)),
+            "search" => {
+                if !value.is_empty() {
+                    query.search = Some(value.to_string());
+                }
+            }
+            "trash" => {
+                if let Some(trash) = TrashFilter::from_key(value) {
+                    query.trash = trash;
+                }
+            }
+            other => {
+                if let Some(field) = other.strip_prefix("f_") {
+                    if !field.is_empty() {
+                        query
+                            .filters
+                            .insert(field.to_string(), Value::String(value.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    query
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::ColumnDef;
+    use crate::types::RecordId;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Item {
+        id: u64,
+        name: String,
+        status: String,
+        amount: String,
+        company_id: u64,
+        deleted_at: String,
+    }
+
+    impl AdminResource for Item {
+        const RESOURCE_NAME: &'static str = "items";
+        const RESOURCE_LABEL: &'static str = "Items";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            vec![
+                ColumnDef {
+                    key: "id",
+                    label: "ID",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: false,
+                    readonly: true,
+                },
+                ColumnDef {
+                    key: "name",
+                    label: "Name",
+                    sortable: true,
+                    searchable: true,
+                    is_badge: false,
+                    readonly: false,
+                },
+                ColumnDef {
+                    key: "status",
+                    label: "Status",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: true,
+                    readonly: false,
+                },
+                ColumnDef {
+                    key: "amount",
+                    label: "Amount",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: false,
+                    readonly: false,
+                },
+            ]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "id" => self.id.to_string(),
+                "name" => self.name.clone(),
+                "status" => self.status.clone(),
+                "amount" => self.amount.clone(),
+                "company_id" => self.company_id.to_string(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+
+        fn set_field_value(&mut self, key: &str, value: &str) -> bool {
+            match key {
+                "name" => {
+                    self.name = value.to_string();
+                    true
+                }
+                "deleted_at" => {
+                    self.deleted_at = value.to_string();
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    fn rows() -> Vec<Item> {
+        vec![
+            Item {
+                id: 1,
+                name: "Acme Corp".into(),
+                status: "Active".into(),
+                amount: "$1,200.00".into(),
+                company_id: 7,
+                deleted_at: String::new(),
+            },
+            Item {
+                id: 2,
+                name: "Globex".into(),
+                status: "Pending".into(),
+                amount: "$900.00".into(),
+                company_id: 7,
+                deleted_at: String::new(),
+            },
+            Item {
+                id: 3,
+                name: "Acme Europe".into(),
+                status: "Active".into(),
+                amount: "$50,000.00".into(),
+                company_id: 8,
+                deleted_at: String::new(),
+            },
+            Item {
+                id: 4,
+                name: "Deleted Co".into(),
+                status: "Active".into(),
+                amount: "$10.00".into(),
+                company_id: 7,
+                deleted_at: "2026-01-01T00:00:00Z".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn active_only_is_the_default_and_hides_soft_deleted_rows() {
+        let result = apply_list_query(&rows(), &RestListQuery::default());
+        assert_eq!(result.total, 3);
+        assert!(result.data.iter().all(|row| row.deleted_at.is_empty()));
+    }
+
+    #[test]
+    fn deleted_only_and_all_return_the_bin() {
+        let deleted = RestListQuery {
+            trash: TrashFilter::DeletedOnly,
+            ..Default::default()
+        };
+        assert_eq!(apply_list_query(&rows(), &deleted).total, 1);
+
+        let all = RestListQuery {
+            trash: TrashFilter::All,
+            ..Default::default()
+        };
+        assert_eq!(apply_list_query(&rows(), &all).total, 4);
+    }
+
+    #[test]
+    fn structured_filters_apply_before_pagination() {
+        let mut query = RestListQuery {
+            page: Some(1),
+            per_page: Some(1),
+            ..Default::default()
+        };
+        // get_many_reference: company_id == 7, page size of 1 must still report both matches.
+        query
+            .filters
+            .insert("company_id".into(), Value::String("7".into()));
+
+        let result = apply_list_query(&rows(), &query);
+        assert_eq!(result.data.len(), 1);
+        assert_eq!(result.total, 2, "filter must run before pagination");
+        assert_eq!(result.data[0].id, 1);
+    }
+
+    #[test]
+    fn operator_prefixes_work() {
+        let mut query = RestListQuery::default();
+        query
+            .filters
+            .insert("amount".into(), Value::String(">5000".into()));
+        let result = apply_list_query(&rows(), &query);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.data[0].id, 3);
+
+        let mut contains = RestListQuery::default();
+        contains
+            .filters
+            .insert("name".into(), Value::String("~acme".into()));
+        assert_eq!(apply_list_query(&rows(), &contains).total, 2);
+
+        let mut not_empty = RestListQuery::default();
+        not_empty
+            .filters
+            .insert("name".into(), Value::String("__not_empty__".into()));
+        assert_eq!(apply_list_query(&rows(), &not_empty).total, 3);
+    }
+
+    #[test]
+    fn numeric_sorting_handles_currency_strings() {
+        let query = RestListQuery {
+            sort_field: Some("amount".into()),
+            sort_order: Some(SortOrder::Asc),
+            ..Default::default()
+        };
+        let ids: Vec<u64> = apply_list_query(&rows(), &query)
+            .data
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn pairs_round_trip_full_query() {
+        let mut query = RestListQuery {
+            page: Some(3),
+            per_page: Some(50),
+            sort_field: Some("name".into()),
+            sort_order: Some(SortOrder::Desc),
+            search: Some("acme".into()),
+            trash: TrashFilter::DeletedOnly,
+            ..Default::default()
+        };
+        query
+            .filters
+            .insert("company_id".into(), Value::String("7".into()));
+
+        let pairs = list_query_to_pairs(&query);
+        let decoded = list_query_from_pairs(pairs);
+
+        assert_eq!(decoded.page, Some(3));
+        assert_eq!(decoded.per_page, Some(50));
+        assert_eq!(decoded.sort_field.as_deref(), Some("name"));
+        assert_eq!(decoded.sort_order, Some(SortOrder::Desc));
+        assert_eq!(decoded.search.as_deref(), Some("acme"));
+        assert_eq!(decoded.trash, TrashFilter::DeletedOnly);
+        assert_eq!(
+            decoded.filters.get("company_id"),
+            Some(&Value::String("7".into()))
+        );
+    }
+}

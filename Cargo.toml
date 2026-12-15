@@ -10,6 +10,7 @@ members = [
     "crates/admin-leptos",
     "crates/admin-rest",
     "crates/admin-axum",
+    "crates/admin-db",
     "crates/admin-sqlx",
     "crates/admin-dashboard",
     "crates/admin-cli",
@@ -36,6 +37,7 @@ admin-grid = { path = "crates/admin-grid", version = "0.1.0" }
 admin-leptos = { path = "crates/admin-leptos", version = "0.1.0" }
 admin-rest = { path = "crates/admin-rest", version = "0.1.0" }
 admin-axum = { path = "crates/admin-axum", version = "0.1.0" }
+admin-db = { path = "crates/admin-db", version = "0.1.0" }
 admin-sqlx = { path = "crates/admin-sqlx", version = "0.1.0" }
 admin-dashboard = { path = "crates/admin-dashboard", version = "0.1.0" }
 admin-cli = { path = "crates/admin-cli", version = "0.1.0" }
@@ -95,9 +97,10 @@ axum = "0.7"
 tokio = { version = "1.40", features = ["full"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
-sqlx = { version = "0.7", default-features = false, features = [
+sqlx = { version = "0.8", default-features = false, features = [
     "sqlite",
     "postgres",
+    "runtime-tokio",
 ] }
 async-stream = "0.3"
 

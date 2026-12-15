@@ -18,26 +18,32 @@
 //! ```
 
 pub mod auth;
+pub mod config;
 pub mod data_provider;
 pub mod export;
 pub mod history;
 pub mod locks;
 pub mod query_dsl;
+pub mod querying;
 pub mod rbac;
 pub mod realtime;
 pub mod resource;
+pub mod trash;
 pub mod tree;
 pub mod types;
 
 pub use auth::*;
+pub use config::*;
 pub use data_provider::*;
 pub use export::*;
 pub use history::*;
 pub use locks::*;
 pub use query_dsl::*;
+pub use querying::*;
 pub use rbac::*;
 pub use realtime::*;
 pub use resource::*;
+pub use trash::*;
 pub use tree::*;
 pub use types::*;
 

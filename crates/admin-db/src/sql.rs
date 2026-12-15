@@ -1,0 +1,922 @@
+//! Persistent SQLite / PostgreSQL backend.
+//!
+//! Rows are stored as JSON documents in a single portable table:
+//!
+//! ```sql
+//! admin_records(resource TEXT, id TEXT, payload TEXT, deleted_at TEXT, updated_at BIGINT,
+//!               PRIMARY KEY (resource, id))
+//! ```
+//!
+//! This lets *any* `AdminResource` persist without per-struct DDL. Query
+//! semantics (search, structured filters, trash, sorting, pagination) are
+//! applied by [`admin_core::querying::apply_list_query`] after loading the
+//! resource's rows, so the three backends can never disagree.
+
+use crate::backend::StorageBackend;
+use admin_core::config::{ConnectionStatus, DatabaseDriver};
+use admin_core::querying::apply_list_query;
+use admin_core::{
+    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
+    RestListQuery,
+};
+use async_trait::async_trait;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::QueryBuilder;
+use std::marker::PhantomData;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_TABLE: &str = "admin_records";
+
+#[derive(Clone)]
+pub enum SqlPool {
+    Sqlite(sqlx::SqlitePool),
+    Postgres(sqlx::PgPool),
+}
+
+impl SqlPool {
+    pub fn driver(&self) -> DatabaseDriver {
+        match self {
+            SqlPool::Sqlite(_) => DatabaseDriver::SQLite,
+            SqlPool::Postgres(_) => DatabaseDriver::PostgreSQL,
+        }
+    }
+
+    pub async fn close(&self) {
+        match self {
+            SqlPool::Sqlite(pool) => pool.close().await,
+            SqlPool::Postgres(pool) => pool.close().await,
+        }
+    }
+}
+
+fn sqlite_path_from_uri(uri: &str) -> Option<String> {
+    let rest = uri
+        .strip_prefix("sqlite://")
+        .or_else(|| uri.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next().unwrap_or(rest);
+    Some(path.to_string())
+}
+
+/// Opens (and creates, if needed) a SQLite pool for an URI such as
+/// `sqlite://./data/rust_admin.db` or `sqlite::memory:`.
+pub async fn connect_sqlite(uri: &str, max_connections: u32) -> Result<sqlx::SqlitePool, String> {
+    let path = sqlite_path_from_uri(uri).ok_or_else(|| format!("invalid SQLite URI: {uri}"))?;
+    if path != ":memory:" && !path.is_empty() {
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            }
+        }
+    }
+
+    let options = SqliteConnectOptions::from_str(uri)
+        .map_err(|error| format!("invalid SQLite URI: {error}"))?
+        .create_if_missing(true)
+        .foreign_keys(true);
+
+    SqlitePoolOptions::new()
+        .max_connections(max_connections.max(1))
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .map_err(|error| format!("failed to open SQLite database: {error}"))
+}
+
+pub async fn connect_postgres(uri: &str, max_connections: u32) -> Result<sqlx::PgPool, String> {
+    PgPoolOptions::new()
+        .max_connections(max_connections.max(1))
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(uri)
+        .await
+        .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))
+}
+
+macro_rules! sql_driver_ops {
+    ($module:ident, $db:ty, $pool:ty) => {
+        mod $module {
+            use super::*;
+            type Pool = $pool;
+
+            fn map_err(error: sqlx::Error) -> DataError {
+                if let Some(db_error) = error.as_database_error() {
+                    if db_error.is_unique_violation() {
+                        return DataError::Custom("record already exists".into());
+                    }
+                }
+                DataError::Custom(format!("database error: {error}"))
+            }
+
+            pub async fn ensure_schema(pool: &Pool) -> Result<(), DataError> {
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS admin_records (
+                        resource TEXT NOT NULL,
+                        id TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        deleted_at TEXT,
+                        updated_at BIGINT NOT NULL DEFAULT 0,
+                        PRIMARY KEY (resource, id)
+                    )",
+                )
+                .execute(pool)
+                .await
+                .map_err(map_err)?;
+
+                sqlx::query(
+                    "CREATE INDEX IF NOT EXISTS idx_admin_records_resource ON admin_records (resource)",
+                )
+                .execute(pool)
+                .await
+                .map_err(map_err)?;
+
+                Ok(())
+            }
+
+            pub async fn ping(pool: &Pool) -> Result<(), DataError> {
+                sqlx::query("SELECT 1").execute(pool).await.map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn total_count(pool: &Pool) -> Result<i64, DataError> {
+                let mut builder = QueryBuilder::<$db>::new("SELECT COUNT(*) FROM admin_records");
+                builder
+                    .build_query_scalar::<i64>()
+                    .fetch_one(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            pub async fn count(pool: &Pool, resource: &str) -> Result<i64, DataError> {
+                let mut builder =
+                    QueryBuilder::<$db>::new("SELECT COUNT(*) FROM admin_records WHERE resource = ");
+                builder.push_bind(resource.to_string());
+                builder
+                    .build_query_scalar::<i64>()
+                    .fetch_one(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            pub async fn fetch_payloads(pool: &Pool, resource: &str) -> Result<Vec<String>, DataError> {
+                let mut builder =
+                    QueryBuilder::<$db>::new("SELECT payload FROM admin_records WHERE resource = ");
+                builder.push_bind(resource.to_string());
+                builder
+                    .build_query_scalar::<String>()
+                    .fetch_all(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            pub async fn get_payload(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+            ) -> Result<Option<String>, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "SELECT payload FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder
+                    .build_query_scalar::<String>()
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            pub async fn insert(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+                payload: &str,
+                deleted_at: Option<&str>,
+            ) -> Result<(), DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "INSERT INTO admin_records (resource, id, payload, deleted_at, updated_at) ",
+                );
+                builder.push("VALUES (");
+                builder.push_bind(resource.to_string());
+                builder.push(", ");
+                builder.push_bind(id.to_string());
+                builder.push(", ");
+                builder.push_bind(payload.to_string());
+                builder.push(", ");
+                builder.push_bind(deleted_at.map(str::to_string));
+                builder.push(", ");
+                builder.push_bind(0_i64);
+                builder.push(")");
+                builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn update(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+                payload: &str,
+                deleted_at: Option<&str>,
+            ) -> Result<bool, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "UPDATE admin_records SET payload = ",
+                );
+                builder.push_bind(payload.to_string());
+                builder.push(", deleted_at = ");
+                builder.push_bind(deleted_at.map(str::to_string));
+                builder.push(" WHERE resource = ");
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected() > 0)
+            }
+
+            pub async fn delete(pool: &Pool, resource: &str, id: &str) -> Result<bool, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "DELETE FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected() > 0)
+            }
+
+            pub async fn delete_many(
+                pool: &Pool,
+                resource: &str,
+                ids: &[String],
+            ) -> Result<u64, DataError> {
+                if ids.is_empty() {
+                    return Ok(0);
+                }
+                let mut builder = QueryBuilder::<$db>::new(
+                    "DELETE FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id IN (");
+                {
+                    let mut separated = builder.separated(", ");
+                    for id in ids {
+                        separated.push_bind(id.clone());
+                    }
+                    separated.push_unseparated(")");
+                }
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected())
+            }
+
+            pub async fn seed_or_ignore(
+                pool: &Pool,
+                resource: &str,
+                rows: &[(String, String, Option<String>)],
+            ) -> Result<u64, DataError> {
+                let mut transaction = pool.begin().await.map_err(map_err)?;
+                for (id, payload, deleted_at) in rows {
+                    let mut builder = QueryBuilder::<$db>::new(
+                        "INSERT INTO admin_records (resource, id, payload, deleted_at, updated_at) ",
+                    );
+                    builder.push("VALUES (");
+                    builder.push_bind(resource.to_string());
+                    builder.push(", ");
+                    builder.push_bind(id.clone());
+                    builder.push(", ");
+                    builder.push_bind(payload.clone());
+                    builder.push(", ");
+                    builder.push_bind(deleted_at.clone());
+                    builder.push(", ");
+                    builder.push_bind(0_i64);
+                    builder.push(") ON CONFLICT (resource, id) DO NOTHING");
+                    builder.build().execute(&mut *transaction).await.map_err(map_err)?;
+                }
+                transaction.commit().await.map_err(map_err)?;
+                Ok(rows.len() as u64)
+            }
+
+            pub async fn apply_updates(
+                pool: &Pool,
+                resource: &str,
+                updates: &[(String, String, Option<String>)],
+            ) -> Result<(), DataError> {
+                if updates.is_empty() {
+                    return Ok(());
+                }
+                let mut transaction = pool.begin().await.map_err(map_err)?;
+                for (id, payload, deleted_at) in updates {
+                    let mut builder =
+                        QueryBuilder::<$db>::new("UPDATE admin_records SET payload = ");
+                    builder.push_bind(payload.clone());
+                    builder.push(", deleted_at = ");
+                    builder.push_bind(deleted_at.clone());
+                    builder.push(" WHERE resource = ");
+                    builder.push_bind(resource.to_string());
+                    builder.push(" AND id = ");
+                    builder.push_bind(id.clone());
+                    builder.build().execute(&mut *transaction).await.map_err(map_err)?;
+                }
+                transaction.commit().await.map_err(map_err)?;
+                Ok(())
+            }
+        }
+    };
+}
+
+sql_driver_ops!(sqlite_ops, sqlx::Sqlite, sqlx::SqlitePool);
+sql_driver_ops!(postgres_ops, sqlx::Postgres, sqlx::PgPool);
+
+/// Persistent backend over SQLite or PostgreSQL.
+pub struct SqlBackend<T: AdminResource> {
+    pool: SqlPool,
+    resource: &'static str,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
+    pub fn from_pool(pool: SqlPool) -> Self {
+        Self {
+            pool,
+            resource: T::RESOURCE_NAME,
+            _marker: PhantomData,
+        }
+    }
+
+    pub async fn sqlite(uri: &str, max_connections: u32) -> Result<Self, String> {
+        let pool = connect_sqlite(uri, max_connections).await?;
+        Ok(Self::from_pool(SqlPool::Sqlite(pool)))
+    }
+
+    pub async fn postgres(uri: &str, max_connections: u32) -> Result<Self, String> {
+        let pool = connect_postgres(uri, max_connections).await?;
+        Ok(Self::from_pool(SqlPool::Postgres(pool)))
+    }
+
+    pub fn pool(&self) -> &SqlPool {
+        &self.pool
+    }
+
+    pub async fn ensure_schema(&self) -> Result<(), DataError> {
+        match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::ensure_schema(pool).await,
+            SqlPool::Postgres(pool) => postgres_ops::ensure_schema(pool).await,
+        }
+    }
+
+    /// Inserts `seed` rows that are not yet present. Returns the number of rows
+    /// handed to the database (existing ids are left untouched).
+    pub async fn seed_if_missing(&self, seed: &[T]) -> Result<u64, DataError> {
+        self.ensure_schema().await?;
+        let rows = rows_for(seed)?;
+        match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::seed_or_ignore(pool, self.resource, &rows).await,
+            SqlPool::Postgres(pool) => {
+                postgres_ops::seed_or_ignore(pool, self.resource, &rows).await
+            }
+        }
+    }
+
+    pub async fn count(&self) -> Result<u64, DataError> {
+        let count = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::count(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::count(pool, self.resource).await?,
+        };
+        Ok(count.max(0) as u64)
+    }
+}
+
+fn rows_for<T: AdminResource + serde::Serialize>(
+    records: &[T],
+) -> Result<Vec<(String, String, Option<String>)>, DataError> {
+    records
+        .iter()
+        .map(|record| {
+            let payload = serde_json::to_string(record)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            Ok((
+                record.record_id().to_string(),
+                payload,
+                deleted_at_of(record),
+            ))
+        })
+        .collect()
+}
+
+fn deleted_at_of<T: AdminResource>(record: &T) -> Option<String> {
+    let raw = record.field_value("deleted_at");
+    if raw.trim().is_empty() || raw == "null" {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+#[async_trait]
+impl<T> StorageBackend<T> for SqlBackend<T>
+where
+    T: AdminResource + serde::Serialize + serde::de::DeserializeOwned,
+{
+    fn driver_kind(&self) -> DatabaseDriver {
+        self.pool.driver()
+    }
+
+    async fn health_check(&self) -> ConnectionStatus {
+        let started = Instant::now();
+        let pinged = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::ping(pool).await,
+            SqlPool::Postgres(pool) => postgres_ops::ping(pool).await,
+        };
+
+        if let Err(error) = pinged {
+            return ConnectionStatus::Error(error.to_string());
+        }
+
+        let count = self.count().await.unwrap_or(0);
+        ConnectionStatus::Connected {
+            latency_ms: started.elapsed().as_millis() as u64,
+            record_count: count,
+        }
+    }
+
+    async fn list(&self, query: &RestListQuery) -> Result<GetListResult<T>, DataError> {
+        let payloads = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::fetch_payloads(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::fetch_payloads(pool, self.resource).await?,
+        };
+
+        let records = payloads
+            .into_iter()
+            .map(|payload| {
+                serde_json::from_str::<T>(&payload)
+                    .map_err(|error| DataError::Serialization(error.to_string()))
+            })
+            .collect::<Result<Vec<T>, DataError>>()?;
+
+        Ok(apply_list_query(&records, query))
+    }
+
+    async fn get_one(&self, id: &RecordId) -> Result<T, DataError> {
+        let payload = match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::get_payload(pool, self.resource, &id.to_string()).await?
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::get_payload(pool, self.resource, &id.to_string()).await?
+            }
+        };
+        match payload {
+            Some(payload) => serde_json::from_str(&payload)
+                .map_err(|error| DataError::Serialization(error.to_string())),
+            None => Err(DataError::NotFound(id.to_string())),
+        }
+    }
+
+    async fn get_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError> {
+        let payloads = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::fetch_payloads(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::fetch_payloads(pool, self.resource).await?,
+        };
+        let mut records: Vec<T> = Vec::new();
+        for payload in payloads {
+            if let Ok(record) = serde_json::from_str::<T>(&payload) {
+                records.push(record);
+            }
+        }
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                records
+                    .iter()
+                    .find(|record| &record.record_id() == id)
+                    .cloned()
+            })
+            .collect())
+    }
+
+    async fn create(&self, record: T) -> Result<T, DataError> {
+        let id = record.record_id().to_string();
+        let payload = serde_json::to_string(&record)
+            .map_err(|error| DataError::Serialization(error.to_string()))?;
+        let deleted_at = deleted_at_of(&record);
+        match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::insert(pool, self.resource, &id, &payload, deleted_at.as_deref())
+                    .await?
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::insert(pool, self.resource, &id, &payload, deleted_at.as_deref())
+                    .await?
+            }
+        }
+        Ok(record)
+    }
+
+    async fn update(&self, id: &RecordId, record: T) -> Result<T, DataError> {
+        let key = id.to_string();
+        let payload = serde_json::to_string(&record)
+            .map_err(|error| DataError::Serialization(error.to_string()))?;
+        let deleted_at = deleted_at_of(&record);
+        let updated = match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::update(pool, self.resource, &key, &payload, deleted_at.as_deref())
+                    .await?
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::update(pool, self.resource, &key, &payload, deleted_at.as_deref())
+                    .await?
+            }
+        };
+        if updated {
+            Ok(record)
+        } else {
+            Err(DataError::NotFound(key))
+        }
+    }
+
+    async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
+        let key = id.to_string();
+        let deleted = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::delete(pool, self.resource, &key).await?,
+            SqlPool::Postgres(pool) => postgres_ops::delete(pool, self.resource, &key).await?,
+        };
+        if deleted {
+            Ok(())
+        } else {
+            Err(DataError::NotFound(key))
+        }
+    }
+
+    async fn batch_delete(&self, req: &BatchDeleteRequest) -> Result<usize, DataError> {
+        let ids: Vec<String> = req.ids.iter().map(ToString::to_string).collect();
+        let removed = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::delete_many(pool, self.resource, &ids).await?,
+            SqlPool::Postgres(pool) => postgres_ops::delete_many(pool, self.resource, &ids).await?,
+        };
+        Ok(removed as usize)
+    }
+
+    async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+        let wanted: std::collections::HashSet<String> =
+            req.ids.iter().map(ToString::to_string).collect();
+        let payloads = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::fetch_payloads(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::fetch_payloads(pool, self.resource).await?,
+        };
+
+        let mut updates: Vec<(String, String, Option<String>)> = Vec::new();
+        for payload in payloads {
+            let Ok(mut record) = serde_json::from_str::<T>(&payload) else {
+                continue;
+            };
+            let id = record.record_id().to_string();
+            if wanted.contains(&id) && record.set_field_value(&req.field, &req.value) {
+                let new_payload = serde_json::to_string(&record)
+                    .map_err(|error| DataError::Serialization(error.to_string()))?;
+                let deleted_at = deleted_at_of(&record);
+                updates.push((id, new_payload, deleted_at));
+            }
+        }
+
+        let count = updates.len();
+        match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::apply_updates(pool, self.resource, &updates).await?
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::apply_updates(pool, self.resource, &updates).await?
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Real round trip used by the connection registry: connects, runs `SELECT 1`,
+/// and measures the elapsed wall-clock time plus the row count in
+/// `admin_records`.
+pub async fn probe_sql(
+    driver: DatabaseDriver,
+    uri: &str,
+    max_connections: u32,
+) -> Result<(u64, u64), String> {
+    match driver {
+        DatabaseDriver::SQLite => {
+            let pool = connect_sqlite(uri, max_connections).await?;
+            let started = Instant::now();
+            sqlite_ops::ping(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            let latency = started.elapsed().as_millis() as u64;
+            let rows = sqlite_ops::total_count(&pool).await.unwrap_or(0).max(0) as u64;
+            pool.close().await;
+            Ok((latency, rows))
+        }
+        DatabaseDriver::PostgreSQL => {
+            let pool = connect_postgres(uri, max_connections).await?;
+            let started = Instant::now();
+            postgres_ops::ping(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            let latency = started.elapsed().as_millis() as u64;
+            let rows = postgres_ops::total_count(&pool).await.unwrap_or(0).max(0) as u64;
+            pool.close().await;
+            Ok((latency, rows))
+        }
+        other => Err(format!(
+            "no storage adapter is implemented for {}",
+            other.label()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use admin_core::trash::TrashFilter;
+    use admin_core::{ColumnDef, GetListParams};
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Ticket {
+        id: u64,
+        title: String,
+        status: String,
+        amount: String,
+        deleted_at: String,
+    }
+
+    impl AdminResource for Ticket {
+        const RESOURCE_NAME: &'static str = "tickets";
+        const RESOURCE_LABEL: &'static str = "Tickets";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            vec![
+                ColumnDef {
+                    key: "id",
+                    label: "ID",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: false,
+                    readonly: true,
+                },
+                ColumnDef {
+                    key: "title",
+                    label: "Title",
+                    sortable: true,
+                    searchable: true,
+                    is_badge: false,
+                    readonly: false,
+                },
+                ColumnDef {
+                    key: "status",
+                    label: "Status",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: true,
+                    readonly: false,
+                },
+                ColumnDef {
+                    key: "amount",
+                    label: "Amount",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: false,
+                    readonly: false,
+                },
+            ]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "id" => self.id.to_string(),
+                "title" => self.title.clone(),
+                "status" => self.status.clone(),
+                "amount" => self.amount.clone(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+
+        fn set_field_value(&mut self, key: &str, value: &str) -> bool {
+            match key {
+                "title" => {
+                    self.title = value.to_string();
+                    true
+                }
+                "status" => {
+                    self.status = value.to_string();
+                    true
+                }
+                "deleted_at" => {
+                    self.deleted_at = value.to_string();
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    fn seed() -> Vec<Ticket> {
+        (1..=3)
+            .map(|id| Ticket {
+                id,
+                title: format!("Ticket {id}"),
+                status: if id % 2 == 0 { "Open" } else { "Closed" }.into(),
+                amount: format!("${}.00", id * 100),
+                deleted_at: String::new(),
+            })
+            .collect()
+    }
+
+    async fn temp_sqlite() -> (tempfile::TempDir, SqlBackend<Ticket>) {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/test.db", dir.path().display());
+        let backend = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
+        (dir, backend)
+    }
+
+    #[tokio::test]
+    async fn sqlite_persists_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/persist.db", dir.path().display());
+
+        {
+            let backend = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
+            backend.seed_if_missing(&seed()).await.unwrap();
+
+            let created = backend
+                .create(Ticket {
+                    id: 4,
+                    title: "Fresh".into(),
+                    status: "Open".into(),
+                    amount: "$400.00".into(),
+                    deleted_at: String::new(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(created.id, 4);
+
+            backend
+                .update(
+                    &RecordId::Number(1),
+                    Ticket {
+                        id: 1,
+                        title: "Edited".into(),
+                        status: "Closed".into(),
+                        amount: "$100.00".into(),
+                        deleted_at: String::new(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            backend.pool().close().await;
+        }
+
+        // Re-open the same file: the data must still be there.
+        let reopened = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
+        // Seeding again must not duplicate or overwrite edited rows.
+        reopened.seed_if_missing(&seed()).await.unwrap();
+
+        let all = reopened.list(&RestListQuery::default()).await.unwrap();
+        assert_eq!(all.total, 4);
+        let edited = reopened.get_one(&RecordId::Number(1)).await.unwrap();
+        assert_eq!(edited.title, "Edited");
+        assert!(reopened.get_one(&RecordId::Number(99)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_filters_sorts_and_paginates() {
+        let (_dir, backend) = temp_sqlite().await;
+        backend.seed_if_missing(&seed()).await.unwrap();
+
+        let mut query = RestListQuery {
+            search: Some("Ticket".into()),
+            sort_field: Some("amount".into()),
+            sort_order: Some(admin_core::SortOrder::Desc),
+            page: Some(1),
+            per_page: Some(2),
+            ..Default::default()
+        };
+        query
+            .filters
+            .insert("status".into(), serde_json::json!("Open"));
+
+        let page = backend.list(&query).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.data[0].id, 2);
+
+        let mut by_id = RestListQuery {
+            sort_field: Some("id".into()),
+            sort_order: Some(admin_core::SortOrder::Asc),
+            ..Default::default()
+        };
+        by_id.filters.insert("id".into(), serde_json::json!("2"));
+        assert_eq!(backend.list(&by_id).await.unwrap().total, 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_soft_delete_is_hidden_from_default_list() {
+        let (_dir, backend) = temp_sqlite().await;
+        backend.seed_if_missing(&seed()).await.unwrap();
+
+        let mut ticket = backend.get_one(&RecordId::Number(3)).await.unwrap();
+        ticket.deleted_at = "2026-02-02T00:00:00Z".into();
+        backend.update(&RecordId::Number(3), ticket).await.unwrap();
+
+        let active = backend.list(&RestListQuery::default()).await.unwrap();
+        assert_eq!(active.total, 2);
+
+        let bin = backend
+            .list(&RestListQuery {
+                trash: TrashFilter::DeletedOnly,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(bin.total, 1);
+        assert_eq!(bin.data[0].id, 3);
+    }
+
+    #[tokio::test]
+    async fn sqlite_batch_update_and_delete() {
+        let (_dir, backend) = temp_sqlite().await;
+        backend.seed_if_missing(&seed()).await.unwrap();
+
+        let updated = backend
+            .batch_update(&BatchUpdateRequest::new(
+                vec![RecordId::Number(1), RecordId::Number(2)],
+                "status",
+                "Archived",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated, 2);
+        assert_eq!(
+            backend.get_one(&RecordId::Number(2)).await.unwrap().status,
+            "Archived"
+        );
+
+        let removed = backend
+            .batch_delete(&BatchDeleteRequest::new(vec![RecordId::Number(1)]))
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(backend.check_remaining().await, 2);
+    }
+
+    impl<T: AdminResource + serde::Serialize + serde::de::DeserializeOwned> SqlBackend<T> {
+        async fn check_remaining(&self) -> u64 {
+            self.count().await.unwrap_or(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_health_check_is_a_real_round_trip() {
+        let (_dir, backend) = temp_sqlite().await;
+        backend.seed_if_missing(&seed()).await.unwrap();
+
+        match backend.health_check().await {
+            ConnectionStatus::Connected {
+                record_count,
+                latency_ms,
+            } => {
+                assert_eq!(record_count, 3);
+                assert!(latency_ms < 5_000);
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        assert_eq!(backend.driver_kind(), DatabaseDriver::SQLite);
+        assert!(GetListParams::default().pagination.per_page > 0);
+    }
+
+    #[tokio::test]
+    async fn probe_reports_unimplemented_drivers_instead_of_pretending() {
+        let error = probe_sql(DatabaseDriver::MongoDB, "mongodb://localhost:27017/x", 1)
+            .await
+            .unwrap_err();
+        assert!(error.contains("no storage adapter"));
+        let error = probe_sql(DatabaseDriver::Firestore, "firestore://projects/x", 1)
+            .await
+            .unwrap_err();
+        assert!(error.contains("no storage adapter"));
+    }
+
+    #[tokio::test]
+    async fn probe_sqlite_measures_real_latency_and_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/probe.db", dir.path().display());
+
+        let (latency, rows) = probe_sql(DatabaseDriver::SQLite, &uri, 1).await.unwrap();
+        assert!(latency < 5_000);
+        assert_eq!(rows, 0);
+
+        let (latency, rows) = probe_sql(DatabaseDriver::SQLite, &uri, 1).await.unwrap();
+        assert!(latency < 5_000);
+        assert_eq!(rows, 0);
+    }
+}

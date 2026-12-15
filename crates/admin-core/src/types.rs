@@ -1,6 +1,7 @@
 //! Core value types shared between the WASM client and the Axum backend.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Display;
 
 /// A type-safe identifier for any persisted record.
@@ -238,13 +239,22 @@ impl<T> GetListResult<T> {
 }
 
 /// The shared HTTP query-string contract between `admin-rest` and `admin-axum`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `filters` carries structured field predicates (the `f_<field>=` pairs) and
+/// `trash` selects the soft-delete view. Both are applied **before** pagination
+/// by `admin_core::querying::apply_list_query`, which is what makes
+/// `get_many_reference` correct.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RestListQuery {
     pub page: Option<u64>,
     pub per_page: Option<u64>,
     pub sort_field: Option<String>,
     pub sort_order: Option<SortOrder>,
     pub search: Option<String>,
+    #[serde(default)]
+    pub trash: crate::trash::TrashFilter,
+    #[serde(default)]
+    pub filters: HashMap<String, serde_json::Value>,
 }
 
 impl From<&GetListParams> for RestListQuery {
@@ -255,6 +265,13 @@ impl From<&GetListParams> for RestListQuery {
             sort_field: params.sort.as_ref().map(|s| s.field.clone()),
             sort_order: params.sort.as_ref().map(|s| s.order),
             search: params.filter.search.clone(),
+            trash: crate::trash::TrashFilter::ActiveOnly,
+            filters: params
+                .filter
+                .fields
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
         }
     }
 }
@@ -270,7 +287,11 @@ impl RestListQuery {
             }),
             filter: QueryFilter {
                 search: self.search.clone(),
-                fields: serde_json::Map::new(),
+                fields: self
+                    .filters
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
             },
         }
     }

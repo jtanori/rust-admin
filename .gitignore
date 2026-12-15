@@ -21,3 +21,6 @@ docs/book
 
 # Generated local audit dump
 repo_audit.md
+
+# Local database files created by the demo connection registry
+data/

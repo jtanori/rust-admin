@@ -93,22 +93,13 @@ impl DataProvider for RestDataProvider {
         params: GetListParams,
     ) -> Result<GetListResult<serde_json::Value>, DataError> {
         let wire = RestListQuery::from(&params);
-        let mut pairs: Vec<(&str, String)> = vec![
-            ("page", wire.page.unwrap_or(1).to_string()),
-            ("per_page", wire.per_page.unwrap_or(25).to_string()),
-        ];
-
-        if let Some(field) = wire.sort_field {
-            pairs.push(("sort_field", field));
-        }
-        if let Some(order) = wire.sort_order {
-            pairs.push(("sort_order", order.as_str().to_string()));
-        }
-        if let Some(search) = wire.search {
-            if !search.trim().is_empty() {
-                pairs.push(("search", search));
-            }
-        }
+        // One shared encoder for every query feature (paging, sort, search,
+        // structured filters, trash) so the client and server never disagree.
+        let pairs = admin_core::querying::list_query_to_pairs(&wire);
+        let pairs: Vec<(&str, String)> = pairs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone()))
+            .collect();
 
         let response = Request::get(&self.url(resource))
             .query(pairs)
