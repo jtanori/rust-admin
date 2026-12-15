@@ -257,10 +257,11 @@ can ride on a git branch.
 
 ```
 sandbox-vendor/
-├── vendor.tar.gz              # `tar czf vendor.tar.gz vendor` from `cargo vendor vendor`   (required for --workspace)
+├── vendor.tar.gz              # `cargo vendor --locked` tarball (top-level dir: vendor/)    (required for --workspace)
 ├── cargo-vendor-config.toml   # stdout of `cargo vendor` — the [source."…"] tables it prints  (optional, recommended)
 ├── bin.tar.gz                 # flat prebuilt host binaries -> $PREFIX/bin                  (optional, for trunk/mdbook/…)
-└── sha256sum.txt              # "<sha256>  <file>" per line, for the tarballs               (optional but verified)
+├── sha256sum.txt              # "<sha256>  <file>" per line, for the tarballs               (optional but verified)
+└── Cargo.lock.sha256          # SHA-256 of the Cargo.lock these artifacts were built from  (optional; stale-branch warning)
 ```
 
 `vendor.tar.gz` must have a top-level `vendor/` directory. `cargo-vendor-config.toml`
@@ -272,9 +273,39 @@ it the bootstrap falls back to `[source.crates-io] → vendored-sources`.
 `x86_64-unknown-linux-gnu`, because they are extracted straight into
 `$PREFIX/bin`. Recommended `bin.tar.gz` contents for this repo: `trunk`,
 `wasm-bindgen` (must match the `wasm-bindgen` crate version in `Cargo.lock` —
-currently **0.2.130**), `mdbook`, `cargo-nextest`.
+currently **0.2.130**), `wasm-bindgen-test-runner` (same release as
+`wasm-bindgen`; it ships in the same wasm-bindgen GitHub release tarball),
+`mdbook`, `cargo-nextest`. The provisioner checks `wasm-bindgen --version`
+against `Cargo.lock` and aborts on skew (trunk's bindgen step rejects a
+mismatched CLI).
 
-**On a machine with open network (or CI) — self-contained provisioning script
+**Automated on `main`: the `sandbox-vendor` GitHub Actions workflow
+(`.github/workflows/sandbox-vendor.yml`).** On every push to `main` that touches
+`Cargo.lock` or the two scripts (and on manual `workflow_dispatch`, with an
+optional `force` input), CI on `ubuntu-latest`:
+
+1. installs the pinned tool set with `taiki-e/install-action@v2` —
+   `trunk`, `mdbook`, `cargo-nextest`, and `wasm-bindgen-cli@<version>` where the
+   version is read from `Cargo.lock` (`wasm-bindgen-cli`'s release tarball also
+   contains `wasm-bindgen-test-runner`);
+2. runs `scripts/provision_sandbox_vendor.sh` with `SKIP_IF_UNCHANGED=1`
+   (a no-op when the branch already matches `Cargo.lock` and those binaries) and
+   `REQUIRE_BINS=1` (a missing tool fails the job instead of shipping a partial
+   `bin.tar.gz`), pushing with a token URL through `VENDOR_URL`;
+3. verifies the published branch the way the sandbox consumes it: a fresh
+   prefix, `bootstrap_rust_npm.sh --branch-only --restricted`, then
+   `trunk --version`, `mdbook --version`, `cargo nextest --version`,
+   `wasm-bindgen --version` = lock version, and `cargo check --workspace
+   --offline --locked` against the vendored sources.
+
+Pull requests that change either script run a `dry-run` job instead: the
+provisioner with `DRY_RUN=1`, a checksum verification of the artifacts, and the
+same simulated-sandbox install against a throwaway local bare remote. Nothing is
+published from PRs. The workflow needs the repository's default
+`GITHUB_TOKEN` to have write access (`permissions: contents: write` is declared
+on the job, which works for this public repo's standard token settings).
+
+**On any machine with open network — the same provisioning script
 (`scripts/provision_sandbox_vendor.sh`):**
 
 ```bash
@@ -282,19 +313,29 @@ currently **0.2.130**), `mdbook`, `cargo-nextest`.
 WITH_BINS=0 ./scripts/provision_sandbox_vendor.sh          # vendor only
 BIN_NAMES="trunk wasm-bindgen" ./scripts/provision_sandbox_vendor.sh
 BIN_EXTRA="cargo/trunk cargo/wasm-bindgen" ./scripts/provision_sandbox_vendor.sh
+REQUIRE_BINS=1 ./scripts/provision_sandbox_vendor.sh       # fail if a tool is missing
+SKIP_IF_UNCHANGED=1 ./scripts/provision_sandbox_vendor.sh  # no-op if the branch is current
+VENDOR_URL="https://x-access-token:$TOKEN@github.com/OWNER/REPO.git" ./scripts/provision_sandbox_vendor.sh
 DRY_RUN=1 ./scripts/provision_sandbox_vendor.sh            # tarballs in ./sandbox-vendor-out/, no push
 ```
 
-It runs `cargo vendor`, tars it, captures the source-mapping snippet, packs
-whichever tools it finds in `$PATH` / `~/.cargo/bin` (or explicit `BIN_EXTRA`
-paths relative to the repo), writes `sha256sum.txt`, commits to a fresh orphan
-history and `git push --force`es it to `origin sandbox-vendor`. It never touches
-your working branch. It is a **host-only** tool: run it in the sandbox and it
-probes crates.io, sees it is blocked, prints a note and exits 0 (it cannot
-vendor crates it cannot reach); `FORCE=1` overrides. (A real `cargo vendor` of this 336-crate lockfile has not
-been run in the sandbox — it needs `static.crates.io` — so treat the first host
-run as a smoke test of the script; it was verified end-to-end against a small
-git-dep crate with a local bare remote, and the receiving side is fully tested.)
+It runs `cargo vendor --locked`, tars it, captures the source-mapping snippet,
+packs whichever tools it finds in `$PATH` / `~/.cargo/bin` (or explicit
+`BIN_EXTRA` paths relative to the repo) after checking `wasm-bindgen` against
+`Cargo.lock`, writes `sha256sum.txt` and `Cargo.lock.sha256`, refuses to proceed
+when a tarball would exceed GitHub's 100 MB file limit (`MAX_FILE_MB`, default
+99), commits to a fresh orphan history and `git push --force`es it to
+`origin sandbox-vendor` (or `VENDOR_URL`). It never touches your working branch.
+`SKIP_IF_UNCHANGED=1` compares `Cargo.lock.sha256` and the SHA-256 of every
+packed binary with the published branch, so a pinned tool upgrade also
+republishes; `--force` overrides. It is a **host-only** tool: run it in the
+sandbox and it probes crates.io, sees it is blocked, prints a note and exits 0
+(it cannot vendor crates it cannot reach); `FORCE=1` overrides. (A real
+`cargo vendor` of this 336-crate lockfile has not been run in the sandbox — it
+needs `static.crates.io` — so the first CI/host run is the smoke test; the
+script was verified end-to-end against a small zero-dependency crate with a
+local bare remote, including `SKIP_IF_UNCHANGED`, `REQUIRE_BINS`, `VENDOR_URL`,
+the version guard and the size guard, and the receiving side is fully tested.)
 
 **In the sandbox, `scripts/bootstrap_rust_npm.sh` does the rest automatically:**
 
@@ -315,6 +356,11 @@ directory = "/home/user/.cargo-vendor-<lockhash>/vendor"
 
 5. **`bin.tar.gz`** → `$PREFIX/bin/` (the directory with `rustc`/`cargo`, already on `PATH`), `chmod +x`, and the branch commit SHA is recorded in `$PREFIX/.sandbox-bin-sha` so a new branch commit re-extracts the tools while keeping the already-extracted vendor directory.
 
+`Cargo.lock.sha256` (when present) is compared with the local lockfile; a
+mismatch prints a warning (`sandbox-vendor was built for a different
+Cargo.lock …`) and tells you to re-provision — the artifacts may not match
+local sources.
+
 The lock hash is the first 12 hex of `sha256(Cargo.lock)`, so a `Cargo.lock`
 change invalidates the pairing automatically. Flags/env: `--branch-only` (skip
 the npm toolchain install), `--no-vendor` / `--no-branch` (skip this part),
@@ -334,19 +380,26 @@ mdbook build docs                                       # needs mdbook from bin.
 
 **Caveats (read before trusting it):**
 
-* **It only works if someone with open network has provisioned the branch.**
-  Inside the sandbox `cargo vendor` cannot create it. `git ls-remote` on this
-  repo today shows only `main` and `arena/…-rust-admin`; no `sandbox-vendor`
-  exists yet. The script prints a clear note when it is missing; it does not
-  pretend to succeed.
+* **It only works once the branch has been provisioned.** Inside the sandbox
+  `cargo vendor` cannot create it; the `sandbox-vendor` workflow on `main` (or
+  `scripts/provision_sandbox_vendor.sh` on any host with network) does. Until
+  the first successful run exists, `git ls-remote` shows no `sandbox-vendor`;
+  the bootstrap prints a clear note when it is missing and does not pretend to
+  succeed.
 * **`bin.tar.gz` is executable code from a branch you choose to trust** — it is
   hash-checked against `sha256sum.txt`, but the hashes live in the same branch.
   Only point `VENDOR_REMOTE`/`VENDOR_BRANCH` at a repo you control.
 * **Version matching for `wasm-bindgen`:** the CLI version must equal the
   `wasm-bindgen` crate version in `Cargo.lock` (0.2.130 here) or trunk's
-  bindgen step refuses to run. `trunk`, `mdbook`, `cargo-nextest` have no such
-  pin; `audit/ENVIRONMENT.md` from the reference setup used trunk 0.22.2 and
-  Rust 1.99.1.
+  bindgen step refuses to run. The provisioner enforces this, and the workflow
+  derives the installed `wasm-bindgen-cli@<version>` from the lockfile, so the
+  pin follows `Cargo.lock` automatically. `trunk`, `mdbook`, `cargo-nextest`
+  have no such pin (the workflow takes their latest release via
+  `install-action`); `audit/ENVIRONMENT.md` from the reference setup used trunk
+  0.22.2 and Rust 1.99.1. If `Cargo.lock` ever pins a `wasm-bindgen` release
+  that `taiki-e/install-action`'s manifest does not list yet, the workflow's
+  `fallback: none` fails on purpose — bump the action or install that CLI
+  yourself and pass it through `BIN_EXTRA`.
 * **`Cargo.lock` is pinned.** Any dependency change invalidates the vendor
   pairing. For an agent that must *add* a crate: use a `git = "https://github.com/..."`
   dep only if the crate has no registry deps (§2.8), or re-provision on the host.
@@ -364,16 +417,25 @@ mdbook build docs                                       # needs mdbook from bin.
 
 **Verified mechanics** (simulated end-to-end with local bare remotes):
 `provision_sandbox_vendor.sh` producing `vendor.tar.gz` + `bin.tar.gz` +
-`cargo-vendor-config.toml` + `sha256sum.txt` and pushing an orphan branch;
+`cargo-vendor-config.toml` + `sha256sum.txt` + `Cargo.lock.sha256` and pushing
+an orphan branch; the `wasm-bindgen` version guard (aborts on 0.2.129 vs
+0.2.130), `REQUIRE_BINS=1` failure on a missing tool, `SKIP_IF_UNCHANGED=1`
+no-op / re-publish on a new lockfile, a changed binary or a missing
+`bin.tar.gz`, `VENDOR_URL` pushing to a different remote, the `MAX_FILE_MB`
+guard, vendor-only publishing (previously exited 1 on a `set -e` quirk — fixed),
+a zero-dependency lockfile (where `cargo vendor` emits no `vendor/` dir);
 bootstrap vendor extraction + config (crates-io and `git+https` mappings, the
 latter via the snippet), idempotent re-run preserving the snippet, checksum
-mismatch rejection (exit 1), `bin.tar.gz` extraction into `$PREFIX/bin` with
-exec bits, re-extract on a new branch commit (`.sandbox-bin-sha`), vendor-only
-branches, missing-branch notes, unsafe-path archive rejection, and
-`cargo build --offline` resolving both a registry crate (hand-built vendor dir
-with `.cargo-checksum.json`) and a git dependency from the shipped snippet.
-**Not** exercised: a real `cargo vendor` of this 336-crate lockfile and a real
-`trunk build` / `mdbook build` (need the provisioned branch + host artifacts).
+mismatch rejection (exit 1), the stale-`Cargo.lock` warning, `bin.tar.gz`
+extraction into `$PREFIX/bin` with exec bits (all five tools incl.
+`wasm-bindgen-test-runner`), re-extract on a new branch commit
+(`.sandbox-bin-sha`), vendor-only branches, missing-branch notes, unsafe-path
+archive rejection, and `cargo build --offline` resolving both a registry crate
+(hand-built vendor dir with `.cargo-checksum.json`) and a git dependency from
+the shipped snippet. **Not** exercised: a real `cargo vendor` of this 336-crate
+lockfile, the `sandbox-vendor` workflow itself (first run is on `main`), and a
+real `trunk build` / `mdbook build` (need the provisioned branch + host
+artifacts).
 
 ## 3. What is blocked, and why
 
@@ -403,8 +465,8 @@ branch is absent, the acceptance gate (`scripts/verify.sh`: fmt → clippy → t
 wasm check) cannot be run end-to-end in this sandbox — say so explicitly rather
 than pretending a check passed. If the branch exists and the bootstrap has
 pulled it, fmt/clippy/test can run with `--offline`; the wasm check
-(`cargo check -p crm-demo --target wasm32-unknown-unknown`) can too, but
-`trunk build` cannot (no trunk binary).
+(`cargo check -p crm-demo --target wasm32-unknown-unknown`) can too, and so can
+`trunk build` / `mdbook build` when `bin.tar.gz` shipped the tools.
 
 ### 3.2 What *does* work despite the block
 
