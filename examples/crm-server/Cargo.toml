@@ -1,0 +1,17 @@
+[package]
+name = "crm-server"
+description = "Axum backend serving every CRM resource with SSE delta broadcast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+admin-axum.workspace = true
+crm-shared.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tower-http.workspace = true

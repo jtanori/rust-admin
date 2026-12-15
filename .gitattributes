@@ -1,0 +1,37 @@
+# Normalize line endings in the repository; check out LF everywhere.
+* text=auto eol=lf
+
+# Source & config (explicit so diffs are readable on every platform)
+*.rs      text diff=rust
+*.toml    text
+*.lock    text
+*.md      text
+*.yml     text
+*.yaml    text
+*.json    text
+*.html    text
+*.css     text
+*.js      text
+*.sh      text eol=lf
+Dockerfile text
+
+# Compiled / binary assets
+*.wasm    binary
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.gif     binary
+*.ico     binary
+*.woff    binary
+*.woff2   binary
+*.gz      binary
+*.br      binary
+
+# Generated files: keep them out of language stats and collapse their diffs
+Cargo.lock                           linguist-generated=true -diff
+examples/crm-demo/package-lock.json  linguist-generated=true -diff
+examples/crm-demo/tailwind.css       linguist-generated=true
+dist/**                              linguist-generated=true
+
+# Docs
+docs/src/**/*.md linguist-documentation=true

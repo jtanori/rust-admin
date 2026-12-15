@@ -1,0 +1,20 @@
+/target
+**/target
+/dist
+**/dist
+/tailwind.css
+examples/crm-demo/tailwind.css
+node_modules/
+examples/crm-demo/node_modules/
+**/*.rs.bk
+.DS_Store
+.env
+*.log
+/book
+docs/book
+
+# Editor / tooling
+.idea/
+*.iml
+*.profraw
+/coverage/

@@ -1,0 +1,162 @@
+# Command palette & keyboard UX
+
+Rust-Admin is keyboard-first: navigation, search, roles, chaos mode and undo/redo
+all have chords.
+
+## Global shortcuts
+
+| Chord | Action |
+| :--- | :--- |
+| `⌘K` / `Ctrl+K` | toggle the command palette |
+| `↑` `↓` | move the palette selection |
+| `Enter` | run the selected command |
+| `Esc` | close the palette / drawer |
+| `⌘Z` | undo the last mutation |
+| `⌘⇧Z` | redo |
+| `/` | focus the filter input (when not typing) |
+| Double-click | inline edit a cell |
+| `Enter` / `Tab` | commit an inline edit |
+| `Esc` | cancel an inline edit |
+
+`install_global_shortcuts` registers one window listener at the app root:
+
+```rust
+let shortcuts = ShortcutController::new();
+install_global_shortcuts(shortcuts);
+provide_context(shortcuts);
+```
+
+`ShortcutController` exposes:
+
+```rust
+shortcuts.command_palette     // RwSignal<bool>
+shortcuts.register_undo(handler)
+shortcuts.trigger_undo(redo: bool)
+```
+
+Resource pages register their own undo handler on mount, so `⌘Z` always targets the
+visible resource.
+
+> **🔒 Security invariant:** `/` and `c`-style chords are ignored while focus is in
+> an `<input>`, `<textarea>` or `<select>`, so typing a filter never triggers a
+> navigation command.
+
+## The palette
+
+```rust
+let command_items = vec![
+    CommandItem::new("nav:customers", "Go to Customers (100,000 rows)", "Navigation")
+        .shortcut("G C"),
+    CommandItem::new("rbac:viewer", "Switch role to Viewer (read-only)", "RBAC Security")
+        .shortcut("R 3"),
+    CommandItem::new("action:chaos", "Toggle simulated server error", "Chaos Engineering")
+        .shortcut("⌘ E"),
+];
+
+view! {
+    <CommandPalette
+        is_open=Signal::derive(move || cmd_open.get())
+        set_open=cmd_open.write_only()
+        items=command_items
+        on_select=Callback::new(move |id| match id.as_str() {
+            "nav:customers" => set_active.set("customers".into()),
+            "rbac:viewer"   => auth.switch_role(Role::Viewer),
+            "action:chaos"  => set_simulate_error.update(|v| *v = !*v),
+            _ => {}
+        })
+    />
+}
+```
+
+Commands are plain strings, so the CLI can register new ones by patching a single
+line. Filtering is case-insensitive across label, category and id.
+
+## The smart query DSL
+
+The filter input accepts structured predicates in addition to free text:
+
+```text
+status:Active amount:>5000 -stage:Lost acme
+```
+
+| Token | Meaning |
+| :--- | :--- |
+| `field:value` | equality (case-insensitive, numeric when both sides parse) |
+| `-field:value` | negation |
+| `field:>N` | numeric greater-than |
+| `field:<N` | numeric less-than |
+| `field:~text` | case-insensitive contains |
+| `bare words` | free text across `searchable` columns |
+
+Parsing is pure:
+
+```rust
+use admin_core::ParsedSmartQuery;
+
+let query = ParsedSmartQuery::parse("status:Active amount:>5000 acme");
+assert!(query.matches(&customer));
+let filtered = query.filter(&rows);
+```
+
+`resource_page` splits the work: free-text terms go to the provider (`search=`),
+structured predicates are applied locally. That way the DSL works against any
+backend without teaching it a query language.
+
+### Saved views
+
+```rust
+use admin_core::SavedViewPreset;
+
+let views = load_saved_views("rust-admin:views:customers"); // localStorage
+set_views.update(|list| list.push(SavedViewPreset::new("vip", "VIP accounts", "amount:>50000")));
+persist_saved_views("rust-admin:views:customers", &views.get_untracked());
+```
+
+The bar ships with defaults (`All`, `Active`, `Pending`, `High Value > $50k`);
+custom presets are appended and persisted. `on_delete_view` removes one.
+
+## Time-travel undo
+
+Unlike a timer-based "undo window", Rust-Admin keeps reversible snapshots:
+
+```rust
+pub struct UndoCommand<T> {
+    pub label: String,
+    pub before_rows: Vec<T>,
+    pub after_rows: Vec<T>,
+    pub affected_ids: Vec<RecordId>,
+}
+```
+
+`UndoRedoController<T>` keeps two stacks (20 entries by default). Undo:
+
+1. pops the command,
+2. restores `before_rows` into the visible `Vec<T>`,
+3. sends a compensating `update` (or re-inserts deleted rows),
+4. pushes the command onto the redo stack,
+5. toasts the label.
+
+Redo does the mirror image. Both run at 0 ms in the UI; the backend calls are
+fire-and-forget.
+
+## Toasts
+
+```rust
+let toaster = expect_context::<ToastController>();
+toaster.success("Saved Customers #42", "Committed by Sarah Connor (Admin)");
+toaster.error("Rollback", "HTTP 403 — UI restored.");
+toaster.info("Undo", "Update Customers #42");
+toaster.warning("Export large", "…");
+```
+
+Toasts auto-dismiss after 3.8 s and the stack keeps at most four entries.
+
+## Theme
+
+`toggle_dark_mode()` toggles the `dark` class on `<html>`; `set_dark_mode(bool)` and
+`is_dark_mode()` are available for persistence. Tailwind is configured with
+`darkMode: "class"`.
+
+---
+
+Next: [Analytics dashboard →](analytics-dashboard.md)

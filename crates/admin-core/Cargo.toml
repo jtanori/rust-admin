@@ -1,0 +1,19 @@
+[package]
+name = "admin-core"
+description = "Headless data contracts, RBAC policies and exporters for Rust-Admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

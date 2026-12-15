@@ -1,0 +1,13 @@
+[package]
+name = "admin-dashboard"
+description = "Pure-Rust SVG chart engine, KPI cards and executive overview"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+admin-ui.workspace = true
+leptos.workspace = true
+serde.workspace = true

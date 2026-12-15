@@ -1,0 +1,11 @@
+[package]
+name = "admin-sqlx"
+description = "SQL-injection-proof sqlx query builder for Rust-Admin resources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+sqlx.workspace = true

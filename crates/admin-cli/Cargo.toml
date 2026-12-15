@@ -1,0 +1,19 @@
+[package]
+name = "admin-cli"
+description = "cargo-admin: resource scaffolding CLI for Rust-Admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cargo-admin"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+heck.workspace = true
+colored.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

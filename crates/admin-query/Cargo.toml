@@ -1,0 +1,15 @@
+[package]
+name = "admin-query"
+description = "Stale-while-revalidate cache, optimistic mutations and FK batching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+leptos.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen-futures.workspace = true
+gloo-timers.workspace = true

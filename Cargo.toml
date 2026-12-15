@@ -1,0 +1,116 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/admin-core",
+    "crates/admin-forms",
+    "crates/admin-macros",
+    "crates/admin-query",
+    "crates/admin-ui",
+    "crates/admin-grid",
+    "crates/admin-leptos",
+    "crates/admin-rest",
+    "crates/admin-axum",
+    "crates/admin-sqlx",
+    "crates/admin-dashboard",
+    "crates/admin-cli",
+    "examples/crm-shared",
+    "examples/crm-server",
+    "examples/crm-demo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Rust-Admin Contributors"]
+
+[workspace.dependencies]
+# --- Internal crates -------------------------------------------------------
+admin-core = { path = "crates/admin-core", version = "0.1.0" }
+admin-forms = { path = "crates/admin-forms", version = "0.1.0" }
+admin-macros = { path = "crates/admin-macros", version = "0.1.0" }
+admin-query = { path = "crates/admin-query", version = "0.1.0" }
+admin-ui = { path = "crates/admin-ui", version = "0.1.0" }
+admin-grid = { path = "crates/admin-grid", version = "0.1.0" }
+admin-leptos = { path = "crates/admin-leptos", version = "0.1.0" }
+admin-rest = { path = "crates/admin-rest", version = "0.1.0" }
+admin-axum = { path = "crates/admin-axum", version = "0.1.0" }
+admin-sqlx = { path = "crates/admin-sqlx", version = "0.1.0" }
+admin-dashboard = { path = "crates/admin-dashboard", version = "0.1.0" }
+admin-cli = { path = "crates/admin-cli", version = "0.1.0" }
+crm-shared = { path = "examples/crm-shared", version = "0.1.0" }
+
+# --- Serialization --------------------------------------------------------
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+async-trait = "0.1"
+thiserror = "2.0"
+
+# --- Leptos / WASM --------------------------------------------------------
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlAnchorElement",
+    "HtmlButtonElement",
+    "HtmlTableRowElement",
+    "KeyboardEvent",
+    "MouseEvent",
+    "DomTokenList",
+    "Performance",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "DragEvent",
+    "DataTransfer",
+    "File",
+    "FileList",
+    "FileReader",
+    "Event",
+    "EventTarget",
+    "Node",
+    "Storage",
+    "Location",
+    "History",
+] }
+console_error_panic_hook = "0.1"
+gloo-net = { version = "0.6", features = ["http", "json", "eventsource"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+futures = "0.3"
+
+# --- Proc macros ----------------------------------------------------------
+syn = { version = "2.0", features = ["full", "extra-traits"] }
+quote = "1.0"
+proc-macro2 = "1.0"
+
+# --- Backend --------------------------------------------------------------
+axum = "0.7"
+tokio = { version = "1.40", features = ["full"] }
+tower = { version = "0.4", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors"] }
+sqlx = { version = "0.7", default-features = false, features = [
+    "sqlite",
+    "postgres",
+] }
+async-stream = "0.3"
+
+# --- CLI ------------------------------------------------------------------
+clap = { version = "4.5", features = ["derive", "cargo"] }
+heck = "0.5"
+colored = "2.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"

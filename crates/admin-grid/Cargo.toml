@@ -1,0 +1,14 @@
+[package]
+name = "admin-grid"
+description = "100k+ row virtual data grid, inline cell editing and tree grid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+admin-ui.workspace = true
+leptos.workspace = true
+wasm-bindgen.workspace = true
+web-sys.workspace = true

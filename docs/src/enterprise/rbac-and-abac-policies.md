@@ -1,0 +1,169 @@
+# RBAC & ABAC policies
+
+Rust-Admin enforces permissions twice: in the browser (hide/disable) and in the
+Axum handlers (reject). The client is a convenience; the server is the boundary.
+
+## Roles
+
+```rust
+pub enum Role { Admin, Editor, Viewer }
+
+impl Role {
+    fn can_read(&self)   -> bool { true }
+    fn can_create(&self) -> bool { matches!(self, Admin | Editor) }
+    fn can_edit(&self)   -> bool { matches!(self, Admin | Editor) }
+    fn can_delete(&self) -> bool { matches!(self, Admin) }
+    fn can_audit(&self)  -> bool { matches!(self, Admin) }
+}
+```
+
+| Capability | Admin | Editor | Viewer |
+| :--- | :---: | :---: | :---: |
+| Read | ✅ | ✅ | ✅ |
+| Create / Edit | ✅ | ✅ | ❌ |
+| Bulk edit | ✅ | ✅ | ❌ |
+| Delete / bulk delete | ✅ | ❌ | ❌ |
+| Audit log | ✅ | ✅ | ✅ (read) |
+
+## Session controller
+
+```rust
+let auth = AuthController::new(Some(UserIdentity::demo_admin()));
+provide_context(auth);
+
+auth.login(UserIdentity::demo_editor());
+auth.switch_role(Role::Viewer);
+auth.logout();
+```
+
+`auth.role` is a `ReadSignal<Role>` and is handed to the REST provider, so every
+request carries the current role:
+
+```rust
+let provider = RestDataProvider::new(API_BASE)
+    .with_role_signal(auth.role);
+```
+
+The server reads `x-admin-role` and rejects mutations for `Viewer` with `403`:
+
+```rust
+let role = role_from(&headers);
+if !role.can_edit() {
+    return Err((StatusCode::FORBIDDEN, format!("RBAC denied: {role}")));
+}
+```
+
+A forged role header is therefore the *only* thing between a viewer and a write —
+which is why the demo's login screen is a persona switcher, not a real auth
+system. Production deployments should resolve the role from a verified session
+and ignore the header (see [Production deployment](../recipes/production-deployment.md)).
+
+## Field-level permissions
+
+```rust
+pub enum FieldPermission { ReadWrite, ReadOnly, Masked, Hidden }
+```
+
+The default `EnterprisePolicy<T>` implementation:
+
+* **Admin** — `ReadWrite` everywhere.
+* **Editor** — `ReadOnly` for `id`, `created_at`, `updated_at`; `ReadWrite` otherwise.
+* **Viewer** — `Masked` for keys containing `email`, `salary`, `margin`, `ssn`,
+  `phone`, `address`; `ReadOnly` otherwise.
+
+Masking keeps the domain and one character:
+
+```rust
+mask_sensitive_value("jane@acme.io") == "j•••@acme.io"
+mask_sensitive_value("1234")          == "••••••••"
+```
+
+The grid consults this per cell; CSV export uses the same columns, so masked values
+are never exported to a Viewer.
+
+## Row-level predicates
+
+```rust
+fn can_mutate_row(role: &Role, record: &T) -> Result<(), String>
+```
+
+Defaults:
+
+* **Admin** — always allowed.
+* **Editor** — blocked when `status == "Locked"`, or when a numeric field
+  (`amount`, `total_amount`, `price`) exceeds **100,000**.
+* **Viewer** — always blocked.
+
+The grid checks this before entering edit mode; the form checks it before submit;
+and `resource_page` maps a `403` to `AuditStatus::Denied` + rollback.
+
+## Overriding the policy
+
+The blanket impl covers every resource, so override by implementing the trait for
+a concrete type instead of relying on the default:
+
+```rust
+pub struct DealPolicy;
+
+impl EnterprisePolicy<Deal> for DealPolicy {
+    fn field_permission(role: &Role, key: &str) -> FieldPermission {
+        match (role, key) {
+            (Role::Viewer, "margin") => FieldPermission::Hidden,
+            (Role::Editor, "amount") => FieldPermission::ReadOnly,
+            _ => FieldPermission::ReadWrite,
+        }
+    }
+
+    fn can_mutate_row(role: &Role, deal: &Deal) -> Result<(), String> {
+        match role {
+            Role::Admin => Ok(()),
+            Role::Editor if deal.stage == "Closed Won" => {
+                Err("Closed-won deals are immutable for Editors.".into())
+            }
+            Role::Editor => Ok(()),
+            Role::Viewer => Err("Read-only.".into()),
+        }
+    }
+}
+```
+
+> **⚠️ Note:** a manual impl for `T` conflicts with the blanket impl in the same
+> crate graph. Keep a manual policy in the crate that owns the resource, or wrap the
+> resource in a newtype and implement the policy for the wrapper.
+
+## Auditing
+
+Every mutation path logs to `AuditController`:
+
+```rust
+audit.log(
+    &actor,
+    AuditAction::Update,
+    "customers",
+    id.to_string(),
+    format!("Saved Customer #{id}"),
+    AuditStatus::Committed,
+);
+```
+
+| Status | Meaning |
+| :--- | :--- |
+| `Committed` | server accepted |
+| `RolledBack` | server failed (4xx/5xx) and the UI was restored |
+| `Denied` | 403 — role lacked the capability |
+
+`AuditDrawer` renders the ledger newest-first with actor, role, timestamp, resource
+and target. Events are capped at 500 in memory.
+
+## Checklist
+
+1. **Server first.** Add the RBAC guard before the handler body — the client checks
+   are UX only.
+2. **Mask exports too.** If a column is `Masked` for a role, exclude it from CSV.
+3. **Audit denials.** A 403 without an audit entry hides an attack signal.
+4. **Do not trust `x-admin-role` in production.** Map it from your session
+   extractor.
+
+---
+
+Next: [Revision history & diffs →](revision-history-and-diffs.md)

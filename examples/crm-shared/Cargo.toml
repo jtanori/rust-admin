@@ -1,0 +1,20 @@
+[package]
+name = "crm-shared"
+description = "Resource models shared by the CRM demo frontend and Axum backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+admin-forms.workspace = true
+admin-ui.workspace = true
+admin-leptos.workspace = true
+leptos.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+futures.workspace = true

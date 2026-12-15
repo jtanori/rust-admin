@@ -1,0 +1,19 @@
+[package]
+name = "admin-ui"
+description = "shadcn/ui-inspired Leptos component library for Rust-Admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+admin-core.workspace = true
+admin-query.workspace = true
+leptos.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+gloo-timers.workspace = true

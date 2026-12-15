@@ -1,0 +1,166 @@
+# Virtual data grid
+
+The grid renders 100,000+ rows by mounting **18** of them.
+
+## The windowing math
+
+```rust
+pub fn calculate_virtual_window(
+    total_items: usize,
+    scroll_top: f64,
+    viewport_height: f64,
+    row_height: f64,
+    overscan: usize,
+) -> VirtualMetrics
+```
+
+```
+raw_start        = floor(scroll_top / row_height)
+visible_rows     = ceil(viewport_height / row_height)
+start_index      = max(0, raw_start - overscan)
+end_index        = min(total_items, raw_start + visible_rows + overscan)
+
+top_spacer_px    = start_index * row_height
+bottom_spacer_px = (total_items - end_index) * row_height
+visible_count    = end_index - start_index
+```
+
+With a 540 px viewport, 48 px rows and 6 overscan, that is
+`ceil(540/48) + 6 = 18` mounted `<tr>` elements — at 100 rows *and* at 100,000.
+
+The spacers are real table rows with an explicit height, so the browser's
+scrollbar stays proportional to the full dataset while only the slice exists in
+the DOM.
+
+> **💡 Why spacers instead of `transform`?** Table layout keeps sticky headers,
+> column sizing and screen-reader semantics for free. Transform-based virtual
+> scroll requires re-implementing all three.
+
+## Using the grid
+
+```rust
+use admin_grid::{virtual_data_grid, SelectionController};
+
+let selection = SelectionController::new();
+
+view! {
+    {virtual_data_grid::<Customer>(
+        filtered_rows,                       // Signal<Vec<Customer>>
+        Signal::derive(move || sort.get()),  // Signal<Option<Sort>>
+        Callback::new(move |next| set_sort.set(next)),
+        Callback::new(move |record| set_editing.set(Some(record))),
+        Signal::derive(move || auth.role.get().can_edit()),
+        Signal::derive(move || auth.role.get()),
+        selection,
+        Callback::new(move |(id, field, value)| { /* commit */ }),
+        540.0,  // viewport_height
+        48.0,   // row_height
+        6,      // overscan
+    )}
+}
+```
+
+Signals drive everything: sorting, selection, editing state and permissions.
+Changing `filtered_rows` re-computes the window; scrolling only updates
+`scroll_top`.
+
+## Sorting
+
+Clicking a sortable header cycles **Asc → Desc → None**:
+
+```rust
+Some(sort) if sort.field == key && sort.order == SortOrder::Asc  => Sort::desc(key),
+Some(sort) if sort.field == key && sort.order == SortOrder::Desc => None,
+_                                                                => Sort::asc(key),
+```
+
+The grid only emits a request; the provider decides how to sort. The Axum backend
+uses a numeric-aware comparator, so `"$1,200.00"` sorts above `"$900.00"`.
+
+## Selection
+
+`SelectionController` stores a `HashSet<RecordId>`:
+
+```rust
+selection.toggle(id);            // checkbox
+selection.select_all(ids);       // header checkbox / bulk "select N"
+selection.count();
+selection.ids();                 // Vec<RecordId>
+selection.snapshot();            // HashSet for undo
+selection.restore(snapshot);
+```
+
+Checking the header selects every filtered row (the demo caps "select all" at
+5,000 in the bulk toolbar to keep renders predictable). Selection is O(1) per
+row regardless of dataset size.
+
+## Inline editing
+
+Double-click a cell whose `FieldPermission` is `ReadWrite`:
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` / `Tab` | commit the draft |
+| `Escape` | cancel |
+| blur | commit (matching spreadsheet behaviour) |
+
+Select-backed fields render a `<select>` instead of a text input. Commits go
+through the same callback as Kanban drag-and-drop:
+
+```rust
+Callback::new(move |(id, field, value)| {
+    // 1. record the before/after pair
+    // 2. set_data.update → T::set_field_value
+    // 3. query_client.optimistic_update
+    // 4. provider.update::<T>(…)
+    // 5. on error: restore the row + rollback the cache
+})
+```
+
+Because the grid is virtualized, committing a cell never re-renders rows outside
+the window.
+
+## RBAC inside the grid
+
+The grid asks `EnterprisePolicy::<T>::field_permission(role, key)` for every cell:
+
+* `ReadWrite` → editable text/select.
+* `ReadOnly` → visible, not editable.
+* `Masked` → `•••` via `mask_sensitive_value` (emails keep the domain).
+* `Hidden` → an em dash.
+
+Row-level predicates run before an edit starts, so an Editor cannot modify a
+`Locked` row or an amount above the approval threshold.
+
+## Tree grid
+
+```rust
+virtual_tree_grid::<Category>(
+    rows,
+    selection,
+    on_edit_row,
+    expanded_ids,      // RwSignal<HashSet<RecordId>>
+    520.0,
+    44.0,
+    6,
+)
+```
+
+`flatten_visible_tree` performs a DFS over a `children_map`, emits only the
+children of expanded nodes, and guards against cycles with a visited set. The
+result is a flat `Vec<FlattenedTreeNode<T>>` with `depth`, `has_children` and
+`child_count`, which the same virtualization math then windows.
+
+## Performance rules
+
+1. **Keep `row_height` fixed.** Variable heights require a measurement pass.
+2. **Do not render per-row closures that read global signals.** Read them once in
+   the page and pass derived signals down.
+3. **Cap "select all".** Selecting 100,000 IDs is fine for the `HashSet`, but the
+   bulk toolbar and exports become slow; the demo caps at 5,000.
+4. **Virtualize the data, not the truth.** The full `Vec<T>` stays in memory; only
+   the DOM is windowed.
+
+---
+
+Next: [Kanban & trees →](kanban-and-trees.md)

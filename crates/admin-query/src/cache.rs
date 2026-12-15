@@ -1,0 +1,377 @@
+//! Stale-while-revalidate query cache with optimistic mutation rollback.
+
+use admin_core::{AdminResource, GetListParams, GetListResult, RecordId};
+use leptos::prelude::*;
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QueryKey {
+    pub resource: String,
+    pub params_hash: String,
+}
+
+impl QueryKey {
+    pub fn new(resource: &str, params: &GetListParams) -> Self {
+        let params_hash = serde_json::to_string(params).unwrap_or_default();
+        Self {
+            resource: resource.to_string(),
+            params_hash,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CacheEntry {
+    pub payload: serde_json::Value,
+    pub total: u64,
+}
+
+/// Opaque pre-mutation snapshot that can be restored verbatim.
+#[derive(Clone, Debug, Default)]
+pub struct CacheSnapshot {
+    entries: Vec<(QueryKey, CacheEntry)>,
+}
+
+impl CacheSnapshot {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone)]
+pub struct QueryClient {
+    entries: Arc<Mutex<HashMap<QueryKey, CacheEntry>>>,
+    pub hits: ReadSignal<u64>,
+    set_hits: WriteSignal<u64>,
+    pub misses: ReadSignal<u64>,
+    set_misses: WriteSignal<u64>,
+    pub rollbacks: ReadSignal<u64>,
+    set_rollbacks: WriteSignal<u64>,
+}
+
+impl Default for QueryClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl QueryClient {
+    pub fn new() -> Self {
+        let (hits, set_hits) = signal(0u64);
+        let (misses, set_misses) = signal(0u64);
+        let (rollbacks, set_rollbacks) = signal(0u64);
+
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            hits,
+            set_hits,
+            misses,
+            set_misses,
+            rollbacks,
+            set_rollbacks,
+        }
+    }
+
+    /// Serves a cached page in 0ms when present.
+    pub fn get_cached_list<T: DeserializeOwned>(&self, key: &QueryKey) -> Option<GetListResult<T>> {
+        let entries = lock(&self.entries);
+        let Some(entry) = entries.get(key) else {
+            drop(entries);
+            self.set_misses.update(|count| *count += 1);
+            return None;
+        };
+
+        let payload = entry.payload.clone();
+        let total = entry.total;
+        drop(entries);
+
+        match serde_json::from_value::<Vec<T>>(payload) {
+            Ok(data) => {
+                self.set_hits.update(|count| *count += 1);
+                Some(GetListResult { data, total })
+            }
+            Err(_) => {
+                self.set_misses.update(|count| *count += 1);
+                None
+            }
+        }
+    }
+
+    pub fn set_cached_list<T: Serialize>(&self, key: QueryKey, data: &[T], total: u64) {
+        if let Ok(payload) = serde_json::to_value(data) {
+            lock(&self.entries).insert(key, CacheEntry { payload, total });
+        }
+    }
+
+    /// Snapshots every cached page for a resource before mutating it.
+    pub fn snapshot(&self, resource: &str) -> CacheSnapshot {
+        let entries = lock(&self.entries);
+        CacheSnapshot {
+            entries: entries
+                .iter()
+                .filter(|(key, _)| key.resource == resource)
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect(),
+        }
+    }
+
+    /// Restores a snapshot after a failed mutation and bumps the rollback gauge.
+    pub fn rollback(&self, snapshot: CacheSnapshot) {
+        if snapshot.is_empty() {
+            return;
+        }
+
+        self.set_rollbacks.update(|count| *count += 1);
+        let mut entries = lock(&self.entries);
+        for (key, entry) in snapshot.entries {
+            entries.insert(key, entry);
+        }
+    }
+
+    /// Applies an in-place mutation to every cached page of a resource.
+    pub fn optimistic_update<T: AdminResource + Serialize + DeserializeOwned>(
+        &self,
+        resource: &str,
+        updated: &T,
+    ) -> CacheSnapshot {
+        let snapshot = self.snapshot(resource);
+        let target_id = updated.record_id();
+        let mut entries = lock(&self.entries);
+
+        for (key, entry) in entries.iter_mut() {
+            if key.resource != resource {
+                continue;
+            }
+
+            let Ok(mut rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
+                continue;
+            };
+
+            let mut changed = false;
+            for row in rows.iter_mut() {
+                if row.record_id() == target_id {
+                    *row = updated.clone();
+                    changed = true;
+                }
+            }
+
+            if changed {
+                if let Ok(payload) = serde_json::to_value(&rows) {
+                    entry.payload = payload;
+                }
+            }
+        }
+
+        drop(entries);
+        snapshot
+    }
+
+    /// Mutates one field across many cached rows (bulk action path).
+    pub fn optimistic_batch_update<T: AdminResource + Serialize + DeserializeOwned>(
+        &self,
+        resource: &str,
+        ids: &HashSet<RecordId>,
+        field: &str,
+        value: &str,
+    ) {
+        let mut entries = lock(&self.entries);
+
+        for (key, entry) in entries.iter_mut() {
+            if key.resource != resource {
+                continue;
+            }
+
+            let Ok(rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
+                continue;
+            };
+
+            let mut rows = rows;
+            let mut changed = false;
+            for row in rows.iter_mut() {
+                if ids.contains(&row.record_id()) && row.set_field_value(field, value) {
+                    changed = true;
+                }
+            }
+
+            if changed {
+                if let Ok(payload) = serde_json::to_value(&rows) {
+                    entry.payload = payload;
+                }
+            }
+        }
+    }
+
+    /// Removes rows from every cached page of a resource.
+    pub fn optimistic_delete<T: AdminResource + Serialize + DeserializeOwned>(
+        &self,
+        resource: &str,
+        ids: &HashSet<RecordId>,
+    ) {
+        let mut entries = lock(&self.entries);
+
+        for (key, entry) in entries.iter_mut() {
+            if key.resource != resource {
+                continue;
+            }
+
+            let Ok(rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
+                continue;
+            };
+
+            let before = rows.len();
+            let rows: Vec<T> = rows
+                .into_iter()
+                .filter(|row| !ids.contains(&row.record_id()))
+                .collect();
+
+            if rows.len() != before {
+                let removed = (before - rows.len()) as u64;
+                entry.total = entry.total.saturating_sub(removed);
+                if let Ok(payload) = serde_json::to_value(&rows) {
+                    entry.payload = payload;
+                }
+            }
+        }
+    }
+
+    pub fn invalidate_resource(&self, resource: &str) {
+        lock(&self.entries).retain(|key, _| key.resource != resource);
+    }
+
+    pub fn clear(&self) {
+        lock(&self.entries).clear();
+    }
+
+    pub fn cached_page_count(&self, resource: &str) -> usize {
+        lock(&self.entries)
+            .keys()
+            .filter(|key| key.resource == resource)
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use admin_core::ColumnDef;
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Item {
+        id: u64,
+        name: String,
+    }
+
+    impl AdminResource for Item {
+        const RESOURCE_NAME: &'static str = "items";
+        const RESOURCE_LABEL: &'static str = "Items";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            vec![ColumnDef {
+                key: "name",
+                label: "Name",
+                sortable: true,
+                searchable: true,
+                is_badge: false,
+                readonly: false,
+            }]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            if key == "name" {
+                self.name.clone()
+            } else {
+                String::new()
+            }
+        }
+
+        fn set_field_value(&mut self, key: &str, value: &str) -> bool {
+            if key == "name" {
+                self.name = value.to_string();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn owner() -> leptos::prelude::Owner {
+        let owner = leptos::prelude::Owner::new();
+        owner.set();
+        owner
+    }
+
+    #[test]
+    fn optimistic_update_is_reversible() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let params = GetListParams::default();
+        let key = QueryKey::new("items", &params);
+
+        client.set_cached_list(
+            key,
+            &[
+                Item {
+                    id: 1,
+                    name: "before".into(),
+                },
+                Item {
+                    id: 2,
+                    name: "untouched".into(),
+                },
+            ],
+            2,
+        );
+
+        let updated = Item {
+            id: 1,
+            name: "after".into(),
+        };
+        let snapshot = client.optimistic_update("items", &updated);
+
+        let cached = client
+            .get_cached_list::<Item>(&QueryKey::new("items", &params))
+            .unwrap();
+        assert_eq!(cached.data[0].name, "after");
+
+        client.rollback(snapshot);
+        let restored = client
+            .get_cached_list::<Item>(&QueryKey::new("items", &params))
+            .unwrap();
+        assert_eq!(restored.data[0].name, "before");
+    }
+
+    #[test]
+    fn cache_hit_and_miss_are_counted() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let params = GetListParams::default();
+        let key = QueryKey::new("items", &params);
+
+        assert!(client
+            .get_cached_list::<Item>(&QueryKey::new("items", &params))
+            .is_none());
+        client.set_cached_list(key, &Vec::<Item>::new(), 0);
+        assert!(client
+            .get_cached_list::<Item>(&QueryKey::new("items", &params))
+            .is_some());
+        assert_eq!(client.hits.get_untracked(), 1);
+        assert_eq!(client.misses.get_untracked(), 1);
+    }
+}

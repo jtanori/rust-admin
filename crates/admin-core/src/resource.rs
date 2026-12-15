@@ -1,0 +1,107 @@
+//! Resource metadata contracts produced by `#[derive(AdminResource)]`.
+
+use crate::types::RecordId;
+
+/// A single grid column / form field descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub sortable: bool,
+    pub searchable: bool,
+    /// Select-backed columns render as status badges in the data grid.
+    pub is_badge: bool,
+    /// Read-only columns are excluded from generated forms.
+    pub readonly: bool,
+}
+
+/// Metadata for a `#[admin(select = "...")]` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectFieldMeta {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub options: Vec<&'static str>,
+}
+
+impl SelectFieldMeta {
+    pub fn default_value(&self) -> Option<&'static str> {
+        self.options.first().copied()
+    }
+}
+
+/// Navigation metadata used by the app shell and command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceMeta {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+}
+
+impl ResourceMeta {
+    pub const fn new(name: &'static str, label: &'static str, icon: &'static str) -> Self {
+        Self { name, label, icon }
+    }
+}
+
+/// The contract every admin-manageable struct implements.
+///
+/// `Send + Sync` is required so resources can be shared with the Axum router
+/// and stored inside Leptos signals without extra wrappers.
+pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
+    const RESOURCE_NAME: &'static str;
+    const RESOURCE_LABEL: &'static str;
+    const RESOURCE_ICON: &'static str;
+
+    fn meta() -> ResourceMeta {
+        ResourceMeta::new(
+            Self::RESOURCE_NAME,
+            Self::RESOURCE_LABEL,
+            Self::RESOURCE_ICON,
+        )
+    }
+
+    fn record_id(&self) -> RecordId;
+
+    fn columns() -> Vec<ColumnDef>;
+
+    /// String projection used by the virtual grid, CSV export and revisions.
+    fn field_value(&self, key: &str) -> String;
+
+    /// In-place field mutation used by inline editing and bulk actions.
+    /// Returns `false` when the key is unknown or the value fails to parse.
+    fn set_field_value(&mut self, _key: &str, _value: &str) -> bool {
+        false
+    }
+
+    /// Every `#[admin(select = "...")]` field, for kanban grouping and bulk menus.
+    fn editable_select_fields() -> Vec<SelectFieldMeta> {
+        Vec::new()
+    }
+
+    /// Optional parent pointer for hierarchical resources (`#[admin(parent)]`).
+    fn parent_id(&self) -> Option<RecordId> {
+        None
+    }
+
+    /// Field used to group Kanban columns. Defaults to the first select field.
+    fn kanban_group_field() -> Option<&'static str> {
+        Self::editable_select_fields()
+            .first()
+            .map(|field| field.key)
+    }
+
+    /// Optional numeric field summed in each Kanban column header.
+    fn kanban_sum_field() -> Option<&'static str> {
+        None
+    }
+
+    /// Column definitions that should appear in exports / grids (all of them).
+    fn visible_columns() -> Vec<ColumnDef> {
+        Self::columns()
+    }
+}
+
+/// Helper used by generic code that only needs a record's identity.
+pub fn ids_of<T: AdminResource>(rows: &[T]) -> Vec<RecordId> {
+    rows.iter().map(AdminResource::record_id).collect()
+}

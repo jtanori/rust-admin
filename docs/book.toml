@@ -1,0 +1,17 @@
+[book]
+title = "Rust-Admin"
+authors = ["Rust-Admin Contributors"]
+description = "Pure-Rust WebAssembly administration framework: Leptos + Axum + shadcn/ui"
+language = "en"
+src = "src"
+edition = "2021"
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "ayu"
+no-section-label = true
+site-url = "/"
+
+[output.html.search]
+limit-results = 30
+boost-title = 2

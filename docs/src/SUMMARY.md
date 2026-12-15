@@ -1,0 +1,40 @@
+# Summary
+
+[Introduction](introduction/overview.md)
+
+# Getting started
+
+- [Quickstart](introduction/quickstart.md)
+- [Architecture](introduction/architecture.md)
+
+# Core concepts
+
+- [The `AdminResource` macro](core-concepts/admin-resource-macro.md)
+- [The `DataProvider` contract](core-concepts/data-provider.md)
+- [Forms & validation](core-concepts/forms-and-validation.md)
+- [SWR cache & optimistic UI](core-concepts/swr-and-optimistic-ui.md)
+
+# Views & components
+
+- [Virtual data grid](views-and-components/virtual-datagrid.md)
+- [Kanban & trees](views-and-components/kanban-and-trees.md)
+- [Bulk actions & export](views-and-components/bulk-actions-and-export.md)
+- [Command palette & keyboard UX](views-and-components/command-palette-and-ux.md)
+- [Analytics dashboard](views-and-components/analytics-dashboard.md)
+
+# Enterprise
+
+- [RBAC & ABAC policies](enterprise/rbac-and-abac-policies.md)
+- [Revision history & diffs](enterprise/revision-history-and-diffs.md)
+- [Realtime SSE & locking](enterprise/realtime-sse-and-locking.md)
+
+# Backend & CLI
+
+- [The cargo-admin CLI](backend-and-cli/cargo-admin-cli.md)
+- [The Axum CRUD router](backend-and-cli/axum-crud-router.md)
+- [The SQLx adapter](backend-and-cli/sqlx-database-adapter.md)
+
+# Recipes
+
+- [Custom cell renderers](recipes/custom-cell-renderers.md)
+- [Production deployment](recipes/production-deployment.md)

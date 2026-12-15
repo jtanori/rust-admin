@@ -1,0 +1,59 @@
+//! # admin-core
+//!
+//! Headless contracts shared by every layer of Rust-Admin.
+//!
+//! This crate contains **zero UI dependencies**. It defines the data provider
+//! abstraction, resource metadata, RBAC policies, revision tracking, the smart
+//! query DSL, hierarchy flattening and the streaming export serializers.
+//!
+//! ```
+//! use admin_core::prelude::*;
+//!
+//! let params = GetListParams::default()
+//!     .with_page(2)
+//!     .with_search("acme");
+//!
+//! assert_eq!(params.pagination.page, 2);
+//! assert_eq!(params.filter.search.as_deref(), Some("acme"));
+//! ```
+
+pub mod auth;
+pub mod data_provider;
+pub mod export;
+pub mod history;
+pub mod locks;
+pub mod query_dsl;
+pub mod rbac;
+pub mod realtime;
+pub mod resource;
+pub mod tree;
+pub mod types;
+
+pub use auth::*;
+pub use data_provider::*;
+pub use export::*;
+pub use history::*;
+pub use locks::*;
+pub use query_dsl::*;
+pub use rbac::*;
+pub use realtime::*;
+pub use resource::*;
+pub use tree::*;
+pub use types::*;
+
+/// Convenience re-exports used by generated code and application code.
+pub mod prelude {
+    pub use crate::auth::{AuditAction, AuditEvent, AuditStatus, Role, UserIdentity};
+    pub use crate::data_provider::{DataError, DataProvider, DataProviderExt};
+    pub use crate::export::{serialize_to_csv, serialize_to_json, ExportFormat};
+    pub use crate::history::{compute_record_diff, FieldDiff, RecordRevision};
+    pub use crate::locks::RecordLock;
+    pub use crate::query_dsl::{ComparisonOp, FieldPredicate, ParsedSmartQuery, SavedViewPreset};
+    pub use crate::rbac::{mask_sensitive_value, EnterprisePolicy, FieldPermission};
+    pub use crate::resource::{AdminResource, ColumnDef, ResourceMeta, SelectFieldMeta};
+    pub use crate::tree::{flatten_visible_tree, FlattenedTreeNode, HierarchicalResource};
+    pub use crate::types::{
+        BatchDeleteRequest, BatchUpdateRequest, GetListParams, GetListResult, Pagination,
+        QueryFilter, RecordId, RestListQuery, Sort, SortOrder,
+    };
+}

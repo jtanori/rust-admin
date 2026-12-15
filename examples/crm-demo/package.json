@@ -1,0 +1,13 @@
+{
+  "name": "crm-demo-assets",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Tailwind toolchain for the Rust-Admin CRM demo",
+  "scripts": {
+    "build:css": "tailwindcss -c tailwind.config.js -i input.css -o tailwind.css --minify",
+    "watch:css": "tailwindcss -c tailwind.config.js -i input.css -o tailwind.css --watch"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
+  }
+}

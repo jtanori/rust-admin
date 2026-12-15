@@ -1,0 +1,938 @@
+//! The turnkey `<ResourcePage<T> />` view.
+//!
+//! One call gives you: live search with a structured DSL, saved views, a 100k
+//! row virtual grid, inline-editable cells, a Kanban board, a hierarchical tree
+//! view, bulk actions, streaming CSV/JSON export, an optimistic slide-over
+//! editor with revision history, and audit logging.
+
+use admin_core::{
+    compute_record_diff, AdminResource, AuditAction, AuditStatus, BatchDeleteRequest,
+    BatchUpdateRequest, DataProviderExt, ExportFormat, ParsedSmartQuery, RecordId, RecordRevision,
+    SavedViewPreset, SharedProvider,
+};
+use admin_forms::{use_form, FieldErrors, FormContext};
+use admin_grid::{virtual_data_grid, virtual_tree_grid, SelectionController};
+use admin_query::QueryClient;
+use admin_ui::{
+    load_saved_views, persist_saved_views, trigger_browser_export, Badge, BadgeVariant,
+    BulkActionToolbar, Button, ButtonSize, ButtonVariant, Input, SavedViewsBar, Sheet,
+    ToastController, ToastVariant,
+};
+use leptos::prelude::*;
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::HashSet;
+
+use crate::auth_context::{AuditController, AuthController};
+use crate::undo_stack::{UndoCommand, UndoRedoController};
+use crate::use_list::use_list;
+
+pub trait AdminResourceView: AdminResource + PartialEq + Serialize + DeserializeOwned {
+    fn validate(record: &Self) -> Result<(), FieldErrors>;
+    fn render_form(form: FormContext<Self>) -> AnyView;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Grid,
+    Kanban,
+    Tree,
+}
+
+impl ViewMode {
+    fn label(&self) -> &'static str {
+        match self {
+            ViewMode::Grid => "Grid",
+            ViewMode::Kanban => "Kanban",
+            ViewMode::Tree => "Tree",
+        }
+    }
+}
+
+fn bool_signal(f: impl Fn() -> bool + Send + Sync + 'static) -> Signal<bool> {
+    Signal::derive(f)
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
+    let controller = use_list::<T>(T::RESOURCE_NAME, 100_000);
+    let data = controller.data;
+    let set_data = controller.set_data;
+    let total = controller.total;
+    let sort = controller.sort;
+    let set_sort = controller.set_sort;
+    let set_search = controller.set_search;
+    let is_revalidating = controller.is_revalidating;
+    let refetch = controller.refetch;
+
+    let provider = StoredValue::new(expect_context::<SharedProvider>());
+    let query_client = StoredValue::new(expect_context::<QueryClient>());
+    let toaster = expect_context::<ToastController>();
+    let auth = expect_context::<AuthController>();
+    let audit = expect_context::<AuditController>();
+    let shortcuts = use_context::<crate::keyboard::ShortcutController>();
+
+    let editing = RwSignal::new(Option::<T>::None);
+    let drawer_tab = RwSignal::new(0usize);
+    let selection = SelectionController::new();
+    let expanded = RwSignal::new(HashSet::<RecordId>::new());
+    let view_mode = RwSignal::new(ViewMode::Grid);
+    let revisions = RwSignal::new(Vec::<RecordRevision<T>>::new());
+    let revision_seq = RwSignal::new(1u64);
+    let undo = StoredValue::new(UndoRedoController::<T>::new());
+
+    let view_key = StoredValue::new(format!("rust-admin:views:{}", T::RESOURCE_NAME));
+    let (query_text, set_query_text) = signal(String::new());
+    let (views, set_views) = signal(load_saved_views(&view_key.get_value()));
+
+    let select_fields = T::editable_select_fields();
+    let kanban_fields = select_fields.clone();
+    let has_kanban = !select_fields.is_empty();
+
+    // Push the free-text portion of the DSL to the data provider.
+    Effect::new(move |_| {
+        let parsed = ParsedSmartQuery::parse(&query_text.get());
+        set_search.set(parsed.free_text_terms.join(" "));
+    });
+
+    let filtered = Signal::derive(move || {
+        let parsed = ParsedSmartQuery::parse(&query_text.get());
+        parsed.filter(&data.get())
+    });
+    let filtered_count = Signal::derive(move || filtered.with(Vec::len));
+
+    // ---- Live SSE deltas ------------------------------------------------
+    if let Some(feed) = use_context::<crate::realtime::LiveFeed>() {
+        Effect::new(move |_| {
+            let _ = feed.seq.get();
+            let Some(delta) = feed.latest.get_untracked() else {
+                return;
+            };
+            if delta.resource != T::RESOURCE_NAME {
+                return;
+            }
+
+            match delta.kind {
+                admin_core::DeltaKind::Deleted => {
+                    if let Some(id) = delta.id {
+                        set_data.update(|rows| {
+                            rows.retain(|row| row.record_id().to_string() != id);
+                        });
+                    }
+                }
+                admin_core::DeltaKind::Updated | admin_core::DeltaKind::Created => {
+                    if let Some(payload) = delta.payload {
+                        if let Ok(record) = serde_json::from_value::<T>(payload) {
+                            let id = record.record_id();
+                            set_data.update(|rows| {
+                                match rows.iter().position(|row| row.record_id() == id) {
+                                    Some(position) => rows[position] = record.clone(),
+                                    None => rows.insert(0, record.clone()),
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let can_edit = Signal::derive(move || auth.role.get().can_edit());
+    let can_delete = Signal::derive(move || auth.role.get().can_delete());
+    let role = Signal::derive(move || auth.role.get());
+
+    // ---- Global undo / redo registration --------------------------------
+    if let Some(shortcuts) = shortcuts {
+        // The handler outlives this page (it is stored on the app root), so it
+        // must not touch arena-backed values after unmount.
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_for_cleanup = alive.clone();
+        on_cleanup(move || {
+            alive_for_cleanup.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        shortcuts.register_undo(move |redo: bool| {
+            if !alive.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let controller = undo.get_value();
+            let outcome = if redo {
+                controller.redo(set_data, provider.get_value())
+            } else {
+                controller.undo(set_data, provider.get_value())
+            };
+            if let Some(label) = outcome {
+                toaster.info(
+                    if redo { "Redo" } else { "Undo" },
+                    format!("{label} • ⌘Z / ⌘⇧Z"),
+                );
+            }
+        });
+    }
+
+    // ---- Optimistic single-record save ----------------------------------
+    let save_record = Callback::new(move |updated: T| {
+        let id = updated.record_id();
+        let actor = auth.current_or_viewer();
+        let previous = data.with(|rows| rows.iter().find(|row| row.record_id() == id).cloned());
+        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+
+        set_data.update(|rows| {
+            if let Some(position) = rows.iter().position(|row| row.record_id() == id) {
+                rows[position] = updated.clone();
+            }
+        });
+        query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &updated));
+        editing.set(None);
+
+        if let Some(before) = previous.clone() {
+            let diffs = compute_record_diff(&before, &updated);
+            if !diffs.is_empty() {
+                let sequence = revision_seq.get_untracked();
+                revision_seq.set(sequence + 1);
+                revisions.update(|list| {
+                    list.insert(
+                        0,
+                        RecordRevision::new(
+                            sequence,
+                            id.clone(),
+                            actor.name.clone(),
+                            actor.role.as_str(),
+                            format!("Updated {} #{}", T::RESOURCE_LABEL, id),
+                            diffs,
+                            updated.clone(),
+                        ),
+                    );
+                });
+            }
+
+            undo.get_value().push(UndoCommand {
+                label: format!("Update {} #{}", T::RESOURCE_LABEL, id),
+                before_rows: vec![before],
+                after_rows: vec![updated.clone()],
+                affected_ids: vec![id.clone()],
+            });
+        }
+
+        toaster.push(
+            format!("Optimistically updated #{}", id),
+            Some("Syncing with the data provider…".to_string()),
+            ToastVariant::Info,
+        );
+
+        let actor_for_task = actor.clone();
+        let id_for_task = id.clone();
+        let record_for_task = updated.clone();
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+
+        leptos::task::spawn_local(async move {
+            match provider
+                .update::<T>(T::RESOURCE_NAME, &id_for_task, &record_for_task)
+                .await
+            {
+                Ok(saved) => {
+                    audit.log(
+                        &actor_for_task,
+                        AuditAction::Update,
+                        T::RESOURCE_NAME,
+                        id_for_task.to_string(),
+                        format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
+                        AuditStatus::Committed,
+                    );
+                    toaster.success(
+                        format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
+                        format!(
+                            "Committed by {} ({})",
+                            actor_for_task.name,
+                            saved.record_id()
+                        ),
+                    );
+                }
+                Err(error) => {
+                    if let Some(before) = previous {
+                        set_data.update(|rows| {
+                            if let Some(position) =
+                                rows.iter().position(|row| row.record_id() == id_for_task)
+                            {
+                                rows[position] = before;
+                            }
+                        });
+                    }
+                    query_client.rollback(cache_snapshot);
+
+                    let status = if error.is_unauthorized() {
+                        AuditStatus::Denied
+                    } else {
+                        AuditStatus::RolledBack
+                    };
+                    audit.log(
+                        &actor_for_task,
+                        AuditAction::Update,
+                        T::RESOURCE_NAME,
+                        id_for_task.to_string(),
+                        format!("Rolled back: {error}"),
+                        status,
+                    );
+                    toaster.error(
+                        format!("Rollback: failed to save #{}", id_for_task),
+                        format!("{error} — UI restored."),
+                    );
+                }
+            }
+        });
+    });
+
+    // ---- Inline cell / Kanban commit ------------------------------------
+    let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
+        let captured = RwSignal::new(Option::<(T, T)>::None);
+
+        set_data.update(|rows| {
+            if let Some(position) = rows.iter().position(|row| row.record_id() == id) {
+                let before = rows[position].clone();
+                if rows[position].set_field_value(&field, &value) {
+                    captured.set(Some((before, rows[position].clone())));
+                }
+            }
+        });
+
+        let Some((before, after)) = captured.get_untracked() else {
+            return;
+        };
+
+        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+        query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
+        let actor = auth.current_or_viewer();
+
+        undo.get_value().push(UndoCommand {
+            label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id),
+            before_rows: vec![before.clone()],
+            after_rows: vec![after.clone()],
+            affected_ids: vec![id.clone()],
+        });
+
+        toaster.info(
+            format!("{} #{id} updated", T::RESOURCE_LABEL),
+            format!("{field} → {value} (0ms optimistic)"),
+        );
+
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+        let id_for_task = id.clone();
+
+        leptos::task::spawn_local(async move {
+            match provider
+                .update::<T>(T::RESOURCE_NAME, &id_for_task, &after)
+                .await
+            {
+                Ok(_) => {
+                    audit.log(
+                        &actor,
+                        AuditAction::InlineEdit,
+                        T::RESOURCE_NAME,
+                        id_for_task.to_string(),
+                        format!("Inline edit: {field} = '{value}'"),
+                        AuditStatus::Committed,
+                    );
+                }
+                Err(error) => {
+                    set_data.update(|rows| {
+                        if let Some(position) =
+                            rows.iter().position(|row| row.record_id() == id_for_task)
+                        {
+                            rows[position] = before;
+                        }
+                    });
+                    query_client.rollback(cache_snapshot);
+                    toaster.error(
+                        format!("Inline edit rolled back on #{id_for_task}"),
+                        error.to_string(),
+                    );
+                }
+            }
+        });
+    });
+
+    // ---- Bulk field update ----------------------------------------------
+    let on_bulk_update = Callback::new(move |(field, value): (String, String)| {
+        let ids = selection.ids();
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
+        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+        let captured = RwSignal::new(Vec::<(T, T)>::new());
+
+        set_data.update(|rows| {
+            let mut pairs = Vec::new();
+            for row in rows.iter_mut() {
+                if id_set.contains(&row.record_id()) {
+                    let before = row.clone();
+                    if row.set_field_value(&field, &value) {
+                        pairs.push((before, row.clone()));
+                    }
+                }
+            }
+            captured.set(pairs);
+        });
+
+        let pairs = captured.get_untracked();
+        query_client.with_value(|client| {
+            client.optimistic_batch_update::<T>(T::RESOURCE_NAME, &id_set, &field, &value)
+        });
+
+        undo.get_value().push(UndoCommand {
+            label: format!("Bulk set {field} = '{value}' ({} rows)", pairs.len()),
+            before_rows: pairs.iter().map(|(before, _)| before.clone()).collect(),
+            after_rows: pairs.iter().map(|(_, after)| after.clone()).collect(),
+            affected_ids: ids.clone(),
+        });
+
+        let count = ids.len();
+        toaster.info(
+            format!("Optimistic batch update ({count} rows)"),
+            format!("Set {field} = '{value}' in 0ms. Syncing…"),
+        );
+
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+        let actor = auth.current_or_viewer();
+        let request = BatchUpdateRequest::new(ids, field.clone(), value.clone());
+
+        leptos::task::spawn_local(async move {
+            match provider.update_many(T::RESOURCE_NAME, &request).await {
+                Ok(updated_count) => {
+                    audit.log(
+                        &actor,
+                        AuditAction::BulkUpdate,
+                        T::RESOURCE_NAME,
+                        format!("{updated_count} rows"),
+                        format!("Bulk set {field} = '{value}'"),
+                        AuditStatus::Committed,
+                    );
+                    toaster.success(
+                        format!("Batch update committed ({updated_count} rows)"),
+                        format!("{field} = '{value}'"),
+                    );
+                }
+                Err(error) => {
+                    set_data.update(|rows| {
+                        for (before, _) in &pairs {
+                            if let Some(position) = rows
+                                .iter()
+                                .position(|row| row.record_id() == before.record_id())
+                            {
+                                rows[position] = before.clone();
+                            }
+                        }
+                    });
+                    query_client.rollback(cache_snapshot);
+                    toaster.error(
+                        format!("Batch update rolled back ({count} rows)"),
+                        error.to_string(),
+                    );
+                }
+            }
+        });
+    });
+
+    // ---- Bulk delete -----------------------------------------------------
+    let on_bulk_delete = Callback::new(move |_| {
+        let ids = selection.ids();
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
+        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+        let captured = RwSignal::new(Vec::<T>::new());
+
+        set_data.update(|rows| {
+            let removed: Vec<T> = rows
+                .iter()
+                .filter(|row| id_set.contains(&row.record_id()))
+                .cloned()
+                .collect();
+            captured.set(removed);
+            rows.retain(|row| !id_set.contains(&row.record_id()));
+        });
+
+        let deleted = captured.get_untracked();
+        let count = deleted.len();
+        query_client.with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
+        selection.clear();
+
+        undo.get_value().push(UndoCommand {
+            label: format!("Delete {count} rows"),
+            before_rows: deleted.clone(),
+            after_rows: Vec::new(),
+            affected_ids: ids.clone(),
+        });
+
+        toaster.info(
+            format!("Optimistic delete ({count} rows)"),
+            "Removed from the grid in 0ms. Committing…",
+        );
+
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+        let actor = auth.current_or_viewer();
+        let request = BatchDeleteRequest::new(ids);
+
+        leptos::task::spawn_local(async move {
+            match provider.delete_many(T::RESOURCE_NAME, &request).await {
+                Ok(_) => {
+                    audit.log(
+                        &actor,
+                        AuditAction::BulkDelete,
+                        T::RESOURCE_NAME,
+                        format!("{count} rows"),
+                        "Bulk delete committed",
+                        AuditStatus::Committed,
+                    );
+                    toaster.success(
+                        format!("Deleted {count} rows"),
+                        "Committed to the data provider.",
+                    );
+                }
+                Err(error) => {
+                    set_data.update(|rows| {
+                        for row in &deleted {
+                            rows.push(row.clone());
+                        }
+                    });
+                    query_client.rollback(cache_snapshot);
+                    toaster.error(
+                        format!("Bulk delete rolled back ({count} rows restored)"),
+                        error.to_string(),
+                    );
+                }
+            }
+        });
+    });
+
+    // ---- Streaming export ------------------------------------------------
+    let on_export = Callback::new(move |format: ExportFormat| {
+        let selected = selection.ids();
+        let rows: Vec<T> = if selected.is_empty() {
+            filtered.get_untracked()
+        } else {
+            let selected_set: HashSet<RecordId> = selected.into_iter().collect();
+            data.with(|all| {
+                all.iter()
+                    .filter(|row| selected_set.contains(&row.record_id()))
+                    .cloned()
+                    .collect()
+            })
+        };
+
+        match trigger_browser_export(&rows, format) {
+            Ok(metrics) => {
+                toaster.success(
+                    format!("Exported {} rows", metrics.row_count),
+                    format!(
+                        "{} • {:.1} KB from WASM in {:.2}ms",
+                        metrics.filename,
+                        metrics.byte_size as f64 / 1024.0,
+                        metrics.elapsed_ms
+                    ),
+                );
+                audit.log(
+                    &auth.current_or_viewer(),
+                    AuditAction::Export,
+                    T::RESOURCE_NAME,
+                    format!("{} rows", metrics.row_count),
+                    format!(
+                        "Exported {} ({:.2}ms)",
+                        metrics.filename, metrics.elapsed_ms
+                    ),
+                    AuditStatus::Committed,
+                );
+            }
+            Err(error) => toaster.error("Export failed", error),
+        }
+    });
+
+    // ---- Saved views -----------------------------------------------------
+    let on_select_query = Callback::new(move |query: String| set_query_text.set(query));
+
+    let on_save_view = Callback::new(move |name: String| {
+        let preset = SavedViewPreset::new(
+            format!("view-{}", name.to_lowercase().replace(' ', "-")),
+            name,
+            query_text.get_untracked(),
+        );
+        set_views.update(|list| list.push(preset));
+        persist_saved_views(&view_key.get_value(), &views.get_untracked());
+        toaster.success("View saved", "Persisted to browser storage.");
+    });
+
+    let on_delete_view = Callback::new(move |id: String| {
+        set_views.update(|list| list.retain(|preset| preset.id != id));
+        persist_saved_views(&view_key.get_value(), &views.get_untracked());
+    });
+
+    let on_select_all = Callback::new(move |limit: usize| {
+        let ids = filtered.with(|rows| {
+            rows.iter()
+                .take(limit)
+                .map(AdminResource::record_id)
+                .collect::<Vec<_>>()
+        });
+        selection.select_all(ids);
+    });
+
+    let on_clear_selection = Callback::new(move |_| selection.clear());
+    let close_drawer = Callback::new(move |_| editing.set(None));
+
+    view! {
+        <div class="mx-auto max-w-7xl space-y-4 p-8">
+            <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                <div>
+                    <div class="flex items-center gap-2.5">
+                        <span class="text-2xl">{T::RESOURCE_ICON}</span>
+                        <h2 class="text-2xl font-bold tracking-tight text-zinc-900 dark:text-zinc-50">
+                            {T::RESOURCE_LABEL}
+                        </h2>
+                        {move || {
+                            if is_revalidating.get() {
+                                view! {
+                                    <span class="animate-pulse rounded-full border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-500">
+                                        "↻ SWR revalidating"
+                                    </span>
+                                }.into_any()
+                            } else if !auth.role.get().can_edit() {
+                                view! {
+                                    <Badge variant=BadgeVariant::Neutral>"🔒 Read-only role"</Badge>
+                                }.into_any()
+                            } else {
+                                view! { <span class="hidden" /> }.into_any()
+                            }
+                        }}
+                    </div>
+                    <p class="mt-0.5 text-xs text-zinc-500">
+                        "SWR caching, optimistic mutations and inline editing on a virtualized dataset."
+                    </p>
+                </div>
+
+                <div class="flex w-full items-center gap-2 sm:w-auto">
+                    <div class="w-full sm:w-80">
+                        <Input
+                            id="resource-filter".to_string()
+                            placeholder=format!(
+                                "Filter {}… (status:Active amount:>5000)",
+                                T::RESOURCE_LABEL.to_lowercase()
+                            )
+                            value=Signal::derive(move || query_text.get())
+                            on_input=Callback::new(move |value| set_query_text.set(value))
+                        />
+                    </div>
+
+                    <div class="flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+                        {[ViewMode::Grid, ViewMode::Kanban, ViewMode::Tree]
+                            .into_iter()
+                            .filter(|mode| *mode != ViewMode::Kanban || has_kanban)
+                            .map(|mode| {
+                                let is_current = move || view_mode.get() == mode;
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=move || format!(
+                                            "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors {}",
+                                            if is_current() {
+                                                "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-50"
+                                            } else {
+                                                "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                                            },
+                                        )
+                                        on:click=move |_| view_mode.set(mode)
+                                    >
+                                        {mode.label()}
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        title="Refetch from the provider".to_string()
+                        on_click=Callback::new(move |_| {
+                            refetch.dispatch(());
+                        })
+                    >
+                        "↻"
+                    </Button>
+                </div>
+            </div>
+
+            <SavedViewsBar
+                views=Signal::derive(move || views.get())
+                active_query=Signal::derive(move || query_text.get())
+                on_select_query=on_select_query
+                on_save_current_view=on_save_view
+                on_delete_view=on_delete_view
+            />
+
+            <div class="flex items-center justify-between text-xs text-zinc-500">
+                <span>
+                    {move || format!(
+                        "{} of {} rows • {} selected",
+                        filtered_count.get(),
+                        total.get(),
+                        selection.count(),
+                    )}
+                </span>
+                <div class="flex items-center gap-2">
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        disabled=bool_signal(move || !undo.get_value().can_undo())
+                        on_click=Callback::new(move |_| {
+                            if let Some(label) =
+                                undo.get_value().undo(set_data, provider.get_value())
+                            {
+                                toaster.info("Undo", label);
+                            }
+                        })
+                    >
+                        "↶ Undo"
+                    </Button>
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        disabled=bool_signal(move || !undo.get_value().can_redo())
+                        on_click=Callback::new(move |_| {
+                            if let Some(label) =
+                                undo.get_value().redo(set_data, provider.get_value())
+                            {
+                                toaster.info("Redo", label);
+                            }
+                        })
+                    >
+                        "↷ Redo"
+                    </Button>
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        on_click=Callback::new(move |_| on_export.run(ExportFormat::CsvExcel))
+                    >
+                        "⬇ Export all"
+                    </Button>
+                </div>
+            </div>
+
+            {move || match view_mode.get() {
+                ViewMode::Kanban => view! {
+                    <div>
+                        {admin_ui::kanban_board::<T>(
+                            filtered,
+                            Signal::derive(move || {
+                                T::kanban_group_field().unwrap_or_default().to_string()
+                            }),
+                            T::kanban_sum_field(),
+                            can_edit,
+                            Callback::new(move |(id, field, value)| {
+                                commit_field.run((id, field, value));
+                            }),
+                            Callback::new(move |record: T| editing.set(Some(record))),
+                        )}
+                    </div>
+                }
+                .into_any(),
+                ViewMode::Tree => view! {
+                    <div>
+                        {virtual_tree_grid::<T>(
+                            filtered,
+                            selection,
+                            Callback::new(move |record: T| editing.set(Some(record))),
+                            expanded,
+                            520.0,
+                            44.0,
+                            6,
+                        )}
+                    </div>
+                }
+                .into_any(),
+                ViewMode::Grid => view! {
+                    <div>
+                        {virtual_data_grid::<T>(
+                            filtered,
+                            Signal::derive(move || sort.get()),
+                            Callback::new(move |next_sort| set_sort.set(next_sort)),
+                            Callback::new(move |record: T| editing.set(Some(record))),
+                            can_edit,
+                            role,
+                            selection,
+                            Callback::new(move |(id, field, value)| {
+                                commit_field.run((id, field, value));
+                            }),
+                            540.0,
+                            48.0,
+                            6,
+                        )}
+                    </div>
+                }
+                .into_any(),
+            }}
+
+            <BulkActionToolbar
+                selected_count=Signal::derive(move || selection.count())
+                total_filtered_count=filtered_count
+                select_fields=kanban_fields
+                can_edit=can_edit
+                can_delete=can_delete
+                on_select_all_filtered=on_select_all
+                on_clear_selection=on_clear_selection
+                on_bulk_update_field=on_bulk_update
+                on_export=on_export
+                on_bulk_delete=on_bulk_delete
+            />
+
+            <Sheet
+                is_open=Signal::derive(move || editing.get().is_some())
+                on_close=close_drawer
+                title=format!("Edit {}", T::RESOURCE_LABEL)
+                description="Every mutation is validated, audited and optimistically applied."
+            >
+                {move || editing.get().map(|record| {
+                    let record_id = record.record_id();
+                    let engine = use_form(record.clone(), Some(T::validate));
+                    let form = engine.form;
+                    let is_dirty = form.is_dirty;
+                    let is_submitting = form.is_submitting;
+                    let submit = engine.handle_submit;
+                    let on_valid = save_record;
+                    let record_for_history = record_id.clone();
+
+                    view! {
+                        <div class="space-y-5">
+                            <div class="flex items-center justify-between">
+                                <div class="flex items-center gap-2">
+                                    <Badge variant=BadgeVariant::Info>
+                                        {format!("{} #{}", T::RESOURCE_LABEL, record_id)}
+                                    </Badge>
+                                    {move || {
+                                        if is_dirty.get() {
+                                            view! { <Badge variant=BadgeVariant::Warning>"Unsaved"</Badge> }
+                                                .into_any()
+                                        } else {
+                                            view! { <span class="hidden" /> }.into_any()
+                                        }
+                                    }}
+                                </div>
+                                <div class="flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+                                    {["Fields", "History"]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(index, label)| {
+                                            let is_current = move || drawer_tab.get() == index;
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || format!(
+                                                        "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors {}",
+                                                        if is_current() {
+                                                            "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-50"
+                                                        } else {
+                                                            "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                                                        },
+                                                    )
+                                                    on:click=move |_| drawer_tab.set(index)
+                                                >
+                                                    {label}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </div>
+
+                            {move || {
+                                if drawer_tab.get() == 0 {
+                                    let form = form.clone();
+                                    let submit = submit;
+                                    let on_valid = on_valid;
+
+                                    view! {
+                                        <form
+                                            class="space-y-4"
+                                            on:submit=move |event| {
+                                                event.prevent_default();
+                                                submit.run(on_valid);
+                                            }
+                                        >
+                                            {move || {
+                                                if !auth.role.get().can_edit() {
+                                                    view! {
+                                                        <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400">
+                                                            <strong>"🔒 Viewer role active: "</strong>
+                                                            "submitting triggers a 403 and an automatic rollback."
+                                                        </div>
+                                                    }
+                                                    .into_any()
+                                                } else {
+                                                    view! { <span class="hidden" /> }.into_any()
+                                                }
+                                            }}
+
+                                            {T::render_form(form.clone())}
+
+                                            <div class="flex items-center justify-end gap-2 border-t border-zinc-100 pt-5 dark:border-zinc-900">
+                                                <Button
+                                                    variant=ButtonVariant::Outline
+                                                    size=ButtonSize::Sm
+                                                    on_click=close_drawer
+                                                >
+                                                    "Cancel"
+                                                </Button>
+                                                <Button
+                                                    variant=ButtonVariant::Primary
+                                                    size=ButtonSize::Sm
+                                                    disabled=bool_signal(move || is_submitting.get())
+                                                >
+                                                    {move || {
+                                                        if is_submitting.get() {
+                                                            "Saving…"
+                                                        } else {
+                                                            "Save changes"
+                                                        }
+                                                    }}
+                                                </Button>
+                                            </div>
+                                        </form>
+                                    }
+                                    .into_any()
+                                } else {
+                                    let target = record_for_history.clone();
+                                    let history = Signal::derive(move || {
+                                        revisions
+                                            .get()
+                                            .into_iter()
+                                            .filter(|revision| revision.record_id == target)
+                                            .collect::<Vec<_>>()
+                                    });
+
+                                    view! {
+                                        <div>
+                                            {admin_ui::revision_timeline::<T>(
+                                                history,
+                                                Callback::new(move |revision: RecordRevision<T>| {
+                                                    on_valid.run(revision.snapshot_after);
+                                                }),
+                                            )}
+                                        </div>
+                                    }
+                                    .into_any()
+                                }
+                            }}
+                        </div>
+                    }
+                })}
+            </Sheet>
+
+            <div class="pt-2 text-center font-mono text-[10px] text-zinc-400">
+                "Double-click a cell to edit • ⌘K commands • ⌘Z undo • ⌘⇧Z redo"
+            </div>
+        </div>
+    }
+}
