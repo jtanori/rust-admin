@@ -75,10 +75,30 @@ pub fn calculate_virtual_window(
         None => (scroll_top / row_height).floor() as usize,
     };
 
-    let visible_rows = (viewport_height / row_height).ceil().max(1.0) as usize;
-
     let start_index = raw_start.saturating_sub(overscan).min(total_items);
-    let end_index = (raw_start + visible_rows + overscan).min(total_items);
+
+    // Mount far enough that the *content* offset of the window end reaches
+    // the viewport bottom. Counting rows from `raw_start` alone is not enough
+    // while a detail row is open: the strip shifts every row below it down,
+    // so the last visible rows would otherwise be left unmounted (blank
+    // spacer at the bottom of the viewport).
+    let viewport_bottom = scroll_top + viewport_height;
+    let cover_end = match detail {
+        Some((detail_index, height)) => {
+            // offset(detail_index + 1): the first row below the detail strip.
+            let below_detail = (detail_index as f64 + 1.0) * row_height + height;
+            if viewport_bottom <= below_detail {
+                // Bottom lands at or above the strip: a plain row count,
+                // never past the row that owns the detail.
+                ((viewport_bottom / row_height).ceil() as usize).min(detail_index as usize + 1)
+            } else {
+                // Past the strip: subtract its height before counting rows.
+                ((viewport_bottom - height) / row_height).ceil() as usize
+            }
+        }
+        None => (viewport_bottom / row_height).ceil() as usize,
+    };
+    let end_index = (cover_end + overscan).min(total_items).max(start_index);
 
     let total_height = total_items as f64 * row_height + detail_height;
     let bottom = (total_height - offset_of(end_index)).max(0.0);
@@ -231,6 +251,30 @@ mod tests {
         assert_eq!(past.start_index, 11);
         assert_eq!(past.top_spacer_px, 11.0 * row_height + 120.0);
         assert_height_invariant(100, row_height, detail, &past);
+    }
+
+    #[test]
+    fn detail_at_top_still_mounts_rows_touching_the_viewport_bottom() {
+        // Regression: with the detail row pinned to index 0, a plain
+        // row-count end left rows whose content offset was still below the
+        // viewport bottom unmounted — a blank spacer while row N was visible.
+        let row_h = 64.0;
+        let viewport = 540.0;
+        let scroll = 183.0;
+        let metrics = calculate_virtual_window(10, scroll, viewport, row_h, 0, Some((0, 120.0)));
+
+        assert_eq!(
+            metrics.end_index, 10,
+            "row 9 starts at 696px, the viewport bottom is 723px"
+        );
+        let offset_of =
+            |index: usize| -> f64 { index as f64 * row_h + if 0 < index { 120.0 } else { 0.0 } };
+        assert!(
+            offset_of(metrics.end_index) >= scroll + viewport,
+            "window end must reach the viewport bottom"
+        );
+        assert_eq!(metrics.start_index, 0);
+        assert_eq!(metrics.visible_count, 10);
     }
 
     #[test]

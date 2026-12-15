@@ -29,6 +29,9 @@ pub struct ActiveCell {
 /// accurate while the row is expanded.
 pub struct DetailRenderer<T: 'static> {
     pub render: Callback<(T, Role), AnyView>,
+    /// Estimated height of the renderer's **body** only. The grid adds
+    /// [`DETAIL_SHELL_PX`] for the record-id header and cell padding, so the
+    /// virtualizer sees the full detail-row height.
     pub height_px: f64,
 }
 
@@ -42,17 +45,21 @@ impl<T: 'static> Clone for DetailRenderer<T> {
 
 impl<T: 'static> Copy for DetailRenderer<T> {}
 
-/// Estimated height of the expanded detail row. The default `<dl>` summary
-/// renders `ceil(columns / 4)` field rows of ~34px under a header line; a
-/// custom renderer supplies its own estimate via [`DetailRenderer::height_px`].
+/// Height of the detail row's fixed shell: the record-id header line plus the
+/// `<td>` padding every detail body shares.
+const DETAIL_SHELL_PX: f64 = 44.0;
+
+/// Estimated height of the expanded detail row: shell + body. The default
+/// `<dl>` body renders `ceil(columns / 4)` field rows of ~34px; a custom
+/// renderer supplies its own body estimate via [`DetailRenderer::height_px`].
 /// It is an estimate on purpose — the virtualizer is pure math and never
 /// measures the DOM.
 fn detail_row_height<T: AdminResource>(renderer: &Option<DetailRenderer<T>>) -> f64 {
     match renderer {
-        Some(renderer) => renderer.height_px,
+        Some(renderer) => DETAIL_SHELL_PX + renderer.height_px,
         None => {
             let columns = T::columns().len().max(1) as f64;
-            44.0 + (columns / 4.0).ceil() * 34.0
+            DETAIL_SHELL_PX + (columns / 4.0).ceil() * 34.0
         }
     }
 }

@@ -104,6 +104,11 @@ pub trait DataProvider: 'static {
     /// post-filtered on the client. HTTP transports encode the pair as
     /// `f_<field>=<value>` through `list_query_to_pairs`, which is what
     /// `admin-rest` sends and `admin-axum` decodes.
+    ///
+    /// The id is inserted with the `\` literal escape understood by
+    /// [`crate::querying::field_matches`], so parent ids that look like filter
+    /// operators (`~text`, `>5000`, `__empty__`, differing only in case) are
+    /// compared exactly instead of over-matching other parents' children.
     async fn get_many_reference_raw(
         &self,
         resource: &str,
@@ -112,9 +117,10 @@ pub trait DataProvider: 'static {
         params: GetListParams,
     ) -> Result<GetListResult<serde_json::Value>, DataError> {
         let mut params = params;
+        let literal = target_id.to_string().replace('\\', "\\\\");
         params.filter.fields.insert(
             target_field.to_string(),
-            serde_json::Value::String(target_id.to_string()),
+            serde_json::Value::String(format!("\\{literal}")),
         );
         self.get_list_raw(resource, params).await
     }
@@ -540,10 +546,12 @@ mod tests {
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "must delegate to exactly one get_list_raw");
         let forwarded = &seen[0];
-        // The reference predicate rides in QueryFilter.fields…
+        // The reference predicate rides in QueryFilter.fields, literal-escaped
+        // so a parent id like "~7" or "__empty__" can never be parsed as an
+        // operator by `field_matches`.
         assert_eq!(
             forwarded.filter.fields.get("customer_name"),
-            Some(&serde_json::Value::String("7".into()))
+            Some(&serde_json::Value::String("\\7".into()))
         );
         // …without dropping the caller's own filters, search or pagination.
         assert_eq!(
@@ -559,7 +567,7 @@ mod tests {
         let pairs = crate::querying::list_query_to_pairs(&wire);
         assert!(pairs
             .iter()
-            .any(|(key, value)| key == "f_customer_name" && value == "7"));
+            .any(|(key, value)| key == "f_customer_name" && value == "\\7"));
     }
 
     #[test]
@@ -575,7 +583,7 @@ mod tests {
         let seen = provider.seen.lock().unwrap();
         assert_eq!(
             seen[0].filter.fields.get("customer_name"),
-            Some(&serde_json::Value::String("Customer 000001".into()))
+            Some(&serde_json::Value::String("\\Customer 000001".into()))
         );
     }
 

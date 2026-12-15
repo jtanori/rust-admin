@@ -182,7 +182,8 @@ pub fn App() -> impl IntoView {
     provide_context(customer_orders);
     provide_context(DetailRenderer::<Customer> {
         render: Callback::new(|(customer, _role)| customer_orders_detail(customer)),
-        // Header + table header + 8 child rows + footer, estimated.
+        // Body only: child-table header + 8 rows + footer. The grid adds
+        // its fixed 44px shell (record header + cell padding) on top.
         height_px: 340.0,
     });
 

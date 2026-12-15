@@ -44,6 +44,11 @@ pub fn smart_cmp(a: &str, b: &str) -> Ordering {
 /// | `"<5000"`        | numeric less-than                |
 /// | `"__empty__"`    | field is empty                   |
 /// | `"__not_empty__"`| field is non-empty               |
+/// | `"\~acme"`       | literal: compare against `~acme` exactly (escape with a leading `\`; operators, sentinels and case-folding are skipped) |
+///
+/// The literal escape is what [`crate::DataProvider::get_many_reference_raw`]
+/// applies to the parent id, so a parent named `~Acme` or `__empty__` can never
+/// be read as an operator and match other parents' children.
 pub fn field_matches(actual: &str, expected: &Value) -> bool {
     match expected {
         Value::Null => actual.is_empty(),
@@ -53,6 +58,11 @@ pub fn field_matches(actual: &str, expected: &Value) -> bool {
             _ => false,
         },
         Value::String(raw) => {
+            // `\…` escapes: an exact, case-sensitive comparison with the
+            // unescaped text — no operators, no sentinels, no folding.
+            if let Some(literal) = raw.strip_prefix('\\') {
+                return actual == literal.replace("\\\\", "\\");
+            }
             if raw == "__empty__" {
                 return actual.trim().is_empty();
             }
@@ -398,6 +408,28 @@ mod tests {
         assert_eq!(result.data.len(), 1);
         assert_eq!(result.total, 2, "filter must run before pagination");
         assert_eq!(result.data[0].id, 1);
+    }
+
+    #[test]
+    fn backslash_escapes_are_compared_literally() {
+        // A parent id that looks like an operator or sentinel must not be
+        // parsed as one — this is what `get_many_reference_raw` relies on.
+        assert!(field_matches("~Acme", &Value::String("\\~Acme".into())));
+        assert!(!field_matches("~ Globex", &Value::String("\\~Acme".into())));
+        assert!(field_matches(
+            "__empty__",
+            &Value::String("\\__empty__".into())
+        ));
+        assert!(!field_matches("Acme", &Value::String("\\acme".into())));
+        assert!(field_matches(">5000", &Value::String("\\>5000".into())));
+        assert!(!field_matches(
+            "$5,001.00",
+            &Value::String("\\>5000".into())
+        ));
+        // An escaped backslash round-trips.
+        assert!(field_matches(r"a\b", &Value::String("\\a\\\\b".into())));
+        // Unescaped values keep their operator semantics.
+        assert!(field_matches("Acme Europe", &Value::String("~acme".into())));
     }
 
     #[test]

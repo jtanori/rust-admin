@@ -155,9 +155,11 @@ provide_context(DetailRenderer::<Customer> {
 **Scroll accuracy.** The expanded row adds real height to the content, so the
 virtualizer's windowing math takes the detail as `Some((row_index, height))`
 and keeps the invariant `top spacer + mounted rows + mounted detail + bottom
-spacer = content height`. `height_px` is an estimate on purpose — the
-virtualizer is pure math and never measures the DOM (the default `<dl>`
-estimates `44 + ceil(columns / 4) * 34` px).
+spacer = content height`. `height_px` is the **body** estimate: the grid adds
+a fixed 44px shell for the record-id header and cell padding, so a body of
+`340` occupies `384` px of content. Both numbers are estimates on purpose —
+the virtualizer is pure math and never measures the DOM (the default `<dl>`
+body estimates `ceil(columns / 4) * 34` px on top of the same shell).
 
 ## Tree grid
 

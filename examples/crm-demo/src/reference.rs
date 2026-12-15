@@ -6,18 +6,28 @@
 //! so the **server** filters on the foreign field *before* pagination — the
 //! count in the header is the true number of children, never a post-filtered
 //! page.
+//!
+//! Cached pages are stamped with the `QueryClient` revision, the resource's
+//! mutation counter and the provider epoch they were fetched in. Edits, bulk
+//! changes, live SSE deltas, undo/redo, invalidations and backend switches
+//! invalidate the stamp, so returning to an expanded row never shows stale
+//! children — while unchanged scroll rebuilds keep reusing the cached page.
 
 use admin_core::{
-    AdminResource, DataProviderExt, EnterprisePolicy, FieldPermission, GetListParams, RecordId,
-    SharedProvider,
+    AdminResource, DataProvider, DataProviderExt, EnterprisePolicy, FieldPermission, GetListParams,
+    RecordId, SharedProvider,
 };
 use admin_leptos::AuthController;
+use admin_query::QueryClient;
 use crm_shared::{Customer, Order};
 use leptos::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Fetch state of one reference page, keyed by `target=parent_value`.
+///
+/// `Ready`/`Failed` carry the stamps they were produced under; a mismatch
+/// against the current values marks the entry stale and forces a refetch.
 #[derive(Clone)]
 pub enum ReferenceState<T> {
     Loading,
@@ -25,15 +35,27 @@ pub enum ReferenceState<T> {
     Ready {
         rows: Arc<Vec<T>>,
         total: u64,
+        /// `QueryClient::invalidation_revision` at fetch time.
+        revision: u64,
+        /// `QueryClient::resource_revision(reference)` at fetch time.
+        resource_rev: u64,
+        /// `DataProvider::source_epoch` at fetch time.
+        epoch: u64,
     },
-    Failed(String),
+    Failed {
+        message: String,
+        revision: u64,
+        resource_rev: u64,
+        epoch: u64,
+    },
 }
 
 /// `target=parent_value` → state.
 ///
 /// The map lives in a signal owned by the host app, so the virtual grid
 /// rebuilding its row views on every scroll frame hits `Loading`/`Ready`
-/// instead of firing the request again.
+/// instead of firing the request again — and so every stamp change is
+/// observable by the fetch effect below.
 pub type ReferenceCache<T> = RwSignal<HashMap<String, ReferenceState<T>>>;
 
 /// The `<ReferenceManyField>` child sub-table: one page of `reference` whose
@@ -52,17 +74,57 @@ where
 {
     let cache: ReferenceCache<T> = expect_context();
     let provider = expect_context::<SharedProvider>();
+    let query_client = expect_context::<QueryClient>();
     let auth = expect_context::<AuthController>();
     let columns = T::columns();
     let cache_key = format!("{target}={parent_value}");
     let (retry, set_retry) = signal(0u64);
 
-    // One fetch per key. The effect re-runs whenever this view instance is
-    // rebuilt, but the early return on an existing key keeps requests at one.
+    // One fetch per key, revalidated whenever the data behind it changes.
+    // The effect re-runs on scroll rebuilds and view remounts, but a fresh
+    // entry (or an in-flight Loading) short-circuits — requests stay at one
+    // per key. Stale entries are detected by comparing the stamps the entry
+    // was fetched with against the live values.
     let key_for_effect = cache_key.clone();
     Effect::new(move |_| {
         let _attempt = retry.get();
-        if cache.with(|map| map.contains_key(&key_for_effect)) {
+        // Reactive stamps: `invalidation_revision` (invalidate_all / imports)
+        // and the per-resource mutation counter (optimistic edits, bulk
+        // changes, live-feed deltas, undo/redo — every path that calls
+        // `QueryClient::bump_resource`).
+        let revision = query_client.invalidation_revision.get();
+        let resource_rev = query_client.resource_revision(reference);
+        // The provider epoch is a plain counter, not a signal: it is compared
+        // on every effect run (mount, scroll rebuild, any stamp change) and
+        // again after each fetch, which catches backend switches.
+        let epoch = provider.source_epoch();
+
+        let cached = cache.with(|map| map.get(&key_for_effect).cloned());
+        let needs_fetch = match cached {
+            None => true,
+            // In-flight: its completion re-triggers this effect through the
+            // cache signal if the stamps it carries are already outdated.
+            Some(ReferenceState::Loading) => false,
+            Some(
+                ReferenceState::Ready {
+                    revision: cached_rev,
+                    resource_rev: cached_resource_rev,
+                    epoch: cached_epoch,
+                    ..
+                }
+                | ReferenceState::Failed {
+                    revision: cached_rev,
+                    resource_rev: cached_resource_rev,
+                    epoch: cached_epoch,
+                    ..
+                },
+            ) => {
+                cached_rev != revision
+                    || cached_resource_rev != resource_rev
+                    || cached_epoch != epoch
+            }
+        };
+        if !needs_fetch {
             return;
         }
         cache.update(|map| {
@@ -77,12 +139,29 @@ where
             let outcome = provider
                 .get_many_reference::<T>(reference, target, &RecordId::String(parent), params)
                 .await;
+            // If the backing store switched mid-fetch, do not publish rows
+            // from an ambiguous store: drop the entry and retry cleanly.
+            if provider.source_epoch() != epoch {
+                cache.update(|map| {
+                    map.remove(&key);
+                });
+                set_retry.update(|attempt| *attempt += 1);
+                return;
+            }
             let state = match outcome {
                 Ok(page) => ReferenceState::Ready {
                     rows: Arc::new(page.data),
                     total: page.total,
+                    revision,
+                    resource_rev,
+                    epoch,
                 },
-                Err(error) => ReferenceState::Failed(error.to_string()),
+                Err(error) => ReferenceState::Failed {
+                    message: error.to_string(),
+                    revision,
+                    resource_rev,
+                    epoch,
+                },
             };
             cache.update(|map| {
                 map.insert(key, state);
@@ -98,7 +177,7 @@ where
                 <span>{T::RESOURCE_LABEL}</span>
                 <span class="font-normal normal-case text-zinc-400">
                     {move || match cache.with(|map| map.get(&key_for_header).cloned()) {
-                        Some(ReferenceState::Ready { rows, total }) => format!(
+                        Some(ReferenceState::Ready { rows, total, .. }) => format!(
                             "· {total} matching · showing {}",
                             rows.len(),
                         ),
@@ -118,7 +197,7 @@ where
                         </div>
                     }
                     .into_any(),
-                    Some(ReferenceState::Failed(message)) => {
+                    Some(ReferenceState::Failed { message, .. }) => {
                         let key_for_click = key_for_body.clone();
                         view! {
                             <div class="flex items-center gap-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
@@ -143,7 +222,7 @@ where
                         }
                         .into_any()
                     }
-                    Some(ReferenceState::Ready { rows, total }) => {
+                    Some(ReferenceState::Ready { rows, total, .. }) => {
                         if rows.is_empty() {
                             view! {
                                 <p class="px-1 text-xs italic text-zinc-400">

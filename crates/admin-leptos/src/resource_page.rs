@@ -207,6 +207,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     }
                 }
             }
+            // Derived caches (reference sub-tables) key off this counter so a
+            // live-feed change reaches them without waiting for a remount.
+            query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
         });
     }
 
@@ -237,11 +240,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             undo_generation.set(None);
             return None;
         }
-        if redo {
+        let outcome = if redo {
             controller.redo(set_data, provider.get_value())
         } else {
             controller.undo(set_data, provider.get_value())
+        };
+        if outcome.is_some() {
+            query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
         }
+        outcome
     };
 
     if let Some(shortcuts) = shortcuts {
@@ -446,6 +453,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Inline edit: {field} = '{value}'"),
                         AuditStatus::Committed,
                     );
+                    // Authoritative commit: bump again so derived caches
+                    // (reference sub-tables) that revalidated during the
+                    // optimistic window refetch against the committed store.
+                    query_client.bump_resource(T::RESOURCE_NAME);
                 }
                 Err(error) => {
                     let same_source = invalidation_revision.try_get_untracked()
@@ -534,6 +545,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Bulk set {field} = '{value}'"),
                         AuditStatus::Committed,
                     );
+                    query_client.bump_resource(T::RESOURCE_NAME);
                     toaster.success(
                         format!("Batch update committed ({updated_count} rows)"),
                         format!("{field} = '{value}'"),

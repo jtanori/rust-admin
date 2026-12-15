@@ -66,6 +66,11 @@ encoded as `f_<field>=<value>`, which `admin-axum` decodes and applies through
 `apply_list_query` — the same path `RestDataProvider`, `MemoryDataProvider` and
 the SQLx backends all honour.
 
+The injected id is literal-escaped with a leading `\` (the escape
+`field_matches` understands), so a parent whose value looks like a filter
+operator — `~acme`, `>5000`, `__empty__`, differing only in case — is compared
+exactly and can never over-match another parent's children.
+
 ```rust
 let page = provider
     .get_many_reference::<Order>(

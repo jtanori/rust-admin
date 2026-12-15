@@ -64,6 +64,11 @@ pub struct QueryClient {
     /// in place without remounting their enclosing page.
     pub invalidation_revision: ReadSignal<u64>,
     set_invalidation_revision: WriteSignal<u64>,
+    /// Per-resource mutation counter, bumped by every optimistic write and
+    /// invalidation. Derived caches that are not keyed through
+    /// [`Self::invalidation_revision`] (reference sub-tables, summaries) read
+    /// it reactively so they revalidate when their resource changes.
+    pub resource_revisions: RwSignal<HashMap<String, u64>>,
 }
 
 impl Default for QueryClient {
@@ -95,7 +100,24 @@ impl QueryClient {
             set_rollbacks,
             invalidation_revision,
             set_invalidation_revision,
+            resource_revisions: RwSignal::new(HashMap::new()),
         }
+    }
+
+    /// Reactive read of `resource`'s mutation counter. Calling it inside an
+    /// effect subscribes that effect to every optimistic write, invalidation
+    /// and live-feed update for the resource.
+    pub fn resource_revision(&self, resource: &str) -> u64 {
+        self.resource_revisions
+            .with(|revisions| revisions.get(resource).copied().unwrap_or(0))
+    }
+
+    /// Bump `resource`'s counter so derived caches revalidate in place.
+    pub fn bump_resource(&self, resource: &str) {
+        self.resource_revisions.update(|revisions| {
+            let counter = revisions.entry(resource.to_string()).or_insert(0);
+            *counter = counter.wrapping_add(1);
+        });
     }
 
     /// Serves a cached page in 0ms when present for epoch `0`.
@@ -203,6 +225,7 @@ impl QueryClient {
         let mut entries = lock(&self.entries);
 
         for (key, stored) in entries.iter_mut() {
+            self.bump_resource(resource);
             if key.resource != resource {
                 continue;
             }
@@ -239,6 +262,7 @@ impl QueryClient {
         field: &str,
         value: &str,
     ) {
+        self.bump_resource(resource);
         let mut entries = lock(&self.entries);
 
         for (key, stored) in entries.iter_mut() {
@@ -273,6 +297,7 @@ impl QueryClient {
         resource: &str,
         ids: &HashSet<RecordId>,
     ) {
+        self.bump_resource(resource);
         let mut entries = lock(&self.entries);
 
         for (key, stored) in entries.iter_mut() {
@@ -302,6 +327,7 @@ impl QueryClient {
     }
 
     pub fn invalidate_resource(&self, resource: &str) {
+        self.bump_resource(resource);
         lock(&self.entries).retain(|key, _| key.resource != resource);
     }
 
@@ -315,6 +341,11 @@ impl QueryClient {
         lock(&self.entries).clear();
         let revision = self.set_invalidation_revision;
         let _ = revision.try_update(|rev| *rev = rev.wrapping_add(1));
+        self.resource_revisions.update(|revisions| {
+            for counter in revisions.values_mut() {
+                *counter = counter.wrapping_add(1);
+            }
+        });
     }
 
     pub fn cached_page_count(&self, resource: &str) -> usize {
@@ -486,5 +517,34 @@ mod tests {
         assert!(client.get_cached_list_in_epoch::<Item>(&key, 0).is_none());
         assert!(client.get_cached_list_in_epoch::<Item>(&key, 1).is_some());
         assert!(client.get_cached_list_in_epoch::<Item>(&key, 2).is_none());
+    }
+
+    #[test]
+    fn resource_revision_tracks_mutations_and_invalidation() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        assert_eq!(client.resource_revision("orders"), 0);
+        assert_eq!(client.resource_revision("customers"), 0);
+
+        // Direct bump (SSE deltas, undo/redo, post-commit).
+        client.bump_resource("orders");
+        assert_eq!(client.resource_revision("orders"), 1);
+        assert_eq!(client.resource_revision("customers"), 0);
+
+        // Invalidating one resource only bumps that resource.
+        client.invalidate_resource("orders");
+        assert_eq!(client.resource_revision("orders"), 2);
+        assert_eq!(client.resource_revision("customers"), 0);
+
+        // invalidate_all bumps every known resource and the global revision.
+        let before = client.invalidation_revision.get_untracked();
+        client.bump_resource("customers");
+        client.invalidate_all();
+        assert_eq!(client.resource_revision("orders"), 3);
+        assert_eq!(client.resource_revision("customers"), 2);
+        assert_eq!(
+            client.invalidation_revision.get_untracked(),
+            before.wrapping_add(1)
+        );
     }
 }
