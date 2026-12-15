@@ -92,8 +92,9 @@ Effect::new(move |_| match signed_in.get() {
 ```
 
 Keying the `Memo` on the user id reconnects when switching accounts without
-churning on demo role toggles. Wiring `examples/crm-demo` to real session auth
-is tracked in issue #3.
+churning on demo role toggles. `examples/crm-demo` does exactly this: the feed
+opens once a user is signed in (including after the real session-mode
+bootstrap/login) and `disconnect()` closes it on sign-out.
 
 `LiveFeed` exposes `latest: RwSignal<Option<EntityDelta>>`, `seq: RwSignal<u64>` and
 `connected: RwSignal<bool>`. Each resource page subscribes with an effect:

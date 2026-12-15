@@ -14,39 +14,91 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock as StdRwLock};
 
 #[derive(Clone)]
 pub struct AuthState {
     pub service: AuthService,
 }
 
+#[derive(Clone)]
+struct AuthGuardState {
+    mode: AuthMode,
+    service: Option<AuthService>,
+}
+
 /// Role resolution for the CRUD handlers.
+///
+/// State is shared across clones (`Arc<RwLock<..>>`), so a guard cloned into a
+/// mounted resource router at `register_resource` time still observes a later
+/// `AdminAxumRouter::secure_auth` / `with_auth_service` call. Without shared
+/// state, chaining `.register_resource(..)` before `.secure_auth(..)` would
+/// silently leave the CRUD routes in development-header mode while the
+/// control-plane routes enforced sessions.
 #[derive(Clone)]
 pub struct AuthGuard {
-    pub mode: AuthMode,
-    pub service: Option<AuthService>,
+    state: Arc<StdRwLock<AuthGuardState>>,
 }
 
 impl AuthGuard {
-    pub fn development() -> Self {
+    fn from_state(state: AuthGuardState) -> Self {
         Self {
-            mode: AuthMode::DevelopmentHeader,
-            service: None,
+            state: Arc::new(StdRwLock::new(state)),
         }
     }
 
+    pub fn development() -> Self {
+        Self::from_state(AuthGuardState {
+            mode: AuthMode::DevelopmentHeader,
+            service: None,
+        })
+    }
+
     pub fn session(service: AuthService) -> Self {
-        Self {
+        Self::from_state(AuthGuardState {
             mode: AuthMode::Session,
             service: Some(service),
-        }
+        })
+    }
+
+    /// Switches this guard (and every clone) to session mode in place.
+    ///
+    /// Used by the router builder so resources registered before
+    /// `secure_auth`/`with_auth_service` enforce the same session as the rest
+    /// of the router.
+    pub fn switch_to_session(&self, service: AuthService) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.mode = AuthMode::Session;
+        state.service = Some(service);
+    }
+
+    /// Runs `read` under the shared-state read lock, so no per-request clone of
+    /// the signer's secret happens. A poisoned lock still yields its inner
+    /// guard (`PoisonError::into_inner`): the state itself is never left
+    /// half-written, so reading it is safe and avoids a fail-open fallback.
+    fn with_state<R>(&self, read: impl FnOnce(&AuthGuardState) -> R) -> R {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read(&guard)
+    }
+
+    /// The configured auth mode (shared across all clones of this guard).
+    pub fn mode(&self) -> AuthMode {
+        self.with_state(|state| state.mode)
     }
 
     /// Returns the authenticated user for a request, if any.
     pub fn user(&self, headers: &HeaderMap) -> Option<UserView> {
-        let service = self.service.as_ref()?;
-        let token = cookie_token(headers, service)?;
-        service.resolve(&token)
+        self.with_state(|state| {
+            let service = state.service.as_ref()?;
+            let token = cookie_token(headers, service)?;
+            service.resolve(&token)
+        })
     }
 
     /// The role a mutation is authorised with.
@@ -55,7 +107,7 @@ impl AuthGuard {
     /// return 401 rather than guessing. The development header is only read when
     /// the router was explicitly configured that way.
     pub fn role(&self, headers: &HeaderMap) -> Option<Role> {
-        match self.mode {
+        match self.mode() {
             AuthMode::Session => self.user(headers).map(|user| user.role),
             AuthMode::DevelopmentHeader => Some(
                 headers
@@ -68,7 +120,7 @@ impl AuthGuard {
     }
 
     pub fn is_session_mode(&self) -> bool {
-        self.mode == AuthMode::Session
+        self.mode() == AuthMode::Session
     }
 }
 

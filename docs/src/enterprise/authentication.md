@@ -36,15 +36,21 @@ allow an explicit frontend origin (with `.allow_credentials(true)` and a
 compatible cookie `SameSite` policy). In development mode the default is
 `CorsLayer::very_permissive()` so a separate local dev port can send cookies.
 
-`admin-ui::AdminClient` and the SSE helpers in `admin-leptos` (`LiveFeed` and
-`use_realtime_sync`) both send credentials (`credentials: include` /
-`withCredentials: true`). Note two current limits:
+`admin_axum::session_cors(["http://127.0.0.1:8080"])` builds that explicit layer
+for a split-origin session deployment: it echoes only the listed origins
+(never a wildcard or a reflected arbitrary origin), allows credentials, the
+methods the admin UI uses, and the `content-type` / `x-admin-role` /
+`x-simulate-error` headers.
 
-* `admin-rest` CRUD requests do not yet set `credentials: include` (tracked in
-  issue #3), so split-origin session deployments only cover control-plane calls
-  and SSE until that lands.
-* `/api/events/live-stream` checks the session cookie when the stream opens,
-  not on each subsequent broadcast event.
+`admin-ui::AdminClient`, `admin-rest::RestDataProvider` (`.with_credentials(true)`
+or a reactive `.with_credentials_signal(...)`), and the SSE helpers in
+`admin-leptos` (`LiveFeed` and `use_realtime_sync`) all send credentials
+(`credentials: include` / `withCredentials: true`), so CRUD, control-plane and
+SSE calls all carry the `HttpOnly` cookie from a split origin.
+
+One current limit remains: `/api/events/live-stream` checks the session cookie
+when the stream opens, not on each subsequent broadcast event (the stream ends
+when the client disconnects or the session expires on a new connection).
 
 In session mode every request resolves the cookie to a user id, then re-reads
 the user from the store. Disabling an account or demoting a role takes effect on
@@ -108,12 +114,47 @@ same methods the guards call, so documentation cannot drift from enforcement.
 
 ## What the demo does
 
-The CRM demo starts `crm-server` in development-header mode so the role switcher
-in the command palette keeps working. The audit package reports this honestly:
-the demo is **not** an example of session authentication. `/api/_admin/setup`
-returns `"mode": "development-header"`, and the setup wizard tells you that
-there is no user store to create an administrator in, instead of showing a form
-that would fail.
+By default the CRM demo starts `crm-server` in development-header mode so the
+role switcher in the command palette keeps working. `/api/_admin/setup` returns
+`"mode": "development-header"`, and the setup wizard says there is no user store
+to create an administrator in instead of showing a form that would fail.
+
+### Running the demo in session mode
+
+Set `ADMIN_SESSION_SECRET` (at least 32 bytes) when starting the backend:
+
+```bash
+ADMIN_SESSION_SECRET='correct horse battery staple 42 bytes!!' cargo run --release -p crm-server
+```
+
+`crm-server` then calls `AdminAxumRouter::secure_auth(secret)` (fail-closed: a
+shorter secret panics at start) and installs a `session_cors` allowlist for the
+trunk demo origin, overridable with `ADMIN_CORS_ORIGINS`:
+
+```bash
+ADMIN_SESSION_SECRET='…' ADMIN_CORS_ORIGINS='http://127.0.0.1:8080,http://localhost:8080'   cargo run --release -p crm-server
+```
+
+The startup banner prints the active auth mode and allowed origins. On the
+frontend, `crm-demo` discovers the mode at boot:
+
+* `GET /api/_admin/auth/status` answers with a session-mode body → the demo
+  shows the real email/password form (`admin-ui::SessionAuthScreen`). With no
+  users it POSTs `/api/_admin/auth/bootstrap` to create the first admin;
+  afterwards it POSTs `/api/_admin/auth/login`.
+* `404` (auth routes not mounted) → development-header mode, demo personas as
+  before.
+
+In session mode the demo turns on `credentials: include` for `RestDataProvider`,
+hides the client-side role switcher (the server ignores `x-admin-role`), opens
+the SSE stream only after sign-in, and calls `POST /api/_admin/auth/logout` on
+sign-out. The `/settings` panel shows the server's auth mode and the signed-in
+role.
+
+An optional same-origin alternative is documented in
+`examples/crm-demo/Trunk.toml`: uncomment the `[[proxy]]` block to serve the API
+under `http://127.0.0.1:8080/api/*`, which removes the cross-origin hop entirely,
+and point the demo's `API_BASE` at the proxy path.
 
 ## Tests
 
@@ -127,6 +168,7 @@ that would fail.
 * `secure_auth` panics on a secret shorter than 32 bytes
 * `/api/_admin/connections` and `/api/events/live-stream` require authentication in session mode (and `Admin` for connections)
 * CORS defaults are `very_permissive` in development mode and same-origin in session mode
+* `session_cors` echoes only listed origins with credentials; an unlisted origin and an empty allowlist get no `Access-Control-Allow-Origin`
 
 `crates/admin-auth/src/lib.rs` covers:
 

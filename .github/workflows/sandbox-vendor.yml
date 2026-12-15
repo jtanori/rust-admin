@@ -1,0 +1,196 @@
+name: sandbox-vendor
+
+# Publishes the orphan `sandbox-vendor` branch that restricted sandboxes consume
+# via scripts/bootstrap_rust_npm.sh (see
+# docs/src/recipes/agent-sandbox-toolchain.md §2.9):
+#   vendor.tar.gz            `cargo vendor --locked` output for Cargo.lock
+#   cargo-vendor-config.toml source mappings printed by `cargo vendor`
+#   bin.tar.gz               prebuilt trunk, wasm-bindgen, wasm-bindgen-test-runner,
+#                            mdbook, cargo-nextest (x86_64-unknown-linux-gnu)
+#   sha256sum.txt            checksums for both tarballs
+#   Cargo.lock.sha256        fingerprint of the lockfile the artifacts came from
+#
+# * push to main / workflow_dispatch: provision + publish (no-op when current)
+# * pull_request touching the tooling: DRY_RUN + simulated-sandbox install,
+#   nothing is published.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - scripts/provision_sandbox_vendor.sh
+      - scripts/bootstrap_rust_npm.sh
+      - .github/workflows/sandbox-vendor.yml
+  pull_request:
+    paths:
+      - scripts/provision_sandbox_vendor.sh
+      - scripts/bootstrap_rust_npm.sh
+      - .github/workflows/sandbox-vendor.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Republish even if sandbox-vendor is already current
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-vendor
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: publish sandbox-vendor
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the orphan sandbox-vendor branch
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Resolve wasm-bindgen CLI version from Cargo.lock
+        id: wb
+        run: |
+          set -euo pipefail
+          v="$(awk '
+            /^\[\[package\]\]/ { n = ""; ver = "" }
+            /^name = "/ { n = $0; sub(/^name = "/, "", n); sub(/"$/, "", n) }
+            /^version = "/ { ver = $0; sub(/^version = "/, "", ver); sub(/"$/, "", ver) }
+            n == "wasm-bindgen" && ver != "" { print ver; exit }
+          ' Cargo.lock)"
+          [ -n "$v" ] || { echo "wasm-bindgen not found in Cargo.lock" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "wasm-bindgen crate version in Cargo.lock: $v"
+
+      - name: Install prebuilt tools
+        uses: taiki-e/install-action@v2
+        with:
+          # Bump these pins to upgrade the tools published in bin.tar.gz.
+          # wasm-bindgen-cli@<version> must match the crate in Cargo.lock
+          # (scripts/provision_sandbox_vendor.sh re-checks and aborts on skew);
+          # its release tarball also ships wasm-bindgen-test-runner.
+          tool: trunk@0.22.2,mdbook@0.5.4,cargo-nextest@0.9.152,wasm-bindgen-cli@${{ steps.wb.outputs.version }}
+          fallback: none
+
+      - name: Provision and publish sandbox-vendor
+        env:
+          # Cheap no-op when the branch already matches Cargo.lock + these tools.
+          SKIP_IF_UNCHANGED: "1"
+          # Every packed tool must be present — a partial bin.tar.gz is a bug.
+          REQUIRE_BINS: "1"
+          # actions/checkout's credential helper only covers the checkout; the
+          # provisioner pushes from a temp repo, so hand it a URL with the token.
+          VENDOR_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ./scripts/provision_sandbox_vendor.sh --force
+          else
+            ./scripts/provision_sandbox_vendor.sh
+          fi
+
+      - name: Verify the published branch installs like the sandbox does
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/sandbox-prefix"
+          mkdir -p "$prefix/bin"
+          ln -sf "$(command -v rustc)" "$prefix/bin/rustc"
+          ln -sf "$(command -v cargo)" "$prefix/bin/cargo"
+          # --branch-only: skip the npm toolchain install; --restricted: CI has
+          # crates.io, so the gate would otherwise no-op.
+          RUST_PREFIX="$prefix" ./scripts/bootstrap_rust_npm.sh --branch-only --restricted
+          export PATH="$prefix/bin:$PATH"
+          trunk --version
+          mdbook --version
+          cargo nextest --version
+          test -x "$prefix/bin/wasm-bindgen-test-runner"
+          got="$(wasm-bindgen --version | awk '{print $2}')"
+          want="${{ steps.wb.outputs.version }}"
+          echo "wasm-bindgen CLI: $got (Cargo.lock: $want)"
+          [ "$got" = "$want" ] || { echo "wasm-bindgen CLI does not match Cargo.lock" >&2; exit 1; }
+          # The whole point of the branch: resolve and check the workspace with
+          # crates.io off-limits, from the vendored sources only.
+          cargo metadata --offline --locked --format-version 1 > /dev/null
+          cargo check --workspace --offline --locked
+
+  dry-run:
+    name: dry-run provision (no publish)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Resolve wasm-bindgen CLI version from Cargo.lock
+        id: wb
+        run: |
+          set -euo pipefail
+          v="$(awk '
+            /^\[\[package\]\]/ { n = ""; ver = "" }
+            /^name = "/ { n = $0; sub(/^name = "/, "", n); sub(/"$/, "", n) }
+            /^version = "/ { ver = $0; sub(/^version = "/, "", ver); sub(/"$/, "", ver) }
+            n == "wasm-bindgen" && ver != "" { print ver; exit }
+          ' Cargo.lock)"
+          [ -n "$v" ] || { echo "wasm-bindgen not found in Cargo.lock" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install prebuilt tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2,mdbook@0.5.4,cargo-nextest@0.9.152,wasm-bindgen-cli@${{ steps.wb.outputs.version }}
+          fallback: none
+
+      - name: Dry-run provision
+        env:
+          DRY_RUN: "1"
+          REQUIRE_BINS: "1"
+        run: ./scripts/provision_sandbox_vendor.sh
+
+      - name: Check dry-run artifacts
+        run: |
+          set -euo pipefail
+          cd sandbox-vendor-out
+          ls -l
+          sha256sum -c sha256sum.txt
+          # sed, not head: `head` would SIGPIPE tar and trip pipefail.
+          tar tzf vendor.tar.gz | sed -n '1,3p'
+          tar tzf bin.tar.gz | sort
+
+      - name: Verify artifacts with a simulated sandbox remote
+        run: |
+          set -euo pipefail
+          remote="$RUNNER_TEMP/vendor-remote.git"
+          work="$RUNNER_TEMP/vendor-publish"
+          git init -q --bare -b sandbox-vendor "$remote"
+          mkdir -p "$work"
+          cp sandbox-vendor-out/* "$work/"
+          git -C "$work" init -q -b sandbox-vendor
+          git -C "$work" add -A
+          git -C "$work" -c user.name=ci -c user.email=ci@example.com commit -qm "dry-run artifacts"
+          git -C "$work" push -q "$remote" sandbox-vendor:sandbox-vendor
+          prefix="$RUNNER_TEMP/sandbox-prefix"
+          mkdir -p "$prefix/bin"
+          ln -sf "$(command -v rustc)" "$prefix/bin/rustc"
+          ln -sf "$(command -v cargo)" "$prefix/bin/cargo"
+          RUST_PREFIX="$prefix" VENDOR_REMOTE="$remote" \
+            ./scripts/bootstrap_rust_npm.sh --branch-only --restricted
+          export PATH="$prefix/bin:$PATH"
+          trunk --version
+          mdbook --version
+          cargo nextest --version
+          test -x "$prefix/bin/wasm-bindgen-test-runner"
+          got="$(wasm-bindgen --version | awk '{print $2}')"
+          [ "$got" = "${{ steps.wb.outputs.version }}" ] || { echo "wasm-bindgen $got != Cargo.lock ${{ steps.wb.outputs.version }}" >&2; exit 1; }
+          cargo metadata --offline --locked --format-version 1 > /dev/null
+          cargo check --workspace --offline --locked

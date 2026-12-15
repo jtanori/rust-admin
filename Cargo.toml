@@ -86,6 +86,8 @@ web-sys = { version = "0.3", features = [
     "Storage",
     "Location",
     "History",
+    "RequestCredentials",
+    "CssStyleDeclaration",
 ] }
 console_error_panic_hook = "0.1"
 gloo-net = { version = "0.6", features = ["http", "json", "eventsource"] }

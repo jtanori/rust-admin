@@ -13,3 +13,11 @@ port = 8080
 stage = "pre_build"
 command = "npx"
 command_arguments = ["tailwindcss", "-c", "tailwind.config.js", "-i", "input.css", "-o", "tailwind.css", "--minify"]
+
+# Optional same-origin proxy (issue #3): uncomment to reach the API through
+# `http://127.0.0.1:8080/api/*`, which removes the cross-origin hop entirely —
+# no CORS preflight and no `SameSite=Lax` cookie caveat. The demo's compiled
+# API_BASE still points at `:3000`; point `API_BASE` at `http://127.0.0.1:8080/api`
+# (or make it relative) to use this path instead.
+# [[proxy]]
+# backend = "http://127.0.0.1:3000/api/"

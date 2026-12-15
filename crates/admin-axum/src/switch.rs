@@ -106,6 +106,36 @@ where
     }
 }
 
+/// Opaque capture of one resource's active backend.
+///
+/// [`ErasedSwitch::snapshot`] returns one before a runtime switch and
+/// [`ErasedSwitch::restore`] puts the exact same backend instance back — same
+/// rows, same connection pool — so a failed activation never leaves a resource
+/// on a fresh, empty or re-seeded backend.
+pub struct BackendSnapshot(Box<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for BackendSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackendSnapshot(..)")
+    }
+}
+
+impl BackendSnapshot {
+    /// Wraps any `Send + Sync` state an [`ErasedSwitch`] implementation wants to
+    /// hand back to [`ErasedSwitch::restore`].
+    pub fn new<B: Send + Sync + 'static>(backend: B) -> Self {
+        Self(Box::new(backend))
+    }
+
+    /// Unwraps a snapshot captured by the same implementation and type.
+    pub fn downcast<B: Send + Sync + 'static>(self) -> Result<B, String> {
+        self.0
+            .downcast::<B>()
+            .map(|captured| *captured)
+            .map_err(|_| "backend snapshot was captured for a different resource type".to_string())
+    }
+}
+
 /// One resource's live row count and how many seed rows the host supplied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchStats {
@@ -136,6 +166,13 @@ pub trait ErasedSwitch: Send + Sync {
     /// Rebuilds this resource from the first `keep` seed rows, always on the
     /// in-memory driver. Returns the new row count.
     async fn seed_limit(&self, keep: usize) -> Result<u64, String>;
+
+    /// Captures the backend currently serving this resource so a failed
+    /// activation can put back the *exact* prior backend instance.
+    async fn snapshot(&self) -> BackendSnapshot;
+
+    /// Re-activates a backend previously captured by [`Self::snapshot`].
+    async fn restore(&self, snapshot: BackendSnapshot) -> Result<(), String>;
 }
 
 /// One registered resource: its live backend plus the seed used to initialise
@@ -232,5 +269,103 @@ where
             .swap(Arc::new(InMemoryBackend::new(seed)))
             .await;
         Ok(rows)
+    }
+
+    async fn snapshot(&self) -> BackendSnapshot {
+        BackendSnapshot::new(self.backend.current().await)
+    }
+
+    async fn restore(&self, snapshot: BackendSnapshot) -> Result<(), String> {
+        let backend: Arc<dyn StorageBackend<T>> = snapshot.downcast()?;
+        self.backend.swap(backend).await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use admin_core::ColumnDef;
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Note {
+        id: u64,
+        title: String,
+    }
+
+    impl AdminResource for Note {
+        const RESOURCE_NAME: &'static str = "notes";
+        const RESOURCE_LABEL: &'static str = "Notes";
+        const RESOURCE_ICON: &'static str = "✎";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            vec![ColumnDef {
+                key: "title",
+                label: "Title",
+                sortable: true,
+                searchable: true,
+                is_badge: false,
+                readonly: false,
+            }]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "id" => self.id.to_string(),
+                "title" => self.title.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
+    fn seed() -> Vec<Note> {
+        vec![Note {
+            id: 1,
+            title: "Alpha".into(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn restore_puts_back_the_exact_prior_backend_with_live_writes() {
+        let switchable = Arc::new(SwitchableBackend::<Note>::new(Arc::new(
+            InMemoryBackend::new(seed()),
+        )));
+        let target = SwitchTarget::new(switchable.clone(), seed());
+
+        // A live write lands in the currently active backend.
+        let live = switchable.current().await;
+        live.create(Note {
+            id: 2,
+            title: "Live row".into(),
+        })
+        .await
+        .unwrap();
+
+        // Snapshot, then run a switch that would rebuild the seed from scratch.
+        let snapshot = target.snapshot().await;
+        let switched = target
+            .switch(DatabaseDriver::InMemory, "memory://local", 1)
+            .await;
+        assert!(switched.is_ok());
+        let rebuilt = switchable.current().await;
+        let rebuilt_rows = rebuilt.list(&RestListQuery::default()).await.unwrap();
+        assert_eq!(
+            rebuilt_rows.total, 1,
+            "a fresh in-memory switch only holds the seed"
+        );
+
+        // Restoring the snapshot resurrects the live row.
+        target.restore(snapshot).await.unwrap();
+        let restored = switchable.current().await;
+        let restored_rows = restored.list(&RestListQuery::default()).await.unwrap();
+        assert_eq!(restored_rows.total, 2);
+        assert!(restored_rows
+            .data
+            .iter()
+            .any(|note| note.title == "Live row"));
     }
 }

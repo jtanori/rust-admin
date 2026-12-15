@@ -17,9 +17,16 @@ pub fn AppShell(
     on_open_audit: Callback<()>,
     on_logout: Callback<()>,
     #[prop(into, optional)] version: Option<String>,
+    /// Whether the client-side RBAC role switcher is shown. Defaults to `true`
+    /// (development-header mode). Session-mode hosts pass `false`: the role
+    /// comes from the signed session cookie and the server ignores
+    /// `x-admin-role`, so a local switch would only be theatre.
+    #[prop(into, optional)]
+    allow_role_switch: Option<Signal<bool>>,
     children: Children,
 ) -> impl IntoView {
     let version = version.unwrap_or_else(|| "v0.12".to_string());
+    let allow_role_switch = allow_role_switch.unwrap_or_else(|| Signal::derive(|| true));
 
     view! {
         <div class="flex min-h-screen bg-zinc-50/60 font-sans text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-50">
@@ -134,31 +141,33 @@ pub fn AppShell(
                     </div>
 
                     <div class="flex items-center gap-4">
-                        <div class="hidden items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900 md:flex">
-                            <span class="px-2 font-mono text-[10px] uppercase text-zinc-400">"Role:"</span>
-                            {Role::ALL
-                                .into_iter()
-                                .map(|role| {
-                                    let is_current = move || user.get().role == role;
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class=move || format!(
-                                                "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors {}",
-                                                if is_current() {
-                                                    "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-50"
-                                                } else {
-                                                    "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                                                },
-                                            )
-                                            on:click=move |_| on_switch_role.run(role)
-                                        >
-                                            {role.as_str()}
-                                        </button>
-                                    }
-                                })
-                                .collect_view()}
-                        </div>
+                        {move || allow_role_switch.get().then(|| view! {
+                            <div class="hidden items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900 md:flex">
+                                <span class="px-2 font-mono text-[10px] uppercase text-zinc-400">"Role:"</span>
+                                {Role::ALL
+                                    .into_iter()
+                                    .map(|role| {
+                                        let is_current = move || user.get().role == role;
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || format!(
+                                                    "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors {}",
+                                                    if is_current() {
+                                                        "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-50"
+                                                    } else {
+                                                        "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                                                    },
+                                                )
+                                                on:click=move |_| on_switch_role.run(role)
+                                            >
+                                                {role.as_str()}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                        })}
 
                         <button
                             type="button"

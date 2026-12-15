@@ -10,8 +10,9 @@ use admin_leptos::{
 use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
 use admin_ui::{
-    setup_wizard, toggle_dark_mode, AdminClient, AppShell, AuditDrawer, CommandItem,
-    CommandPalette, LoginScreen, NotFoundState, OfflineBanner, ToastController, Toaster,
+    apply_preferences, load_preferences, settings_panel, setup_wizard, toggle_dark_mode,
+    AdminClient, AppShell, AuditDrawer, CommandItem, CommandPalette, LoginScreen, NotFoundState,
+    OfflineBanner, SessionAuthScreen, SessionUser, ToastController, Toaster,
 };
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
@@ -23,12 +24,64 @@ use std::sync::Arc;
 
 const API_BASE: &str = "http://127.0.0.1:3000/api";
 
+/// Result of asking the server which identity model it runs.
+///
+/// `/api/_admin/auth/status` is mounted only in session mode (auth service
+/// present). A `404` therefore means `AuthMode::DevelopmentHeader`; a
+/// transport failure keeps the offline demo usable with the demo personas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthBoot {
+    /// Waiting for the discovery request.
+    Loading,
+    /// Development-header mode (or an unreachable backend): `x-admin-role` is
+    /// trusted and the demo persona login screen is shown after sign-out.
+    DevelopmentHeader,
+    /// Session mode: the server requires a signed `HttpOnly` session cookie.
+    Session,
+}
+
+fn identity_from_session(user: SessionUser) -> UserIdentity {
+    UserIdentity::new(user.id, user.name, user.email, user.role)
+}
+
+/// Path currently shown in the address bar, without surrounding slashes.
+fn current_route() -> String {
+    web_sys::window()
+        .and_then(|window| window.location().pathname().ok())
+        .map(|path| path.trim_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+/// Maps a URL path to the workspace route key.
+fn route_for_path(path: &str) -> String {
+    match path.trim_matches('/') {
+        "" | "dashboard" => "dashboard".to_string(),
+        "customers" | "products" | "orders" | "categories" | "setup" | "settings" => {
+            path.trim_matches('/').to_string()
+        }
+        _ => "dashboard".to_string(),
+    }
+}
+
+/// Path for a workspace route key (`dashboard` lives at `/`).
+fn path_for_route(route: &str) -> String {
+    match route {
+        "dashboard" => "/".to_string(),
+        other => format!("/{other}"),
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let (simulate_error, set_simulate_error) = signal(false);
 
+    // ---- Theme: apply persisted dark mode + --ra-* tokens ---------------
+    apply_preferences(&load_preferences());
+
     // ---- State controllers ------------------------------------------------
-    let auth = AuthController::new(Some(UserIdentity::demo_admin()));
+    // Starts signed out: discovery fills in either the session user or the
+    // demo administrator for development-header mode.
+    let auth = AuthController::new(None);
     let audit = AuditController::new();
     let query_client = QueryClient::new();
     let toaster = ToastController::new();
@@ -36,13 +89,18 @@ pub fn App() -> impl IntoView {
     let live_feed = LiveFeed::new();
     let (audit_open, set_audit_open) = signal(false);
 
+    let boot = RwSignal::new(AuthBoot::Loading);
+    let setup_required = RwSignal::new(false);
+    let (include_credentials, set_include_credentials) = signal(false);
+
     // ---- Data providers: Axum REST with in-memory fallback ----------------
     let local = Arc::new(MemoryDataProvider::demo_light());
     let chaos_flag = local.error_flag();
 
     let remote = RestDataProvider::new(API_BASE)
         .with_chaos_signal(simulate_error)
-        .with_role_signal(auth.role);
+        .with_role_signal(auth.role)
+        .with_credentials_signal(include_credentials);
 
     let cache_for_state_change = query_client.clone();
     let resilient = Arc::new(
@@ -57,7 +115,46 @@ pub fn App() -> impl IntoView {
         chaos_flag.store(simulate_error.get(), Ordering::SeqCst);
     });
 
-    live_feed.connect(API_BASE.to_string());
+    // ---- Auth mode discovery ----------------------------------------------
+    // `GET /api/_admin/auth/status` exists only when the server runs session
+    // auth. 404 → development-header mode. Any session-mode answer (setup or
+    // signed in) turns on `credentials: include` for CRUD + control-plane calls.
+    Effect::new(move |_| {
+        let client = AdminClient::new(API_BASE);
+        leptos::task::spawn_local(async move {
+            match client.auth_status().await {
+                Ok(status) => {
+                    let _ = set_include_credentials.try_set(true);
+                    let _ = setup_required.try_set(status.setup_required);
+                    if status.authenticated {
+                        if let Some(user) = status.user {
+                            auth.login(identity_from_session(user));
+                        }
+                    }
+                    let _ = boot.try_set(AuthBoot::Session);
+                }
+                Err(error) if error.status == 404 => {
+                    // Auth routes are not mounted: development-header mode.
+                    auth.login(UserIdentity::demo_admin());
+                    let _ = boot.try_set(AuthBoot::DevelopmentHeader);
+                }
+                Err(_) => {
+                    // Backend unreachable: keep the offline demo usable.
+                    auth.login(UserIdentity::demo_admin());
+                    let _ = boot.try_set(AuthBoot::DevelopmentHeader);
+                }
+            }
+        });
+    });
+
+    // Session mode: open the SSE stream only once a user is signed in (browsers
+    // do not retry `EventSource` after a 401) and close it on sign-out. Keyed
+    // on the user id so switching the demo role does not churn the stream.
+    let signed_in = Memo::new(move |_| auth.user.get().map(|user| user.id));
+    Effect::new(move |_| match signed_in.get() {
+        Some(_) => live_feed.connect(API_BASE.to_string()),
+        None => live_feed.disconnect(),
+    });
 
     install_global_shortcuts(shortcuts);
 
@@ -77,8 +174,30 @@ pub fn App() -> impl IntoView {
     let cache_for_retry = query_client.clone();
 
     // ---- Navigation state -------------------------------------------------
-    let (active_resource, set_active_resource) = signal("dashboard".to_string());
+    // Path-based routes: `/`, `/customers`, `/products`, `/orders`,
+    // `/categories`, `/setup`, `/settings`. Trunk serves index.html for
+    // unknown paths (SPA fallback), so a reload on `/settings` lands here.
+    let (active_resource, set_active_resource) = signal(route_for_path(&current_route()));
     let cmd_open = shortcuts.command_palette;
+
+    let navigate = Callback::new(move |resource: String| {
+        let path = path_for_route(&resource);
+        set_active_resource.set(resource);
+        if let Some(window) = web_sys::window() {
+            if let Ok(history) = window.history() {
+                let _ = history.push_state_with_url(
+                    &wasm_bindgen::JsValue::NULL,
+                    "",
+                    Some(path.as_str()),
+                );
+            }
+        }
+    });
+
+    // Browser back/forward re-syncs the route signal.
+    let _popstate = StoredValue::new_local(window_event_listener_untyped("popstate", move |_| {
+        set_active_resource.set(route_for_path(&current_route()));
+    }));
 
     let resources = vec![
         ResourceMeta::new("dashboard", "Dashboard", "⊞"),
@@ -87,6 +206,7 @@ pub fn App() -> impl IntoView {
         Order::meta(),
         Category::meta(),
         ResourceMeta::new("setup", "Setup", "⚙"),
+        ResourceMeta::new("settings", "Settings", "⚙"),
         // <admin:sidebar>
     ];
 
@@ -109,6 +229,11 @@ pub fn App() -> impl IntoView {
     };
 
     let command_items = vec![
+        CommandItem::new(
+            "nav:settings",
+            "Open workspace settings (database & preferences)",
+            "Navigation",
+        ),
         CommandItem::new("nav:dashboard", "Go to Executive Dashboard", "Navigation")
             .shortcut("G D"),
         CommandItem::new(
@@ -152,12 +277,13 @@ pub fn App() -> impl IntoView {
     ];
 
     let handle_command = Callback::new(move |command: String| match command.as_str() {
-        "nav:dashboard" => set_active_resource.set("dashboard".into()),
-        "nav:customers" => set_active_resource.set("customers".into()),
-        "nav:products" => set_active_resource.set("products".into()),
-        "nav:orders" => set_active_resource.set("orders".into()),
-        "nav:categories" => set_active_resource.set("categories".into()),
-        "nav:setup" => set_active_resource.set("setup".into()),
+        "nav:dashboard" => navigate.run("dashboard".into()),
+        "nav:customers" => navigate.run("customers".into()),
+        "nav:products" => navigate.run("products".into()),
+        "nav:orders" => navigate.run("orders".into()),
+        "nav:categories" => navigate.run("categories".into()),
+        "nav:setup" => navigate.run("setup".into()),
+        "nav:settings" => navigate.run("settings".into()),
         "rbac:admin" => switch_role(Role::Admin),
         "rbac:editor" => switch_role(Role::Editor),
         "rbac:viewer" => switch_role(Role::Viewer),
@@ -169,7 +295,7 @@ pub fn App() -> impl IntoView {
         _ => {}
     });
 
-    let on_jump = Callback::new(move |resource: String| set_active_resource.set(resource));
+    let on_jump = Callback::new(move |resource: String| navigate.run(resource));
 
     let (reconnecting, set_reconnecting) = signal(false);
     let (probe_generation, set_probe_generation) = signal(0u64);
@@ -228,7 +354,43 @@ pub fn App() -> impl IntoView {
 
     view! {
         {move || {
+            let mode = boot.get();
+            if mode == AuthBoot::Loading {
+                return view! {
+                    <div class="flex min-h-screen items-center justify-center bg-surface text-xs text-subtle">
+                        "Checking the server's auth mode…"
+                    </div>
+                }
+                .into_any();
+            }
+
             if auth.user.get().is_none() {
+                // Session mode: a real email/password form. The server sets the
+                // HttpOnly cookie and the SSE feed reconnects once signed in
+                // (the effect above keys on the signed-in user id).
+                if mode == AuthBoot::Session {
+                    return view! {
+                        <SessionAuthScreen
+                            client=AdminClient::new(API_BASE)
+                            setup_required=Signal::derive(move || setup_required.get())
+                            on_signed_in=Callback::new(move |user: SessionUser| {
+                                let identity = identity_from_session(user);
+                                audit.log(
+                                    &identity,
+                                    AuditAction::Login,
+                                    "session",
+                                    identity.id.clone(),
+                                    format!("Signed in as {} ({})", identity.name, identity.role),
+                                    AuditStatus::Committed,
+                                );
+                                setup_required.set(false);
+                                auth.login(identity);
+                            })
+                        />
+                    }
+                    .into_any();
+                }
+
                 return view! {
                     <LoginScreen
                         on_login=Callback::new(move |identity: UserIdentity| {
@@ -252,7 +414,7 @@ pub fn App() -> impl IntoView {
                     title="RustAdmin"
                     resources=resources.clone()
                     active_resource=Signal::derive(move || active_resource.get())
-                    on_select_resource=Callback::new(move |resource| set_active_resource.set(resource))
+                    on_select_resource=Callback::new(move |resource| navigate.run(resource))
                     on_open_command=Callback::new(move |_| cmd_open.set(true))
                     user=Signal::derive(move || {
                         auth.user
@@ -273,8 +435,17 @@ pub fn App() -> impl IntoView {
                                 AuditStatus::Committed,
                             );
                         }
+                        if boot.get_untracked() == AuthBoot::Session {
+                            // Clear the server-side session cookie too; the
+                            // SSE effect closes the stream on sign-out.
+                            let client = AdminClient::new(API_BASE);
+                            leptos::task::spawn_local(async move {
+                                let _ = client.logout().await;
+                            });
+                        }
                         auth.logout();
                     })
+                    allow_role_switch=Signal::derive(move || boot.get() != AuthBoot::Session)
                     version="v0.14"
                 >
                     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-900 px-8 py-2 font-mono text-xs text-zinc-200">
@@ -371,10 +542,14 @@ pub fn App() -> impl IntoView {
                             <div class="p-6">
                                 {setup_wizard(
                                     AdminClient::new(API_BASE),
-                                    Callback::new(move |_| {
-                                        set_active_resource.set("dashboard".into());
-                                    }),
+                                    Callback::new(move |_| navigate.run("dashboard".into())),
                                 )}
+                            </div>
+                        }
+                        .into_any(),
+                        "settings" => view! {
+                            <div class="p-6">
+                                {settings_panel(AdminClient::new(API_BASE))}
                             </div>
                         }
                         .into_any(),
@@ -382,9 +557,7 @@ pub fn App() -> impl IntoView {
                         _ => view! {
                             <NotFoundState
                                 path_or_id=Signal::derive(move || active_resource.get())
-                                on_go_home=Callback::new(move |_| {
-                                    set_active_resource.set("dashboard".into());
-                                })
+                                on_go_home=Callback::new(move |_| navigate.run("dashboard".into()))
                                 on_open_commands=Callback::new(move |_| cmd_open.set(true))
                             />
                         }

@@ -3,6 +3,7 @@
 use admin_core::{AuditEvent, AuditStatus, Role, UserIdentity};
 use leptos::prelude::*;
 
+use crate::admin_client::AdminClient;
 use crate::badge::{Badge, BadgeVariant};
 use crate::button::{Button, ButtonSize, ButtonVariant};
 use crate::sheet::Sheet;
@@ -171,5 +172,154 @@ pub fn role_badge_variant(role: Role) -> BadgeVariant {
         Role::Admin => BadgeVariant::Success,
         Role::Editor => BadgeVariant::Warning,
         Role::Viewer => BadgeVariant::Neutral,
+    }
+}
+
+/// Real session-mode sign-in screen: posts email + password to
+/// `POST /api/_admin/auth/login`, or creates the first administrator through
+/// `POST /api/_admin/auth/bootstrap` when `setup_required` is true. The server
+/// sets the `HttpOnly` session cookie; the browser sends it back with
+/// `credentials: include` on every later request.
+///
+/// `on_signed_in` receives the authenticated user so the host app can update
+/// its [`admin_leptos::AuthController`]-style state and reconnect the SSE feed
+/// (browsers do not retry `EventSource` after a `401`).
+#[component]
+pub fn SessionAuthScreen(
+    client: AdminClient,
+    #[prop(into)] setup_required: Signal<bool>,
+    on_signed_in: Callback<crate::admin_client::SessionUser>,
+) -> impl IntoView {
+    let client = StoredValue::new(client);
+    let email = RwSignal::new(String::new());
+    let name = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let message = RwSignal::new(Option::<String>::None);
+
+    let submit = move || {
+        let email_value = email.get_untracked();
+        if let Some(problem) = crate::admin_client::email_problem(&email_value) {
+            message.set(Some(problem));
+            return;
+        }
+        if let Some(problem) = crate::admin_client::password_problem(&password.get_untracked()) {
+            message.set(Some(problem));
+            return;
+        }
+        let client = client.get_value();
+        let setup = setup_required.get_untracked();
+        let display_name = name.get_untracked();
+        let pass = password.get_untracked();
+        busy.set(true);
+        message.set(None);
+        leptos::task::spawn_local(async move {
+            let result = if setup {
+                client.bootstrap(&email_value, &display_name, &pass).await
+            } else {
+                client.login(&email_value, &pass).await
+            };
+            match result {
+                Ok(success) => {
+                    password.set(String::new());
+                    on_signed_in.run(success.user);
+                }
+                Err(error) => message.set(Some(error.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <div class="flex min-h-screen items-center justify-center bg-surface p-6 font-sans text-ink">
+            <form
+                class="w-full max-w-md space-y-5 rounded-xl border border-line bg-panel p-8 shadow-xl"
+                on:submit=move |event| {
+                    event.prevent_default();
+                    submit();
+                }
+            >
+                <div class="space-y-2 text-center">
+                    <div class="mx-auto flex h-10 w-10 items-center justify-center rounded-lg bg-accent text-lg font-bold text-accent-fg shadow-sm">
+                        "◈"
+                    </div>
+                    <h1 class="text-2xl font-bold tracking-tight">
+                        {move || if setup_required.get() { "Create the first administrator" } else { "Sign in to RustAdmin" }}
+                    </h1>
+                    <p class="text-xs text-subtle">
+                        {move || if setup_required.get() {
+                            "This server runs in session mode. The first account becomes the workspace Admin."
+                        } else {
+                            "Session mode: sign in with the account created during setup. The session cookie is HttpOnly."
+                        }}
+                    </p>
+                </div>
+
+                {move || message.get().map(|text| view! {
+                    <p class="rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+                        {text}
+                    </p>
+                })}
+
+                <div class="space-y-3 text-xs">
+                    <label class="block space-y-1">
+                        <span class="text-subtle">"Email"</span>
+                        <input
+                            type="email"
+                            autocomplete="username"
+                            class="h-9 w-full rounded-md border border-line bg-panel px-3 text-sm text-ink placeholder:text-subtle focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+                            placeholder="ada@example.com"
+                            prop:value=move || email.get()
+                            on:input=move |event| email.set(event_target_value(&event))
+                        />
+                    </label>
+                    {move || setup_required.get().then(|| view! {
+                        <label class="block space-y-1">
+                            <span class="text-subtle">"Display name"</span>
+                            <input
+                                type="text"
+                                autocomplete="name"
+                                class="h-9 w-full rounded-md border border-line bg-panel px-3 text-sm text-ink placeholder:text-subtle focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+                                placeholder="Ada Lovelace"
+                                prop:value=move || name.get()
+                                on:input=move |event| name.set(event_target_value(&event))
+                            />
+                        </label>
+                    })}
+                    <label class="block space-y-1">
+                        <span class="text-subtle">"Password (8+ characters)"</span>
+                        <input
+                            type="password"
+                            autocomplete=move || if setup_required.get() { "new-password" } else { "current-password" }
+                            class="h-9 w-full rounded-md border border-line bg-panel px-3 text-sm text-ink placeholder:text-subtle focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+                            placeholder="correct horse battery"
+                            prop:value=move || password.get()
+                            on:input=move |event| password.set(event_target_value(&event))
+                        />
+                    </label>
+                </div>
+
+                <button
+                    type="submit"
+                    class="inline-flex h-9 w-full cursor-pointer items-center justify-center rounded-md bg-accent px-4 text-sm font-medium text-accent-fg transition-colors hover:bg-accent-hover disabled:pointer-events-none disabled:opacity-50"
+                    disabled=move || busy.get()
+                >
+                    {move || {
+                        if busy.get() {
+                            "Working…"
+                        } else if setup_required.get() {
+                            "Create administrator & sign in"
+                        } else {
+                            "Sign in"
+                        }
+                    }}
+                </button>
+
+                <div class="pt-1 text-center font-mono text-[11px] text-subtle">
+                    "POST /api/_admin/auth/"
+                    {move || if setup_required.get() { "bootstrap" } else { "login" }}
+                </div>
+            </form>
+        </div>
     }
 }

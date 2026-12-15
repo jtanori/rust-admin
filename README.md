@@ -59,9 +59,13 @@ The frontend talks to `http://127.0.0.1:3000/api`. If the backend is not running
 **automatically falls back** to an in-memory dataset and the telemetry bar shows
 `In-memory fallback` instead of `Axum REST · :3000`.
 
-The demo runs with `AuthMode::DevelopmentHeader`, so the RBAC switcher in the
-command palette works without accounts. Session auth (`secure_auth`) is what
-production uses; see [Authentication & sessions](docs/src/enterprise/authentication.md).
+By default the demo runs with `AuthMode::DevelopmentHeader`, so the RBAC
+switcher in the command palette works without accounts. Start the backend with
+`ADMIN_SESSION_SECRET` (32+ bytes) to switch it to real session auth: the UI
+then discovers the mode at boot and shows a real bootstrap/login form with an
+`HttpOnly` session cookie, and the RBAC switcher is hidden. Session auth
+(`secure_auth` + `session_cors`) is what production uses; see
+[Authentication & sessions](docs/src/enterprise/authentication.md).
 
 ### What to try
 
@@ -76,6 +80,7 @@ production uses; see [Authentication & sessions](docs/src/enterprise/authenticat
 9. **⚙ View** — switch density (the grid re-measures), hide columns, and add real footer aggregates.
 10. **⬆ Import** — paste CSV, map headers to columns, watch read-only columns get refused, then create rows for real.
 11. **Setup** — test/activate a database, create the first admin (session mode), review the RBAC matrix, reseed rows.
+12. **Settings** — `/settings` (sidebar or `⌘K`): manage database connections (test, activate, add a profile) and workspace preferences (accent, density, mutation mode, locale, dark mode) on semantic `--ra-*` tokens.
 
 ---
 
