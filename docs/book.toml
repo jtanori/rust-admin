@@ -4,6 +4,8 @@ authors = ["Rust-Admin Contributors"]
 description = "Pure-Rust WebAssembly administration framework: Leptos + Axum + shadcn/ui"
 language = "en"
 src = "src"
+
+[rust]
 edition = "2021"
 
 [output.html]
