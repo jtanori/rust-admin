@@ -243,10 +243,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         // Bump after each compensating write commits: the local rows change
         // immediately, but revision-keyed caches read the provider and must
-        // not settle on pre-write rows fetched during the window.
-        let on_committed = move || {
-            query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
-        };
+        // not settle on pre-write rows fetched during the window. Snapshot
+        // the root-owned client first — the callback runs from spawned
+        // writes that may outlive this page, and a disposed page-owned
+        // `StoredValue` would panic inside `with_value`.
+        let client = query_client.get_value();
+        let on_committed = move || client.bump_resource(T::RESOURCE_NAME);
         if redo {
             controller.redo(set_data, provider.get_value(), on_committed)
         } else {
@@ -597,6 +599,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let provider = provider.get_value();
+        // Root-owned client, captured before spawning: the import task can
+        // outlive the page, and a disposed `StoredValue` would panic.
+        let query_client = query_client.get_value();
         let actor = auth.current_or_viewer();
         let total = payloads.len();
 
@@ -629,7 +634,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             // A committed create changes the store whether or not the row
             // made it into the grid — invalidate on commit, not on parse.
             if committed > 0 {
-                query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
+                query_client.bump_resource(T::RESOURCE_NAME);
             }
 
             let imported = created.len();
