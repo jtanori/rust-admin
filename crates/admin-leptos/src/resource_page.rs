@@ -27,6 +27,8 @@ use admin_ui::{
 use leptos::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::auth_context::{AuditController, AuthController};
 use crate::calendar_view::calendar_view;
@@ -99,6 +101,47 @@ enum BodyState {
 
 fn bool_signal(f: impl Fn() -> bool + Send + Sync + 'static) -> Signal<bool> {
     Signal::derive(f)
+}
+
+/// Gates calendar drag-and-drop on edit permission and the latest known
+/// invalidation revision.
+///
+/// Unhooked `source_epoch` drift (where a provider advances its epoch without
+/// triggering `QueryClient::invalidate_all`) is intentionally left to
+/// `on_reschedule` so a drop attempt triggers `invalidate_all()` recovery
+/// instead of deadlocking the calendar until a manual refetch.
+fn can_start_calendar_drag(
+    can_edit: bool,
+    loaded: Option<ListGeneration>,
+    invalidation_revision: u64,
+) -> bool {
+    can_edit && loaded.is_some_and(|gen| gen.revision == invalidation_revision)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldRollbackAction {
+    /// No other mutation ran after the snapshot; restore the full cache snapshot.
+    RestoreAndRollbackSnapshot,
+    /// The row still holds our optimistic value, but another mutation touched
+    /// the cache afterwards; revert only this row so sibling edits stay intact.
+    RestoreRowInCache,
+    /// The row was modified or removed concurrently while this request was in
+    /// flight; invalidate and refetch instead of overwriting the newer state.
+    Revalidate,
+}
+
+fn plan_field_rollback(
+    row_matches_optimistic: bool,
+    current_seq: u64,
+    mutation_seq: u64,
+) -> FieldRollbackAction {
+    if !row_matches_optimistic {
+        FieldRollbackAction::Revalidate
+    } else if current_seq == mutation_seq {
+        FieldRollbackAction::RestoreAndRollbackSnapshot
+    } else {
+        FieldRollbackAction::RestoreRowInCache
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -247,6 +290,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let role = Signal::derive(move || auth.role.get());
 
     // ---- Global undo / redo registration --------------------------------
+    let in_flight_edits = StoredValue::new(HashSet::<(RecordId, u64, u64)>::new());
+    let mutation_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
+    let next_mutation_seq = move || {
+        mutation_seq.with_value(|counter| counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1))
+    };
+
     let undo_generation = RwSignal::new(Option::<ListGeneration>::None);
     let current_source_generation = move || ListGeneration {
         source_epoch: provider.with_value(|client| client.source_epoch()),
@@ -269,11 +318,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             undo_generation.set(None);
             return None;
         }
-        if redo {
+        let outcome = if redo {
             controller.redo(set_data, provider.get_value())
         } else {
             controller.undo(set_data, provider.get_value())
+        };
+        if outcome.is_some() {
+            next_mutation_seq();
         }
+        outcome
     };
 
     if let Some(shortcuts) = shortcuts {
@@ -310,6 +363,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 rows[position] = updated.clone();
             }
         });
+        next_mutation_seq();
         query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &updated));
         editing.set(None);
 
@@ -425,8 +479,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         });
     });
 
-    // ---- Inline cell / Kanban commit ------------------------------------
+    // ---- Inline cell / Kanban / Calendar commit -------------------------
     let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.with_value(|client| client.source_epoch());
+        let edit_key = (id.clone(), expected_epoch, expected_rev);
+        if in_flight_edits.with_value(|set| set.contains(&edit_key)) {
+            toaster.info(
+                format!("Update pending on #{id}"),
+                "Wait for the current change to finish before editing again.",
+            );
+            return;
+        }
+
         let captured = RwSignal::new(Option::<(T, T)>::None);
 
         set_data.update(|rows| {
@@ -442,16 +507,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         };
 
-        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
-        query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
-        let actor = auth.current_or_viewer();
-
-        push_undo(UndoCommand {
-            label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id),
-            before_rows: vec![before.clone()],
-            after_rows: vec![after.clone()],
-            affected_ids: vec![id.clone()],
+        in_flight_edits.update_value(|set| {
+            set.insert(edit_key.clone());
         });
+
+        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+        let my_seq = next_mutation_seq();
+        let seq_counter = mutation_seq.get_value();
+        let _ =
+            query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
+        let actor = auth.current_or_viewer();
 
         toaster.info(
             format!("{} #{id} updated", T::RESOURCE_LABEL),
@@ -461,14 +526,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let provider = provider.get_value();
         let query_client = query_client.get_value();
         let id_for_task = id.clone();
-        let expected_rev = invalidation_revision.get_untracked();
-        let expected_epoch = provider.source_epoch();
+        let refetch_list = refetch;
 
         leptos::task::spawn_local(async move {
-            match provider
+            let result = provider
                 .update::<T>(T::RESOURCE_NAME, &id_for_task, &after)
-                .await
-            {
+                .await;
+            let _ = in_flight_edits.try_update_value(|set| {
+                set.remove(&edit_key);
+            });
+            let same_source = invalidation_revision.try_get_untracked() == Some(expected_rev)
+                && provider.source_epoch() == expected_epoch;
+
+            match result {
                 Ok(_) => {
                     audit.log(
                         &actor,
@@ -478,24 +548,74 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Inline edit: {field} = '{value}'"),
                         AuditStatus::Committed,
                     );
+                    if same_source {
+                        let expected_gen = ListGeneration {
+                            source_epoch: expected_epoch,
+                            revision: expected_rev,
+                        };
+                        if let (Some(controller), Some(recorded_gen)) =
+                            (undo.try_get_value(), undo_generation.try_get_untracked())
+                        {
+                            if recorded_gen != Some(expected_gen) {
+                                controller.clear();
+                                let _ = undo_generation.try_set(Some(expected_gen));
+                            }
+                            controller.push(UndoCommand {
+                                label: format!(
+                                    "Inline edit {} #{}",
+                                    T::RESOURCE_LABEL,
+                                    id_for_task
+                                ),
+                                before_rows: vec![before],
+                                after_rows: vec![after],
+                                affected_ids: vec![id_for_task],
+                            });
+                        }
+                    }
                 }
                 Err(error) => {
-                    let same_source = invalidation_revision.try_get_untracked()
-                        == Some(expected_rev)
-                        && provider.source_epoch() == expected_epoch;
                     if same_source {
+                        let mut restored = false;
                         let _ = set_data.try_update(|rows| {
                             if let Some(position) =
                                 rows.iter().position(|row| row.record_id() == id_for_task)
                             {
-                                rows[position] = before;
+                                if rows[position] == after {
+                                    rows[position] = before.clone();
+                                    restored = true;
+                                }
                             }
                         });
-                        query_client.rollback(cache_snapshot);
-                        toaster.error(
-                            format!("Inline edit rolled back on #{id_for_task}"),
-                            error.to_string(),
-                        );
+                        match plan_field_rollback(
+                            restored,
+                            seq_counter.load(Ordering::SeqCst),
+                            my_seq,
+                        ) {
+                            FieldRollbackAction::RestoreAndRollbackSnapshot => {
+                                query_client.rollback(cache_snapshot);
+                                toaster.error(
+                                    format!("Inline edit rolled back on #{id_for_task}"),
+                                    error.to_string(),
+                                );
+                            }
+                            FieldRollbackAction::RestoreRowInCache => {
+                                let _ = query_client.optimistic_update(T::RESOURCE_NAME, &before);
+                                toaster.error(
+                                    format!("Inline edit rolled back on #{id_for_task}"),
+                                    error.to_string(),
+                                );
+                            }
+                            FieldRollbackAction::Revalidate => {
+                                query_client.invalidate_resource(T::RESOURCE_NAME);
+                                if data_generation.try_get_untracked().is_some() {
+                                    refetch_list.dispatch(());
+                                }
+                                toaster.error(
+                                    format!("Inline edit failed on #{id_for_task}"),
+                                    format!("{error} — refreshing view from the data source."),
+                                );
+                            }
+                        }
                     } else {
                         toaster.error(
                             format!("Inline edit failed on #{id_for_task}"),
@@ -515,6 +635,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
         let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+        next_mutation_seq();
         let captured = RwSignal::new(Vec::<(T, T)>::new());
 
         set_data.update(|rows| {
@@ -697,6 +818,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
             let deleted = captured.get_untracked();
             let count = deleted.len();
+            next_mutation_seq();
             query_client
                 .with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
             let remaining: HashSet<RecordId> = selection
@@ -902,7 +1024,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         loaded.revision == current_rev && loaded.source_epoch == current_epoch
     });
 
-    let can_reschedule = bool_signal(move || can_edit.get() && rows_match_current_source.get());
+    let can_reschedule = bool_signal(move || {
+        can_start_calendar_drag(
+            can_edit.get(),
+            data_generation.get(),
+            invalidation_revision.get(),
+        )
+    });
     let on_reschedule = Callback::new(move |(id, field, value): (RecordId, String, String)| {
         if !can_edit.get_untracked() {
             return;
@@ -1701,7 +1829,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::ViewMode;
+    use super::{
+        can_start_calendar_drag, plan_field_rollback, FieldRollbackAction, ListGeneration, ViewMode,
+    };
 
     #[test]
     fn view_mode_round_trips_storage_keys_and_falls_back_when_unsupported() {
@@ -1761,6 +1891,41 @@ mod tests {
                 ViewMode::Tree,
                 ViewMode::Calendar
             ]
+        );
+    }
+
+    #[test]
+    fn calendar_drag_blocks_readonly_and_invalidated_revisions_but_allows_epoch_recovery() {
+        let gen0 = ListGeneration {
+            source_epoch: 0,
+            revision: 0,
+        };
+        assert!(!can_start_calendar_drag(false, Some(gen0), 0));
+        assert!(!can_start_calendar_drag(true, None, 0));
+        // Known cache invalidation blocks drag until the refreshed list arrives.
+        assert!(!can_start_calendar_drag(true, Some(gen0), 1));
+        // Matching revision allows dragging (including unhooked epoch drift) so
+        // `on_reschedule` can trigger `invalidate_all()` recovery on drop.
+        assert!(can_start_calendar_drag(true, Some(gen0), 0));
+    }
+
+    #[test]
+    fn plan_field_rollback_avoids_clobbering_newer_mutations() {
+        assert_eq!(
+            plan_field_rollback(true, 3, 3),
+            FieldRollbackAction::RestoreAndRollbackSnapshot
+        );
+        assert_eq!(
+            plan_field_rollback(true, 4, 3),
+            FieldRollbackAction::RestoreRowInCache
+        );
+        assert_eq!(
+            plan_field_rollback(false, 3, 3),
+            FieldRollbackAction::Revalidate
+        );
+        assert_eq!(
+            plan_field_rollback(false, 5, 3),
+            FieldRollbackAction::Revalidate
         );
     }
 }
