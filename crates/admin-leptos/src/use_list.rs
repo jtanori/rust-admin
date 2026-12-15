@@ -10,6 +10,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub use admin_ui::ListErrorKind;
+
 #[derive(Clone)]
 pub struct ListController<T: 'static> {
     pub data: ReadSignal<Vec<T>>,
@@ -17,6 +19,7 @@ pub struct ListController<T: 'static> {
     pub total: ReadSignal<u64>,
     pub loading: ReadSignal<bool>,
     pub error: ReadSignal<Option<String>>,
+    pub error_kind: ReadSignal<Option<ListErrorKind>>,
     pub is_revalidating: ReadSignal<bool>,
     pub search: ReadSignal<String>,
     pub set_search: WriteSignal<String>,
@@ -38,6 +41,7 @@ where
     let (total, set_total) = signal(0u64);
     let (loading, set_loading) = signal(true);
     let (error, set_error) = signal(Option::<String>::None);
+    let (error_kind, set_error_kind) = signal(Option::<ListErrorKind>::None);
     let (is_revalidating, set_is_revalidating) = signal(false);
     let (search, set_search) = signal(String::new());
     let (sort, set_sort) = signal(Option::<Sort>::None);
@@ -64,6 +68,7 @@ where
 
             let key = QueryKey::new(resource, &params);
             set_error.set(None);
+            set_error_kind.set(None);
 
             if let Some(cached) = query_client.get_cached_list::<T>(&key) {
                 set_data.set(cached.data);
@@ -81,6 +86,7 @@ where
                     set_data.set(result.data);
                 }
                 Err(error) => {
+                    set_error_kind.set(Some(ListErrorKind::from_data_error(&error)));
                     set_error.set(Some(error.to_string()));
                 }
             }
@@ -116,6 +122,7 @@ where
         total,
         loading,
         error,
+        error_kind,
         is_revalidating,
         search,
         set_search,

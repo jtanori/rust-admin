@@ -11,7 +11,7 @@ use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
 use admin_ui::{
     setup_wizard, toggle_dark_mode, AdminClient, AppShell, AuditDrawer, CommandItem,
-    CommandPalette, LoginScreen, ToastController, Toaster,
+    CommandPalette, LoginScreen, NotFoundState, OfflineBanner, ToastController, Toaster,
 };
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
@@ -300,11 +300,18 @@ pub fn App() -> impl IntoView {
                         </div>
                     </div>
 
+                    <OfflineBanner
+                        offline=Signal::derive(move || !live.get())
+                        message="Axum REST backend unreachable — serving the in-memory fallback."
+                        on_retry=retry_backend
+                    />
+
                     {move || match active_resource.get().as_str() {
                         "dashboard" => view! {
                             <DashboardOverview on_jump_resource=on_jump />
                         }
                         .into_any(),
+                        "customers" => view! { <CustomerPage /> }.into_any(),
                         "products" => view! { <ProductPage /> }.into_any(),
                         "orders" => view! { <OrderPage /> }.into_any(),
                         "categories" => view! { <CategoryPage /> }.into_any(),
@@ -318,7 +325,16 @@ pub fn App() -> impl IntoView {
                         }
                         .into_any(),
                         // <admin:routes>
-                        _ => view! { <CustomerPage /> }.into_any(),
+                        _ => view! {
+                            <NotFoundState
+                                path_or_id=Signal::derive(move || active_resource.get())
+                                on_go_home=Callback::new(move |_| {
+                                    set_active_resource.set("dashboard".into());
+                                })
+                                on_open_commands=Callback::new(move |_| cmd_open.set(true))
+                            />
+                        }
+                        .into_any(),
                     }}
                 </AppShell>
 

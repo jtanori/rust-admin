@@ -1,0 +1,659 @@
+//! Unified lifecycle state views: empty, filtered-empty, 404, 401, 403,
+//! offline, error/retry, and destructive confirmation dialogs.
+
+use admin_core::import::MAX_IMPORT_BYTES;
+use admin_core::DataError;
+use leptos::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{DragEvent, File};
+
+use crate::badge::{Badge, BadgeVariant};
+use crate::button::{Button, ButtonSize, ButtonVariant};
+use crate::sheet::Dialog;
+
+const DEFAULT_IMPORT_EXTENSIONS: &[&str] = &["csv", "json"];
+
+/// Coarse error category derived from [`DataError`] so views can pick the right
+/// lifecycle state without changing `DataError` itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListErrorKind {
+    Unauthorized,
+    AccessDenied,
+    NotFound,
+    Network,
+    Other,
+}
+
+impl ListErrorKind {
+    /// Classifies a [`DataError`], accounting for `admin-rest` encoding HTTP
+    /// `403` inside `DataError::Unauthorized` and HTTP `401` inside
+    /// `DataError::Custom`.
+    pub fn from_data_error(error: &DataError) -> Self {
+        match error {
+            DataError::NotFound(_) => Self::NotFound,
+            DataError::Network(_) => Self::Network,
+            DataError::Unauthorized(message) => {
+                if looks_like_forbidden(message) {
+                    Self::AccessDenied
+                } else {
+                    Self::Unauthorized
+                }
+            }
+            DataError::Custom(message) => {
+                let trimmed = message.trim_start();
+                if trimmed.starts_with("HTTP 401") {
+                    Self::Unauthorized
+                } else if trimmed.starts_with("HTTP 403") {
+                    Self::AccessDenied
+                } else if trimmed.starts_with("HTTP 404") {
+                    Self::NotFound
+                } else {
+                    Self::Other
+                }
+            }
+            DataError::Serialization(_) => Self::Other,
+        }
+    }
+}
+
+fn looks_like_forbidden(message: &str) -> bool {
+    message.contains("403") || message.to_ascii_lowercase().contains("forbidden")
+}
+
+/// Checks whether `file_name` ends with one of `allowed` (case-insensitive,
+/// with or without a leading dot).
+pub fn is_accepted_extension(file_name: &str, allowed: &[&str]) -> bool {
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    allowed
+        .iter()
+        .any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(ext))
+}
+
+/// Formats an extension list for user-facing drop-zone hints.
+pub fn format_extensions_label(allowed: &[&str]) -> String {
+    let dotted: Vec<String> = allowed
+        .iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| format!(".{ext}"))
+        .collect();
+    match dotted.as_slice() {
+        [] => "supported".to_string(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} or {second}"),
+        [head @ .., last] => format!("{}, or {last}", head.join(", ")),
+    }
+}
+
+fn read_dropped_text(
+    file: File,
+    token: u64,
+    read_generation: RwSignal<u64>,
+    on_file_dropped: Callback<(String, String)>,
+    drop_error: RwSignal<Option<String>>,
+) {
+    let name = file.name();
+    leptos::task::spawn_local(async move {
+        let result = JsFuture::from(file.text()).await;
+        if read_generation.try_get_untracked() != Some(token) {
+            return;
+        }
+        match result.ok().and_then(|val| val.as_string()) {
+            Some(text) => on_file_dropped.run((name, text)),
+            None => {
+                let _ = drop_error.try_set(Some(format!("Could not read '{name}'.")));
+            }
+        }
+    });
+}
+
+/// Zero-state rendered when a resource collection has zero records total.
+///
+/// Only the actions supplied by the caller are rendered so the view never
+/// exposes inert buttons.
+#[component]
+pub fn EmptyResourceState(
+    #[prop(into)] resource_label: String,
+    #[prop(into, optional)] resource_singular: Option<String>,
+    #[prop(into, optional)] on_create: Option<Callback<()>>,
+    #[prop(into, optional)] on_seed: Option<Callback<usize>>,
+    #[prop(default = 1_000usize)] seed_count: usize,
+    #[prop(into, optional)] on_import_click: Option<Callback<()>>,
+    #[prop(into, optional)] on_file_dropped: Option<Callback<(String, String)>>,
+    #[prop(default = DEFAULT_IMPORT_EXTENSIONS)] accepted_extensions: &'static [&'static str],
+    #[prop(default = MAX_IMPORT_BYTES)] max_file_bytes: usize,
+) -> impl IntoView {
+    let (dragging, set_dragging) = signal(false);
+    let drop_error = RwSignal::new(Option::<String>::None);
+    let read_generation = RwSignal::new(0u64);
+
+    let singular = resource_singular.unwrap_or_else(|| resource_label.clone());
+    let singular_lower = singular.to_ascii_lowercase();
+    let label_lower = resource_label.to_ascii_lowercase();
+    let accepts_drops = on_file_dropped.is_some();
+    let has_actions = on_create.is_some() || on_seed.is_some() || on_import_click.is_some();
+    let ext_label = format_extensions_label(accepted_extensions);
+
+    let subtitle = if accepts_drops {
+        format!(
+            "There are no {label_lower} yet. Drop a {ext_label} file here or use an action below to populate this workspace."
+        )
+    } else {
+        format!("There are no {label_lower} in this workspace yet.")
+    };
+
+    view! {
+        <div
+            class=move || {
+                let base = "my-4 flex w-full flex-col items-center justify-center rounded-2xl border-2 border-dashed px-8 py-12 text-center transition-colors";
+                if accepts_drops && dragging.get() {
+                    format!("{base} border-indigo-500 bg-indigo-500/10")
+                } else {
+                    format!("{base} border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/30")
+                }
+            }
+            on:dragover=move |event: DragEvent| {
+                if accepts_drops {
+                    event.prevent_default();
+                    set_dragging.set(true);
+                }
+            }
+            on:dragleave=move |_| {
+                if accepts_drops {
+                    set_dragging.set(false);
+                }
+            }
+            on:drop=move |event: DragEvent| {
+                let Some(callback) = on_file_dropped else {
+                    return;
+                };
+                event.prevent_default();
+                set_dragging.set(false);
+                let Some(file) = event
+                    .data_transfer()
+                    .and_then(|transfer| transfer.files())
+                    .and_then(|files| files.get(0))
+                else {
+                    return;
+                };
+                let token = read_generation.get_untracked().wrapping_add(1);
+                read_generation.set(token);
+                let name = file.name();
+                if !is_accepted_extension(&name, accepted_extensions) {
+                    let allowed = format_extensions_label(accepted_extensions);
+                    drop_error.set(Some(format!("Unsupported file '{name}'. Expected {allowed}.")));
+                    return;
+                }
+                let size = file.size();
+                if !size.is_finite() || size < 0.0 || size > max_file_bytes as f64 {
+                    let limit_mb = max_file_bytes as f64 / 1_048_576.0;
+                    drop_error.set(Some(format!(
+                        "'{name}' exceeds the {limit_mb:.1} MB import limit."
+                    )));
+                    return;
+                }
+                drop_error.set(None);
+                read_dropped_text(file, token, read_generation, callback, drop_error);
+            }
+        >
+            <div class="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-200 bg-white text-lg text-zinc-700 shadow-sm dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200">
+                "∅"
+            </div>
+            <h3 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">
+                {format!("No {label_lower} yet")}
+            </h3>
+            <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">{subtitle}</p>
+
+            {has_actions.then(|| {
+                let create_label = format!("+ Create first {singular_lower}");
+                let seed_label = format!("Seed {seed_count} sample rows");
+                view! {
+                    <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+                        {on_create.map(|cb| {
+                            let text = create_label.clone();
+                            view! {
+                                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
+                                    {text}
+                                </Button>
+                            }
+                        })}
+                        {on_seed.map(|cb| {
+                            let text = seed_label.clone();
+                            view! {
+                                <Button
+                                    variant=ButtonVariant::Secondary
+                                    size=ButtonSize::Sm
+                                    on_click=Callback::new(move |_| cb.run(seed_count))
+                                >
+                                    {text}
+                                </Button>
+                            }
+                        })}
+                        {on_import_click.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
+                                    "⬆ Import file"
+                                </Button>
+                            }
+                        })}
+                    </div>
+                }
+            })}
+
+            {accepts_drops.then(|| {
+                view! {
+                    <div class="mt-5 flex flex-wrap items-center justify-center gap-1.5 border-t border-zinc-200/80 pt-4 font-mono text-[11px] text-zinc-500 dark:border-zinc-800">
+                        <span>"Drop"</span>
+                        {accepted_extensions
+                            .iter()
+                            .map(|ext| {
+                                let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                                view! {
+                                    <span class="rounded bg-zinc-200/70 px-1.5 py-0.5 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                                        {format!(".{clean}")}
+                                    </span>
+                                }
+                            })
+                            .collect_view()}
+                        <span>"here to open the importer"</span>
+                    </div>
+                }
+            })}
+
+            {move || {
+                drop_error.get().map(|error| {
+                    view! {
+                        <p class="mt-3 text-xs font-medium text-rose-600 dark:text-rose-400" role="alert">
+                            {error}
+                        </p>
+                    }
+                })
+            }}
+        </div>
+    }
+}
+
+/// Rendered when the current search or filter query matches zero records.
+#[component]
+pub fn FilteredEmptyState(
+    #[prop(into)] active_query: Signal<String>,
+    #[prop(into)] on_clear_filters: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <div class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50/70 px-8 py-10 text-center dark:border-zinc-800 dark:bg-zinc-900/30">
+            <h4 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">
+                "No matching records"
+            </h4>
+            <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
+                {move || {
+                    let query = active_query.get();
+                    if query.trim().is_empty() {
+                        view! { <span>"No records matched your current filters."</span> }.into_any()
+                    } else {
+                        view! {
+                            <span>
+                                "No records matched "
+                                <code class="rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200">
+                                    {query}
+                                </code>
+                                "."
+                            </span>
+                        }
+                        .into_any()
+                    }
+                }}
+            </p>
+            <div class="mt-4">
+                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=on_clear_filters>
+                    "Reset filters"
+                </Button>
+            </div>
+        </div>
+    }
+}
+
+/// 404 state for an unknown route or missing record/resource.
+#[component]
+pub fn NotFoundState(
+    #[prop(into)] path_or_id: Signal<String>,
+    #[prop(into, optional)] on_go_home: Option<Callback<()>>,
+    #[prop(into, optional)] on_open_commands: Option<Callback<()>>,
+) -> impl IntoView {
+    let has_actions = on_go_home.is_some() || on_open_commands.is_some();
+
+    view! {
+        <div class="flex min-h-[50vh] w-full flex-col items-center justify-center px-6 py-12 text-center">
+            <Badge variant=BadgeVariant::Outline>"404 · Not found"</Badge>
+            <h2 class="mt-3 text-lg font-semibold text-zinc-900 dark:text-zinc-50">
+                "Resource or page not found"
+            </h2>
+            <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
+                "We couldn't find "
+                <code class="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
+                    {move || path_or_id.get()}
+                </code>
+                ". It may have been removed or renamed."
+            </p>
+            {has_actions.then(|| {
+                view! {
+                    <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+                        {on_go_home.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
+                                    "← Back to dashboard"
+                                </Button>
+                            }
+                        })}
+                        {on_open_commands.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
+                                    "Open ⌘K"
+                                </Button>
+                            }
+                        })}
+                    </div>
+                }
+            })}
+        </div>
+    }
+}
+
+/// 401 state shown when an authenticated session is missing or expired.
+#[component]
+pub fn UnauthorizedState(
+    #[prop(into, optional)] detail: Option<Signal<String>>,
+    #[prop(into, optional)] on_sign_in: Option<Callback<()>>,
+    #[prop(into, optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let has_actions = on_sign_in.is_some() || on_retry.is_some();
+
+    view! {
+        <div
+            class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/5 px-8 py-10 text-center"
+            role="alert"
+        >
+            <Badge variant=BadgeVariant::Warning>"401 · Sign in required"</Badge>
+            <h3 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">
+                "Authentication required"
+            </h3>
+            <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
+                "Your session is missing or has expired. Sign in to continue."
+            </p>
+            {detail.map(|message| {
+                view! {
+                    <p class="mt-2 max-w-lg font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                        {move || message.get()}
+                    </p>
+                }
+            })}
+            {has_actions.then(|| {
+                view! {
+                    <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+                        {on_sign_in.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
+                                    "Sign in"
+                                </Button>
+                            }
+                        })}
+                        {on_retry.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
+                                    "Retry"
+                                </Button>
+                            }
+                        })}
+                    </div>
+                }
+            })}
+        </div>
+    }
+}
+
+/// 403 state shown when the signed-in role lacks permission for a view.
+#[component]
+pub fn AccessDeniedState(
+    #[prop(into, optional)] detail: Option<Signal<String>>,
+    #[prop(into, optional)] current_role: Option<String>,
+    #[prop(into, optional)] required_role: Option<String>,
+    #[prop(into, optional)] on_go_home: Option<Callback<()>>,
+    #[prop(into, optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let has_actions = on_go_home.is_some() || on_retry.is_some();
+    let role_hint = match (current_role, required_role) {
+        (Some(current), Some(required)) => {
+            Some(format!("Signed in as {current}; requires {required}."))
+        }
+        (Some(current), None) => Some(format!("Current role: {current}.")),
+        (None, Some(required)) => Some(format!("Required role: {required}.")),
+        (None, None) => None,
+    };
+
+    view! {
+        <div
+            class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/5 px-8 py-10 text-center"
+            role="alert"
+        >
+            <Badge variant=BadgeVariant::Error>"403 · Access denied"</Badge>
+            <h3 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">
+                "You don't have permission to view this"
+            </h3>
+            {role_hint.map(|hint| {
+                view! {
+                    <p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{hint}</p>
+                }
+            })}
+            {detail.map(|message| {
+                view! {
+                    <p class="mt-2 max-w-lg font-mono text-[11px] text-rose-600 dark:text-rose-400">
+                        {move || message.get()}
+                    </p>
+                }
+            })}
+            {has_actions.then(|| {
+                view! {
+                    <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+                        {on_go_home.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
+                                    "← Back to dashboard"
+                                </Button>
+                            }
+                        })}
+                        {on_retry.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
+                                    "Retry"
+                                </Button>
+                            }
+                        })}
+                    </div>
+                }
+            })}
+        </div>
+    }
+}
+
+/// Banner shown when the backend or network connection is unavailable.
+#[component]
+pub fn OfflineBanner(
+    #[prop(into)] offline: Signal<bool>,
+    #[prop(into, optional)] message: Option<String>,
+    #[prop(into, optional)] on_retry: Option<Callback<()>>,
+) -> impl IntoView {
+    let text = StoredValue::new(message.unwrap_or_else(|| {
+        "You appear to be offline. Changes may not sync until connectivity returns.".to_string()
+    }));
+
+    view! {
+        {move || {
+            offline.get().then(|| {
+                view! {
+                    <div
+                        class="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 text-xs text-amber-800 dark:text-amber-200"
+                        role="status"
+                    >
+                        <div class="flex items-center gap-2">
+                            <span class="h-2 w-2 rounded-full bg-amber-500" aria-hidden="true" />
+                            <span>{text.get_value()}</span>
+                        </div>
+                        {on_retry.map(|cb| {
+                            view! {
+                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
+                                    "Retry"
+                                </Button>
+                            }
+                        })}
+                    </div>
+                }
+            })
+        }}
+    }
+}
+
+/// Error state with a retry action. Set `compact = true` for an inline banner
+/// when stale cached data remains visible beneath it.
+#[component]
+pub fn ErrorRetryState(
+    #[prop(into)] error_message: Signal<String>,
+    #[prop(into)] on_retry: Callback<()>,
+    #[prop(into, optional)] title: Option<String>,
+    #[prop(default = false)] compact: bool,
+) -> impl IntoView {
+    let heading = title.unwrap_or_else(|| "Could not load records".to_string());
+
+    if compact {
+        return view! {
+            <div
+                class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+                role="alert"
+            >
+                <div class="min-w-0">
+                    <strong class="font-semibold">{format!("{heading}: ")}</strong>
+                    <span class="break-words">{move || error_message.get()}</span>
+                </div>
+                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=on_retry>
+                    "↻ Retry"
+                </Button>
+            </div>
+        }
+        .into_any();
+    }
+
+    view! {
+        <div
+            class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/5 px-8 py-10 text-center"
+            role="alert"
+        >
+            <Badge variant=BadgeVariant::Error>"Error"</Badge>
+            <h4 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">{heading}</h4>
+            <p class="mt-1 max-w-lg break-words font-mono text-[11px] text-rose-600 dark:text-rose-400">
+                {move || error_message.get()}
+            </p>
+            <div class="mt-4">
+                <Button variant=ButtonVariant::Destructive size=ButtonSize::Sm on_click=on_retry>
+                    "↻ Retry request"
+                </Button>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+/// Modal confirmation dialog for destructive or high-impact actions.
+#[component]
+pub fn ConfirmDialog(
+    #[prop(into)] is_open: Signal<bool>,
+    #[prop(into)] title: String,
+    #[prop(into)] description: Signal<String>,
+    #[prop(into, optional)] confirm_label: Option<String>,
+    #[prop(into, optional)] cancel_label: Option<String>,
+    #[prop(default = true)] destructive: bool,
+    #[prop(into)] on_cancel: Callback<()>,
+    #[prop(into)] on_confirm: Callback<()>,
+) -> impl IntoView {
+    let confirm_text = StoredValue::new(confirm_label.unwrap_or_else(|| "Confirm".to_string()));
+    let cancel_text = StoredValue::new(cancel_label.unwrap_or_else(|| "Cancel".to_string()));
+    let variant = if destructive {
+        ButtonVariant::Destructive
+    } else {
+        ButtonVariant::Primary
+    };
+
+    view! {
+        <Dialog is_open=is_open on_close=on_cancel title=title>
+            <div role="alertdialog" aria-modal="true">
+                <p class="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+                    {move || description.get()}
+                </p>
+                <div class="mt-5 flex items-center justify-end gap-2 border-t border-zinc-100 pt-4 dark:border-zinc-900">
+                    <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=on_cancel>
+                        {cancel_text.get_value()}
+                    </Button>
+                    <Button variant=variant size=ButtonSize::Sm on_click=on_confirm>
+                        {confirm_text.get_value()}
+                    </Button>
+                </div>
+            </div>
+        </Dialog>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_error_kind_classifies_provider_errors() {
+        let classify = ListErrorKind::from_data_error;
+
+        let not_found = DataError::NotFound("/api/orders".into());
+        assert_eq!(classify(&not_found), ListErrorKind::NotFound);
+
+        let network = DataError::Network("connection refused".into());
+        assert_eq!(classify(&network), ListErrorKind::Network);
+
+        let forbidden = DataError::Unauthorized("HTTP 403 Forbidden: viewer".into());
+        assert_eq!(classify(&forbidden), ListErrorKind::AccessDenied);
+
+        let unauth = DataError::Unauthorized("sign in first".into());
+        assert_eq!(classify(&unauth), ListErrorKind::Unauthorized);
+
+        let custom_401 = DataError::Custom("HTTP 401: missing session".into());
+        assert_eq!(classify(&custom_401), ListErrorKind::Unauthorized);
+
+        let custom_403 = DataError::Custom("HTTP 403: denied".into());
+        assert_eq!(classify(&custom_403), ListErrorKind::AccessDenied);
+
+        let custom_500 = DataError::Custom("HTTP 500: boom".into());
+        assert_eq!(classify(&custom_500), ListErrorKind::Other);
+
+        let ser = DataError::Serialization("bad json".into());
+        assert_eq!(classify(&ser), ListErrorKind::Other);
+    }
+
+    #[test]
+    fn accepted_extension_matches_case_insensitively() {
+        assert!(is_accepted_extension("customers.csv", &["csv", "json"]));
+        assert!(is_accepted_extension("CUSTOMERS.CSV", &[".csv"]));
+        assert!(is_accepted_extension("backup.2026.json", &["csv", "json"]));
+        assert!(!is_accepted_extension("data.json", &["csv"]));
+        assert!(!is_accepted_extension("README", &["csv"]));
+        assert!(!is_accepted_extension("trailing.", &["csv"]));
+    }
+
+    #[test]
+    fn format_extensions_label_formats_counts() {
+        assert_eq!(format_extensions_label(&[]), "supported");
+        assert_eq!(format_extensions_label(&["csv"]), ".csv");
+        let two = format_extensions_label(&["csv", ".JSON"]);
+        assert_eq!(two, ".csv or .json");
+        let three = format_extensions_label(&["csv", "json", "tsv"]);
+        assert_eq!(three, ".csv, .json, or .tsv");
+    }
+}

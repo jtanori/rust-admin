@@ -43,6 +43,19 @@ pub fn import_dialog<T: AdminResource>(
     on_close: Callback<()>,
     on_import: Callback<Vec<serde_json::Value>>,
 ) -> impl IntoView {
+    import_dialog_with_file::<T>(is_open, None, on_close, on_import)
+}
+
+/// Like [`import_dialog`], with an optional `(file_name, csv_text)` slot
+/// populated when a file is dropped elsewhere (for example inside
+/// [`crate::states::EmptyResourceState`]). The slot is cleared once consumed.
+#[allow(clippy::redundant_iter_cloned)]
+pub fn import_dialog_with_file<T: AdminResource>(
+    is_open: Signal<bool>,
+    dropped_file: Option<RwSignal<Option<(String, String)>>>,
+    on_close: Callback<()>,
+    on_import: Callback<Vec<serde_json::Value>>,
+) -> impl IntoView {
     let raw = RwSignal::new(String::new());
     let file_name = RwSignal::new(Option::<String>::None);
     // Explicit header -> column overrides chosen in the mapping selects.
@@ -50,6 +63,19 @@ pub fn import_dialog<T: AdminResource>(
     // Headers the user explicitly chose to skip.
     let skipped = RwSignal::new(HashSet::<String>::new());
     let show_all = RwSignal::new(false);
+
+    if let Some(incoming) = dropped_file {
+        Effect::new(move |_| {
+            if let Some((name, text)) = incoming.get() {
+                raw.set(text);
+                file_name.set(Some(name));
+                overrides.set(HashMap::new());
+                skipped.set(HashSet::new());
+                show_all.set(false);
+                incoming.set(None);
+            }
+        });
+    }
 
     let parsed = Signal::derive(move || {
         if raw.with(|text| text.trim().is_empty()) {
