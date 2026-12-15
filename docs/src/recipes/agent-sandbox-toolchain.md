@@ -479,7 +479,7 @@ We checked the obvious bypasses; none work **from inside the sandbox**:
 **The one exception is the pre-provisioned vendor branch** (§2.9): a
 `sandbox-vendor` branch is delivered over **git**, which is allowed. If that
 branch is absent, the acceptance gate (`scripts/verify.sh`: fmt → clippy → test →
-wasm check) cannot be run end-to-end in this sandbox — say so explicitly rather
+wasm check → `mdbook build docs`) cannot be run end-to-end in this sandbox — say so explicitly rather
 than pretending a check passed. If the branch exists and the bootstrap has
 pulled it, fmt/clippy/test can run with `--offline`; the wasm check
 (`cargo check -p crm-demo --target wasm32-unknown-unknown`) can too, and so can
@@ -497,7 +497,11 @@ pulled it, fmt/clippy/test can run with `--offline`; the wasm check
 On `main` at `3cdf25c` (2026-12-15) `cargo fmt --all --check` is **clean** (0
 hunks) and `CARGO_NET_OFFLINE=true ./scripts/verify.sh` passes end-to-end after
 the bootstrap fetched `sandbox-vendor` (fmt → clippy `-D warnings` → test →
-wasm32 check). So any fmt/clippy/test failure you see is almost certainly yours.
+wasm32 check → `mdbook build docs`; mdbook is skipped with a note if it is not
+on `PATH`). So any fmt/clippy/test failure you see is almost certainly yours.
+CI (`.github/workflows/ci.yml`) runs the same gate plus a dedicated `mdbook
+build` job, so a broken `docs/book.toml` or `SUMMARY.md` fails review instead of
+shipping.
 An earlier snapshot reported 12 fmt hunks in 6 files — that is historical. CI
 (`.github/workflows/ci.yml`) still runs the same gate on `ubuntu-latest` with
 full network.

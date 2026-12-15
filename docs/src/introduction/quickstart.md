@@ -103,7 +103,7 @@ Two helper scripts wrap the common flows:
 
 ```bash
 ./scripts/dev.sh      # backend + trunk serve, with cleanup on Ctrl-C
-./scripts/verify.sh   # fmt + clippy + tests + wasm check
+./scripts/verify.sh   # fmt + clippy + tests + wasm check + mdbook build
 ```
 
 Or run them individually:
