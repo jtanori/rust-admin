@@ -54,6 +54,13 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
     pub fn can_redo(&self) -> bool {
         self.redo_stack.with(|stack| !stack.is_empty())
     }
+
+    /// Drops both undo and redo history (for example when the backing data
+    /// source changes, so compensating updates cannot target a different store).
+    pub fn clear(&self) {
+        let _ = self.undo_stack.try_update(Vec::clear);
+        let _ = self.redo_stack.try_update(Vec::clear);
+    }
 }
 
 impl<T> UndoRedoController<T>

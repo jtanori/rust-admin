@@ -17,8 +17,10 @@ use admin_grid::{virtual_data_grid, virtual_tree_grid, SelectionController};
 use admin_query::QueryClient;
 use admin_ui::{
     load_preferences, load_saved_views_versioned, persist_preferences, persist_saved_views,
-    trigger_browser_export, Badge, BadgeVariant, BulkActionToolbar, Button, ButtonSize,
-    ButtonVariant, Input, SavedViewsBar, Sheet, ToastController, ToastVariant,
+    trigger_browser_export, AccessDeniedState, Badge, BadgeVariant, BulkActionToolbar, Button,
+    ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
+    FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, SavedViewsBar, Sheet,
+    ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
 };
 use leptos::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
@@ -26,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::auth_context::{AuditController, AuthController};
 use crate::undo_stack::{UndoCommand, UndoRedoController};
-use crate::use_list::use_list;
+use crate::use_list::{use_list, ListGeneration};
 
 pub trait AdminResourceView: AdminResource + PartialEq + Serialize + DeserializeOwned {
     fn validate(record: &Self) -> Result<(), FieldErrors>;
@@ -58,6 +60,16 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyState {
+    Error(ListErrorKind),
+    /// `(visible_columns, row_height_px)`.
+    Loading(usize, u32),
+    Empty,
+    FilteredEmpty,
+    Content(ViewMode),
+}
+
 fn bool_signal(f: impl Fn() -> bool + Send + Sync + 'static) -> Signal<bool> {
     Signal::derive(f)
 }
@@ -73,7 +85,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let set_search = controller.set_search;
     let is_revalidating = controller.is_revalidating;
     let loading = controller.loading;
+    let data_generation = controller.data_generation;
     let list_error = controller.error;
+    let error_kind = controller.error_kind;
     let refetch = controller.refetch;
 
     let provider = StoredValue::new(expect_context::<SharedProvider>());
@@ -100,6 +114,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let density = RwSignal::new(preferences.get_value().density);
     let aggregations = RwSignal::new(HashMap::<String, AggregationKind>::new());
     let import_open = RwSignal::new(false);
+    let import_session = RwSignal::new(0u64);
+    let dropped_import = RwSignal::new(Option::<(String, String)>::None);
+    let pending_delete = RwSignal::new(Option::<(ListGeneration, Vec<RecordId>)>::None);
+    let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
     let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
         "kanban" => ViewMode::Kanban,
@@ -194,6 +212,35 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let role = Signal::derive(move || auth.role.get());
 
     // ---- Global undo / redo registration --------------------------------
+    let undo_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let current_source_generation = move || ListGeneration {
+        source_epoch: provider.with_value(|client| client.source_epoch()),
+        revision: invalidation_revision.get_untracked(),
+    };
+    let push_undo = move |command: UndoCommand<T>| {
+        let current = current_source_generation();
+        let controller = undo.get_value();
+        if undo_generation.get_untracked() != Some(current) {
+            controller.clear();
+            undo_generation.set(Some(current));
+        }
+        controller.push(command);
+    };
+    let run_undo = move |redo: bool| -> Option<String> {
+        let current = current_source_generation();
+        let controller = undo.get_value();
+        if undo_generation.get_untracked() != Some(current) {
+            controller.clear();
+            undo_generation.set(None);
+            return None;
+        }
+        if redo {
+            controller.redo(set_data, provider.get_value())
+        } else {
+            controller.undo(set_data, provider.get_value())
+        }
+    };
+
     if let Some(shortcuts) = shortcuts {
         // The handler outlives this page (it is stored on the app root), so it
         // must not touch arena-backed values after unmount.
@@ -207,13 +254,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             if !alive.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            let controller = undo.get_value();
-            let outcome = if redo {
-                controller.redo(set_data, provider.get_value())
-            } else {
-                controller.undo(set_data, provider.get_value())
-            };
-            if let Some(label) = outcome {
+            if let Some(label) = run_undo(redo) {
                 toaster.info(
                     if redo { "Redo" } else { "Undo" },
                     format!("{label} • ⌘Z / ⌘⇧Z"),
@@ -258,7 +299,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 });
             }
 
-            undo.get_value().push(UndoCommand {
+            push_undo(UndoCommand {
                 label: format!("Update {} #{}", T::RESOURCE_LABEL, id),
                 before_rows: vec![before],
                 after_rows: vec![updated.clone()],
@@ -277,6 +318,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let record_for_task = updated.clone();
         let provider = provider.get_value();
         let query_client = query_client.get_value();
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
             match provider
@@ -302,16 +345,21 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    if let Some(before) = previous {
-                        set_data.update(|rows| {
-                            if let Some(position) =
-                                rows.iter().position(|row| row.record_id() == id_for_task)
-                            {
-                                rows[position] = before;
-                            }
-                        });
+                    let same_source = invalidation_revision.try_get_untracked()
+                        == Some(expected_rev)
+                        && provider.source_epoch() == expected_epoch;
+                    if same_source {
+                        if let Some(before) = previous {
+                            let _ = set_data.try_update(|rows| {
+                                if let Some(position) =
+                                    rows.iter().position(|row| row.record_id() == id_for_task)
+                                {
+                                    rows[position] = before;
+                                }
+                            });
+                        }
+                        query_client.rollback(cache_snapshot);
                     }
-                    query_client.rollback(cache_snapshot);
 
                     let status = if error.is_unauthorized() {
                         AuditStatus::Denied
@@ -326,10 +374,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Rolled back: {error}"),
                         status,
                     );
-                    toaster.error(
-                        format!("Rollback: failed to save #{}", id_for_task),
-                        format!("{error} — UI restored."),
-                    );
+                    if same_source {
+                        toaster.error(
+                            format!("Rollback: failed to save #{}", id_for_task),
+                            format!("{error} — UI restored."),
+                        );
+                    } else {
+                        toaster.error(
+                            format!("Failed to save #{}", id_for_task),
+                            format!("{error} — view kept in sync with the current data source."),
+                        );
+                    }
                 }
             }
         });
@@ -356,7 +411,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
         let actor = auth.current_or_viewer();
 
-        undo.get_value().push(UndoCommand {
+        push_undo(UndoCommand {
             label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id),
             before_rows: vec![before.clone()],
             after_rows: vec![after.clone()],
@@ -371,6 +426,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let provider = provider.get_value();
         let query_client = query_client.get_value();
         let id_for_task = id.clone();
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
             match provider
@@ -388,18 +445,28 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    set_data.update(|rows| {
-                        if let Some(position) =
-                            rows.iter().position(|row| row.record_id() == id_for_task)
-                        {
-                            rows[position] = before;
-                        }
-                    });
-                    query_client.rollback(cache_snapshot);
-                    toaster.error(
-                        format!("Inline edit rolled back on #{id_for_task}"),
-                        error.to_string(),
-                    );
+                    let same_source = invalidation_revision.try_get_untracked()
+                        == Some(expected_rev)
+                        && provider.source_epoch() == expected_epoch;
+                    if same_source {
+                        let _ = set_data.try_update(|rows| {
+                            if let Some(position) =
+                                rows.iter().position(|row| row.record_id() == id_for_task)
+                            {
+                                rows[position] = before;
+                            }
+                        });
+                        query_client.rollback(cache_snapshot);
+                        toaster.error(
+                            format!("Inline edit rolled back on #{id_for_task}"),
+                            error.to_string(),
+                        );
+                    } else {
+                        toaster.error(
+                            format!("Inline edit failed on #{id_for_task}"),
+                            format!("{error} — view kept in sync with the current data source."),
+                        );
+                    }
                 }
             }
         });
@@ -433,7 +500,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             client.optimistic_batch_update::<T>(T::RESOURCE_NAME, &id_set, &field, &value)
         });
 
-        undo.get_value().push(UndoCommand {
+        push_undo(UndoCommand {
             label: format!("Bulk set {field} = '{value}' ({} rows)", pairs.len()),
             before_rows: pairs.iter().map(|(before, _)| before.clone()).collect(),
             after_rows: pairs.iter().map(|(_, after)| after.clone()).collect(),
@@ -450,6 +517,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let query_client = query_client.get_value();
         let actor = auth.current_or_viewer();
         let request = BatchUpdateRequest::new(ids, field.clone(), value.clone());
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
             match provider.update_many(T::RESOURCE_NAME, &request).await {
@@ -468,21 +537,31 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    set_data.update(|rows| {
-                        for (before, _) in &pairs {
-                            if let Some(position) = rows
-                                .iter()
-                                .position(|row| row.record_id() == before.record_id())
-                            {
-                                rows[position] = before.clone();
+                    let same_source = invalidation_revision.try_get_untracked()
+                        == Some(expected_rev)
+                        && provider.source_epoch() == expected_epoch;
+                    if same_source {
+                        let _ = set_data.try_update(|rows| {
+                            for (before, _) in &pairs {
+                                if let Some(position) = rows
+                                    .iter()
+                                    .position(|row| row.record_id() == before.record_id())
+                                {
+                                    rows[position] = before.clone();
+                                }
                             }
-                        }
-                    });
-                    query_client.rollback(cache_snapshot);
-                    toaster.error(
-                        format!("Batch update rolled back ({count} rows)"),
-                        error.to_string(),
-                    );
+                        });
+                        query_client.rollback(cache_snapshot);
+                        toaster.error(
+                            format!("Batch update rolled back ({count} rows)"),
+                            error.to_string(),
+                        );
+                    } else {
+                        toaster.error(
+                            format!("Batch update failed ({count} rows)"),
+                            format!("{error} — view kept in sync with the current data source."),
+                        );
+                    }
                 }
             }
         });
@@ -552,78 +631,137 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     });
 
     // ---- Bulk delete -----------------------------------------------------
-    let on_bulk_delete = Callback::new(move |_| {
-        let ids = selection.ids();
-        if ids.is_empty() {
-            return;
-        }
-        let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
-        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
-        let captured = RwSignal::new(Vec::<T>::new());
-
-        set_data.update(|rows| {
-            let removed: Vec<T> = rows
-                .iter()
-                .filter(|row| id_set.contains(&row.record_id()))
-                .cloned()
-                .collect();
-            captured.set(removed);
-            rows.retain(|row| !id_set.contains(&row.record_id()));
-        });
-
-        let deleted = captured.get_untracked();
-        let count = deleted.len();
-        query_client.with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
-        selection.clear();
-
-        undo.get_value().push(UndoCommand {
-            label: format!("Delete {count} rows"),
-            before_rows: deleted.clone(),
-            after_rows: Vec::new(),
-            affected_ids: ids.clone(),
-        });
-
-        toaster.info(
-            format!("Optimistic delete ({count} rows)"),
-            "Removed from the grid in 0ms. Committing…",
-        );
-
-        let provider = provider.get_value();
-        let query_client = query_client.get_value();
-        let actor = auth.current_or_viewer();
-        let request = BatchDeleteRequest::new(ids);
-
-        leptos::task::spawn_local(async move {
-            match provider.delete_many(T::RESOURCE_NAME, &request).await {
-                Ok(_) => {
-                    audit.log(
-                        &actor,
-                        AuditAction::BulkDelete,
-                        T::RESOURCE_NAME,
-                        format!("{count} rows"),
-                        "Bulk delete committed",
-                        AuditStatus::Committed,
-                    );
-                    toaster.success(
-                        format!("Deleted {count} rows"),
-                        "Committed to the data provider.",
-                    );
-                }
-                Err(error) => {
-                    set_data.update(|rows| {
-                        for row in &deleted {
-                            rows.push(row.clone());
-                        }
-                    });
-                    query_client.rollback(cache_snapshot);
-                    toaster.error(
-                        format!("Bulk delete rolled back ({count} rows restored)"),
-                        error.to_string(),
-                    );
-                }
+    let on_bulk_delete = Callback::new(
+        move |(expected_gen, ids): (ListGeneration, Vec<RecordId>)| {
+            if ids.is_empty() {
+                return;
             }
-        });
-    });
+            let current_rev = invalidation_revision.get_untracked();
+            let current_epoch = provider.with_value(|client| client.source_epoch());
+            if expected_gen.revision != current_rev || expected_gen.source_epoch != current_epoch {
+                toaster.warning(
+                    "Delete cancelled",
+                    "The data source changed — please review your selection and try again.",
+                );
+                return;
+            }
+            let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
+            let cache_snapshot =
+                query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+            let captured = RwSignal::new(Vec::<T>::new());
+
+            set_data.update(|rows| {
+                let removed: Vec<T> = rows
+                    .iter()
+                    .filter(|row| id_set.contains(&row.record_id()))
+                    .cloned()
+                    .collect();
+                captured.set(removed);
+                rows.retain(|row| !id_set.contains(&row.record_id()));
+            });
+
+            let deleted = captured.get_untracked();
+            let count = deleted.len();
+            query_client
+                .with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
+            let remaining: HashSet<RecordId> = selection
+                .snapshot()
+                .into_iter()
+                .filter(|id| !id_set.contains(id))
+                .collect();
+            selection.restore(remaining);
+
+            // Bulk delete is explicitly permanent ("cannot be undone"), so do
+            // not push an UndoCommand: `UndoRedoController` issues compensating
+            // `update` calls and would either fail to recreate deleted rows or
+            // overwrite matching records in another store after a failed delete.
+            toaster.info(
+                format!("Optimistic delete ({count} rows)"),
+                "Removed from the grid in 0ms. Committing…",
+            );
+
+            let provider = provider.get_value();
+            let query_client = query_client.get_value();
+            let actor = auth.current_or_viewer();
+            let request = BatchDeleteRequest::new(ids);
+            let refetch_list = refetch;
+
+            leptos::task::spawn_local(async move {
+                match provider
+                    .delete_many_in_epoch(T::RESOURCE_NAME, &request, expected_gen.source_epoch)
+                    .await
+                {
+                    Ok(_) => {
+                        let same_source = invalidation_revision.try_get_untracked()
+                            == Some(expected_gen.revision)
+                            && provider.source_epoch() == expected_gen.source_epoch;
+                        audit.log(
+                            &actor,
+                            AuditAction::BulkDelete,
+                            T::RESOURCE_NAME,
+                            format!("{count} rows"),
+                            "Bulk delete committed",
+                            AuditStatus::Committed,
+                        );
+                        if !same_source {
+                            // A reconnect refresh may have read the same
+                            // physical store under a new epoch before this
+                            // already-dispatched delete committed; drop cached
+                            // entries and revalidate without restoring stale rows.
+                            query_client.invalidate_resource(T::RESOURCE_NAME);
+                            if data_generation.try_get_untracked().is_some() {
+                                refetch_list.dispatch(());
+                            }
+                        }
+                        let detail = if same_source {
+                            "Committed to the data provider."
+                        } else {
+                            "Committed to the previous data source — refreshing view."
+                        };
+                        toaster.success(format!("Deleted {count} rows"), detail);
+                    }
+                    Err(error) => {
+                        let Some(live_rev) = invalidation_revision.try_get_untracked() else {
+                            return;
+                        };
+                        let live_epoch = provider.source_epoch();
+                        if live_rev == expected_gen.revision
+                            && live_epoch == expected_gen.source_epoch
+                        {
+                            let _ = set_data.try_update(|rows| {
+                                let existing: HashSet<RecordId> =
+                                    rows.iter().map(AdminResource::record_id).collect();
+                                for row in &deleted {
+                                    if !existing.contains(&row.record_id()) {
+                                        rows.push(row.clone());
+                                    }
+                                }
+                            });
+                            query_client.rollback(cache_snapshot);
+                            toaster.error(
+                                format!("Bulk delete rolled back ({count} rows restored)"),
+                                error.to_string(),
+                            );
+                        } else {
+                            // Never re-insert pre-invalidation rows or restore
+                            // a stale cache snapshot across a refresh/switch.
+                            if live_rev == expected_gen.revision {
+                                query_client.invalidate_all();
+                            } else if live_epoch == expected_gen.source_epoch
+                                && data_generation.try_get_untracked().flatten().is_some()
+                            {
+                                refetch_list.dispatch(());
+                            }
+                            toaster.error(
+                                "Bulk delete failed",
+                                format!("{error} — view synced with the current data source."),
+                            );
+                        }
+                    }
+                }
+            });
+        },
+    );
 
     // ---- Streaming export ------------------------------------------------
     let on_export = Callback::new(move |format: ExportFormat| {
@@ -698,9 +836,189 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
     let on_clear_selection = Callback::new(move |_| selection.clear());
     let close_drawer = Callback::new(move |_| editing.set(None));
+    let has_active_query = bool_signal(move || query_text.with(|q| !q.trim().is_empty()));
+    let on_retry_list = Callback::new(move |_| {
+        refetch.dispatch(());
+    });
+    let on_clear_filters = Callback::new(move |_| {
+        set_query_text.set(String::new());
+        set_search.set(String::new());
+    });
+    let open_import = Callback::new(move |_| {
+        import_session.update(|rev| *rev = rev.wrapping_add(1));
+        import_open.set(true);
+    });
+    let on_drop_import = Callback::new(move |(name, text): (String, String)| {
+        if import_open.get_untracked() {
+            return;
+        }
+        import_session.update(|rev| *rev = rev.wrapping_add(1));
+        dropped_import.set(Some((name, text)));
+        import_open.set(true);
+    });
+
+    let selection_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let rows_match_current_source = Signal::derive(move || {
+        let Some(loaded) = data_generation.get() else {
+            return false;
+        };
+        let current_rev = invalidation_revision.get();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        loaded.revision == current_rev && loaded.source_epoch == current_epoch
+    });
+
+    let on_request_bulk_delete = Callback::new(move |_| {
+        let ids = selection.ids();
+        if ids.is_empty() {
+            return;
+        }
+        let current_rev = invalidation_revision.get_untracked();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        let Some(loaded) = data_generation.get_untracked() else {
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before deleting.",
+            );
+            return;
+        };
+        if loaded.revision != current_rev || loaded.source_epoch != current_epoch {
+            if loaded.source_epoch != current_epoch && loaded.revision == current_rev {
+                query_client.with_value(QueryClient::invalidate_all);
+            }
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before deleting.",
+            );
+            return;
+        }
+        if selection_generation
+            .get_untracked()
+            .is_some_and(|sel_gen| sel_gen != loaded)
+        {
+            selection.clear();
+            selection_generation.set(None);
+            toaster.warning(
+                "Selection cleared",
+                "The data source changed — please review and re-select rows before deleting.",
+            );
+            return;
+        }
+        pending_delete.set(Some((loaded, ids)));
+    });
+    let on_confirm_bulk_delete = Callback::new(move |_| {
+        if let Some((expected_gen, ids)) = pending_delete.get_untracked() {
+            pending_delete.set(None);
+            let current_rev = invalidation_revision.get_untracked();
+            let current_epoch = provider.with_value(|client| client.source_epoch());
+            if expected_gen.revision == current_rev && expected_gen.source_epoch == current_epoch {
+                on_bulk_delete.run((expected_gen, ids));
+            } else {
+                if expected_gen.source_epoch != current_epoch
+                    && expected_gen.revision == current_rev
+                {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+                toaster.warning(
+                    "Delete cancelled",
+                    "The data source changed — please review your selection and try again.",
+                );
+            }
+        }
+    });
+    let on_cancel_bulk_delete = Callback::new(move |_| pending_delete.set(None));
+
+    // Invalidate an open bulk-delete confirmation, clear stale selection, and
+    // drop undo/redo history if the backing query cache was globally
+    // invalidated or switched provider epochs (even when a provider has no
+    // invalidation hook registered). Refetches within the same generation keep
+    // the selection intact.
+    Effect::new(move |prev: Option<(u64, u64, Option<ListGeneration>)>| {
+        let current_rev = invalidation_revision.get();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        let loaded_gen = data_generation.get();
+        let current_ids: HashSet<RecordId> = selection.ids().into_iter().collect();
+        let last_loaded = prev.and_then(|(_, _, prior_loaded)| prior_loaded);
+        let source_changed = prev.is_some_and(|(prior_rev, prior_epoch, _)| {
+            prior_rev != current_rev || prior_epoch != current_epoch
+        }) || last_loaded
+            .is_some_and(|prior| loaded_gen.is_some_and(|loaded| loaded != prior))
+            || selection_generation.get_untracked().is_some_and(|sel_gen| {
+                sel_gen.revision != current_rev
+                    || sel_gen.source_epoch != current_epoch
+                    || loaded_gen.is_some_and(|loaded| loaded != sel_gen)
+            });
+        if let Some((pending_gen, pending_ids)) = pending_delete.get_untracked() {
+            let pending_set: HashSet<RecordId> = pending_ids.into_iter().collect();
+            let stale_source =
+                current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch;
+            if stale_source || current_ids != pending_set {
+                pending_delete.set(None);
+                if stale_source {
+                    toaster.warning(
+                        "Delete cancelled",
+                        "The data source changed — please review your selection and try again.",
+                    );
+                }
+            }
+        }
+        if source_changed {
+            undo.with_value(UndoRedoController::clear);
+            undo_generation.set(None);
+            if !current_ids.is_empty() {
+                selection.clear();
+            }
+            selection_generation.set(None);
+        } else if current_ids.is_empty() {
+            selection_generation.set(None);
+        } else if selection_generation.get_untracked().is_none() {
+            if let Some(loaded) = loaded_gen {
+                if loaded.revision == current_rev && loaded.source_epoch == current_epoch {
+                    selection_generation.set(Some(loaded));
+                }
+            }
+        }
+        (current_rev, current_epoch, loaded_gen.or(last_loaded))
+    });
+
+    // Memoise the body view decision so row updates (SSE, inline edits, filters
+    // that still match) keep `virtual_data_grid` mounted with its editor state.
+    let body_state = Memo::new(move |_| {
+        let is_empty_data = data.with(Vec::is_empty);
+        let has_query = has_active_query.get();
+        let is_loading = loading.get();
+
+        if is_empty_data {
+            if list_error.with(Option::is_some) {
+                return BodyState::Error(error_kind.get().unwrap_or(ListErrorKind::Other));
+            }
+            if is_loading {
+                let columns = hidden_columns.with(|hidden| {
+                    T::columns()
+                        .iter()
+                        .filter(|column| !hidden.contains(column.key))
+                        .count()
+                });
+                let row_height_px = density.get().row_height_px().round() as u32;
+                return BodyState::Loading(columns, row_height_px);
+            }
+            // `use_list` always queries page 1 (100k limit), so empty
+            // unfiltered data reflects an empty collection even before `total`
+            // is refreshed after a local or SSE delete.
+            if !has_query {
+                return BodyState::Empty;
+            }
+        }
+
+        if !is_loading && has_query && filtered_count.get() == 0 {
+            return BodyState::FilteredEmpty;
+        }
+
+        BodyState::Content(view_mode.get())
+    });
 
     view! {
         <div class="mx-auto max-w-7xl space-y-4 p-8">
+            <TopLoadingBar active=bool_signal(move || loading.get() || is_revalidating.get()) />
             <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                 <div>
                     <div class="flex items-center gap-2.5">
@@ -913,12 +1231,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             />
 
             {move || {
+                if data.with(Vec::is_empty) {
+                    return None;
+                }
                 list_error.get().map(|message| {
+                    let title = match error_kind.get().unwrap_or(ListErrorKind::Other) {
+                        ListErrorKind::Unauthorized => "Authentication required",
+                        ListErrorKind::AccessDenied => "Access denied",
+                        ListErrorKind::NotFound => "Resource not found",
+                        ListErrorKind::Network => "Network error",
+                        ListErrorKind::Other => "Could not refresh records",
+                    };
                     view! {
-                        <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-600 dark:text-rose-400">
-                            <strong>"Could not load records: "</strong>
-                            {message}
-                        </div>
+                        <ErrorRetryState
+                            title=title
+                            error_message=Signal::derive(move || message.clone())
+                            on_retry=on_retry_list
+                            compact=true
+                        />
                     }
                 })
             }}
@@ -944,9 +1274,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         size=ButtonSize::Sm
                         disabled=bool_signal(move || !undo.get_value().can_undo())
                         on_click=Callback::new(move |_| {
-                            if let Some(label) =
-                                undo.get_value().undo(set_data, provider.get_value())
-                            {
+                            if let Some(label) = run_undo(false) {
                                 toaster.info("Undo", label);
                             }
                         })
@@ -958,9 +1286,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         size=ButtonSize::Sm
                         disabled=bool_signal(move || !undo.get_value().can_redo())
                         on_click=Callback::new(move |_| {
-                            if let Some(label) =
-                                undo.get_value().redo(set_data, provider.get_value())
-                            {
+                            if let Some(label) = run_undo(true) {
                                 toaster.info("Redo", label);
                             }
                         })
@@ -978,15 +1304,68 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         variant=ButtonVariant::Outline
                         size=ButtonSize::Sm
                         title="Bulk import from CSV".to_string()
-                        on_click=Callback::new(move |_| import_open.set(true))
+                        on_click=open_import
                     >
                         "⬆ Import"
                     </Button>
                 </div>
             </div>
 
-            {move || match view_mode.get() {
-                ViewMode::Kanban => view! {
+            {move || match body_state.get() {
+                BodyState::Error(ListErrorKind::Unauthorized) => view! {
+                    <UnauthorizedState
+                        detail=Signal::derive(move || list_error.get().unwrap_or_default())
+                        on_retry=on_retry_list
+                    />
+                }
+                .into_any(),
+                BodyState::Error(ListErrorKind::AccessDenied) => view! {
+                    <AccessDeniedState
+                        detail=Signal::derive(move || list_error.get().unwrap_or_default())
+                        current_role=role.get().to_string()
+                        on_retry=on_retry_list
+                    />
+                }
+                .into_any(),
+                BodyState::Error(ListErrorKind::NotFound) => view! {
+                    <NotFoundState
+                        path_or_id=Signal::derive(|| T::RESOURCE_NAME.to_string())
+                    />
+                }
+                .into_any(),
+                BodyState::Error(ListErrorKind::Network | ListErrorKind::Other) => view! {
+                    <ErrorRetryState
+                        error_message=Signal::derive(move || list_error.get().unwrap_or_default())
+                        on_retry=on_retry_list
+                    />
+                }
+                .into_any(),
+                BodyState::Loading(columns, row_height_px) => view! {
+                    <GridSkeleton
+                        columns=columns
+                        rows=10
+                        row_height_px=f64::from(row_height_px)
+                    />
+                }
+                .into_any(),
+                BodyState::Empty => view! {
+                    <EmptyResourceState
+                        resource_label=T::RESOURCE_LABEL
+                        on_import_click=open_import
+                        on_file_dropped=on_drop_import
+                        drop_generation=Signal::derive(move || import_session.get())
+                        accepted_extensions=&["csv"]
+                    />
+                }
+                .into_any(),
+                BodyState::FilteredEmpty => view! {
+                    <FilteredEmptyState
+                        active_query=Signal::derive(move || query_text.get())
+                        on_clear_filters=on_clear_filters
+                    />
+                }
+                .into_any(),
+                BodyState::Content(ViewMode::Kanban) => view! {
                     <div>
                         {admin_ui::kanban_board::<T>(
                             filtered,
@@ -1003,7 +1382,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     </div>
                 }
                 .into_any(),
-                ViewMode::Tree => view! {
+                BodyState::Content(ViewMode::Tree) => view! {
                     <div>
                         {virtual_tree_grid::<T>(
                             filtered,
@@ -1018,7 +1397,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     </div>
                 }
                 .into_any(),
-                ViewMode::Grid => view! {
+                BodyState::Content(ViewMode::Grid) => view! {
                     <div>
                         {virtual_data_grid::<T>(
                             filtered,
@@ -1050,15 +1429,44 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 select_fields=kanban_fields
                 can_edit=can_edit
                 can_delete=can_delete
+                delete_blocked=Signal::derive(move || {
+                    if rows_match_current_source.get() {
+                        None
+                    } else if loading.get() || is_revalidating.get() {
+                        Some("Refreshing…")
+                    } else {
+                        Some("Reload required")
+                    }
+                })
                 on_select_all_filtered=on_select_all
                 on_clear_selection=on_clear_selection
                 on_bulk_update_field=on_bulk_update
                 on_export=on_export
-                on_bulk_delete=on_bulk_delete
+                on_bulk_delete=on_request_bulk_delete
             />
 
-            {admin_ui::import_modal::import_dialog::<T>(
+            <ConfirmDialog
+                is_open=Signal::derive(move || pending_delete.with(Option::is_some))
+                title=format!("Delete selected {}?", T::RESOURCE_LABEL.to_ascii_lowercase())
+                description=Signal::derive(move || {
+                    let count = pending_delete
+                        .with(|entry| entry.as_ref().map_or(0, |(_, ids)| ids.len()));
+                    let noun = if count == 1 { "record" } else { "records" };
+                    let label = T::RESOURCE_LABEL.to_ascii_lowercase();
+                    format!(
+                        "This permanently removes {count} selected {noun} from {label} and cannot be undone."
+                    )
+                })
+                confirm_label="Delete"
+                cancel_label="Cancel"
+                destructive=true
+                on_cancel=on_cancel_bulk_delete
+                on_confirm=on_confirm_bulk_delete
+            />
+
+            {admin_ui::import_modal::import_dialog_with_file::<T>(
                 Signal::derive(move || import_open.get()),
+                Some(dropped_import),
                 Callback::new(move |_| import_open.set(false)),
                 on_import,
             )}

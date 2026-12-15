@@ -32,6 +32,17 @@ impl CommandItem {
     }
 }
 
+fn has_open_alert_dialog() -> bool {
+    web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| {
+            doc.query_selector(r#"[role="alertdialog"][aria-modal="true"]"#)
+                .ok()
+        })
+        .flatten()
+        .is_some()
+}
+
 #[component]
 pub fn CommandPalette(
     #[prop(into)] is_open: Signal<bool>,
@@ -75,6 +86,9 @@ pub fn CommandPalette(
         let command = is_command_key(&event);
 
         if command && (key.eq_ignore_ascii_case("k")) {
+            if !is_open.get_untracked() && has_open_alert_dialog() {
+                return;
+            }
             event.prevent_default();
             set_open.update(|open| *open = !*open);
             return;
@@ -131,7 +145,10 @@ pub fn CommandPalette(
             let results = filtered.get();
 
             view! {
-                <div class="fixed inset-0 z-[70] flex items-start justify-center pt-24">
+                <div
+                    data-command-palette="open"
+                    class="fixed inset-0 z-[70] flex items-start justify-center pt-24"
+                >
                     <div
                         class="animate-in fade-in fixed inset-0 bg-black/50 backdrop-blur-sm"
                         on:click=move |_| set_open.set(false)
