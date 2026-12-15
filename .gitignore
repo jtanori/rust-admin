@@ -24,3 +24,6 @@ repo_audit.md
 
 # Local database files created by the demo connection registry
 data/
+
+# Scratch logs and benchmark outputs written by scripts/prep_phase0_audit.sh and measure_perf.sh
+audit/logs/

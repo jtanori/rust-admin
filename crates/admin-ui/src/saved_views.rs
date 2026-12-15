@@ -2,8 +2,66 @@
 
 use admin_core::SavedViewPreset;
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::input::Input;
+
+/// Current persisted schema version for saved views.
+///
+/// Bumped to `2` when `admin_core::query_dsl` added quoted empty values
+/// (`field:""`) and quoted operator-prefix literals (`field:">10"`), so an
+/// older bundle on rollback will not read and misinterpret v2 views stored
+/// under the versioned key.
+pub const SAVED_VIEWS_VERSION: u8 = 2;
+
+#[derive(Serialize, Deserialize)]
+struct SavedViewsEnvelope {
+    version: u8,
+    views: Vec<SavedViewPreset>,
+}
+
+/// Outcome of decoding raw saved-view JSON from browser storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedSavedViews {
+    Loaded(Vec<SavedViewPreset>),
+    UnsupportedVersion(u8),
+    Invalid,
+}
+
+pub fn serialize_saved_views(views: &[SavedViewPreset]) -> Option<String> {
+    serde_json::to_string(&SavedViewsEnvelope {
+        version: SAVED_VIEWS_VERSION,
+        views: views.to_vec(),
+    })
+    .ok()
+}
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u64,
+}
+
+pub fn deserialize_saved_views(raw: &str) -> DecodedSavedViews {
+    if let Ok(envelope) = serde_json::from_str::<SavedViewsEnvelope>(raw) {
+        return if (1..=SAVED_VIEWS_VERSION).contains(&envelope.version) {
+            DecodedSavedViews::Loaded(envelope.views)
+        } else {
+            DecodedSavedViews::UnsupportedVersion(envelope.version)
+        };
+    }
+    if let Ok(probe) = serde_json::from_str::<VersionProbe>(raw) {
+        let current = u64::from(SAVED_VIEWS_VERSION);
+        if probe.version == 0 || probe.version > current {
+            let clamped = u8::try_from(probe.version).unwrap_or(u8::MAX);
+            return DecodedSavedViews::UnsupportedVersion(clamped);
+        }
+        return DecodedSavedViews::Invalid;
+    }
+    match serde_json::from_str::<Vec<SavedViewPreset>>(raw) {
+        Ok(views) => DecodedSavedViews::Loaded(views),
+        Err(_) => DecodedSavedViews::Invalid,
+    }
+}
 
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -15,14 +73,51 @@ pub fn load_saved_views(storage_key: &str) -> Vec<SavedViewPreset> {
     };
 
     match storage.get_item(storage_key) {
-        Ok(Some(raw)) => serde_json::from_str::<Vec<SavedViewPreset>>(&raw)
-            .unwrap_or_else(|_| SavedViewPreset::default_presets()),
+        Ok(Some(raw)) => match deserialize_saved_views(&raw) {
+            DecodedSavedViews::Loaded(views) => views,
+            DecodedSavedViews::UnsupportedVersion(_) | DecodedSavedViews::Invalid => {
+                SavedViewPreset::default_presets()
+            }
+        },
         _ => SavedViewPreset::default_presets(),
     }
 }
 
+/// Loads saved views from `current_key`, falling back to reading `legacy_key`
+/// without mutating it when `current_key` is absent (so rolling back to an
+/// older bundle keeps the legacy v1 views intact).
+///
+/// Returns `Some(version)` when `current_key` holds an envelope whose version
+/// this bundle does not support, in which case default presets are returned.
+pub fn load_saved_views_versioned(
+    current_key: &str,
+    legacy_key: &str,
+) -> (Vec<SavedViewPreset>, Option<u8>) {
+    let Some(storage) = local_storage() else {
+        return (SavedViewPreset::default_presets(), None);
+    };
+
+    if let Ok(Some(raw)) = storage.get_item(current_key) {
+        return match deserialize_saved_views(&raw) {
+            DecodedSavedViews::Loaded(views) => (views, None),
+            DecodedSavedViews::UnsupportedVersion(version) => {
+                (SavedViewPreset::default_presets(), Some(version))
+            }
+            DecodedSavedViews::Invalid => (SavedViewPreset::default_presets(), None),
+        };
+    }
+
+    if let Ok(Some(raw)) = storage.get_item(legacy_key) {
+        if let DecodedSavedViews::Loaded(views) = deserialize_saved_views(&raw) {
+            return (views, None);
+        }
+    }
+
+    (SavedViewPreset::default_presets(), None)
+}
+
 pub fn persist_saved_views(storage_key: &str, views: &[SavedViewPreset]) {
-    if let (Some(storage), Ok(json)) = (local_storage(), serde_json::to_string(views)) {
+    if let (Some(storage), Some(json)) = (local_storage(), serialize_saved_views(views)) {
         let _ = storage.set_item(storage_key, &json);
     }
 }
@@ -153,5 +248,52 @@ pub fn SavedViewsBar(
                 }}
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_versioned_envelope() {
+        let views = vec![
+            SavedViewPreset::new("empty", "Blank status", "status:\"\""),
+            SavedViewPreset::new("lit", "Literal gt", "note:\">10\""),
+        ];
+        let json = serialize_saved_views(&views).unwrap();
+        assert!(json.contains("\"version\":2"));
+        assert_eq!(
+            deserialize_saved_views(&json),
+            DecodedSavedViews::Loaded(views)
+        );
+    }
+
+    #[test]
+    fn loads_legacy_unversioned_array() {
+        let legacy = vec![SavedViewPreset::new("active", "Active", "status:Active")];
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(
+            deserialize_saved_views(&json),
+            DecodedSavedViews::Loaded(legacy)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_versions_and_invalid_json() {
+        let future = r#"{"version":99,"items":[]}"#;
+        assert_eq!(
+            deserialize_saved_views(future),
+            DecodedSavedViews::UnsupportedVersion(99)
+        );
+        let zero = r#"{"version":0,"views":[]}"#;
+        assert_eq!(
+            deserialize_saved_views(zero),
+            DecodedSavedViews::UnsupportedVersion(0)
+        );
+        assert_eq!(
+            deserialize_saved_views("not json"),
+            DecodedSavedViews::Invalid
+        );
     }
 }

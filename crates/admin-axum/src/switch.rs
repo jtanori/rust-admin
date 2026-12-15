@@ -115,6 +115,9 @@ pub trait ErasedSwitch: Send + Sync {
 
     async fn health(&self) -> ConnectionStatus;
 
+    /// Driver currently serving this resource's requests.
+    fn driver(&self) -> DatabaseDriver;
+
     /// Current resource name, row count and seed capacity.
     async fn stats(&self) -> SwitchStats;
 
@@ -186,6 +189,10 @@ where
         self.backend.health_check().await
     }
 
+    fn driver(&self) -> DatabaseDriver {
+        self.backend.driver_kind()
+    }
+
     async fn stats(&self) -> SwitchStats {
         let rows = match self.backend.health_check().await {
             ConnectionStatus::Connected { record_count, .. } => record_count,
@@ -199,6 +206,14 @@ where
     }
 
     async fn seed_limit(&self, keep: usize) -> Result<u64, String> {
+        let driver = self.backend.driver_kind();
+        if driver != DatabaseDriver::InMemory {
+            return Err(format!(
+                "cannot seed resource '{}' on {}; only In-Memory can be seeded",
+                T::RESOURCE_NAME,
+                driver.label()
+            ));
+        }
         let seed: Vec<T> = self.seed.iter().take(keep).cloned().collect();
         let rows = seed.len() as u64;
         self.backend

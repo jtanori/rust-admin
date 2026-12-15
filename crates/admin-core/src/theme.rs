@@ -105,15 +105,15 @@ impl Theme {
     /// CSS declarations for a root element. Deterministic ordering makes the
     /// output easy to diff and to test.
     pub fn css_variables(&self) -> String {
-        let (accent, accent_hover, accent_fg) = self.accent.palette();
-        let radius = self.radius_px.min(Self::MAX_RADIUS);
+        let sanitised = self.sanitised();
+        let (accent, accent_hover, accent_fg) = sanitised.accent.palette();
         format!(
             "--ra-accent: {accent};\n\
              --ra-accent-hover: {accent_hover};\n\
              --ra-accent-fg: {accent_fg};\n\
-             --ra-radius: {radius}px;\n\
+             --ra-radius: {}px;\n\
              --ra-font-scale: {}%;\n",
-            self.font_scale_pct
+            sanitised.radius_px, sanitised.font_scale_pct
         )
     }
 }
@@ -135,7 +135,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for accent in Accent::ALL {
             let (accent_color, _, _) = accent.palette();
-            assert!(seen.insert(accent_color), "{accent:?} reuses {accent_color}");
+            assert!(
+                seen.insert(accent_color),
+                "{accent:?} reuses {accent_color}"
+            );
             assert!(accent_color.starts_with('#'));
             assert_eq!(accent_color.len(), 7);
         }
@@ -168,11 +171,20 @@ mod tests {
         let high = Theme {
             accent: Accent::Rose,
             radius_px: 2,
-            font_scale_pct: 999,
+            font_scale_pct: 250,
         }
         .sanitised();
         assert_eq!(high.radius_px, 2);
         assert_eq!(high.font_scale_pct, Theme::MAX_FONT_SCALE);
+
+        let css = Theme {
+            accent: Accent::Rose,
+            radius_px: 250,
+            font_scale_pct: 250,
+        }
+        .css_variables();
+        assert!(css.contains("--ra-radius: 24px;"));
+        assert!(css.contains("--ra-font-scale: 125%;"));
     }
 
     #[test]

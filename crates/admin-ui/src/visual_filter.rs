@@ -47,11 +47,8 @@ pub fn VisualFilterBuilder(
         if value_text.trim().is_empty() {
             return;
         }
-        let expression = FilterExpression::new(
-            field.get_untracked(),
-            op.get_untracked(),
-            value_text.trim(),
-        );
+        let expression =
+            FilterExpression::new(field.get_untracked(), op.get_untracked(), value_text.trim());
         query.update(|current| *current = push_expression(current, &expression));
         value.set(String::new());
         set_open.set(false);

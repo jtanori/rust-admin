@@ -2,16 +2,17 @@
 //!
 //! Four steps, each backed by a real endpoint rather than a local illusion:
 //!
-//! 1. **Database** — lists the server's connection profiles, runs a real
+//! 1. **Administrator** — creates the first admin through
+//!    `/api/_admin/auth/bootstrap` (before any protected control-plane action);
+//!    the server refuses a second bootstrap.
+//! 2. **Database** — lists the server's connection profiles, runs a real
 //!    `SELECT 1` probe on *Test* and genuinely swaps the backend on *Activate*.
-//! 2. **Administrator** — creates the first admin through
-//!    `/api/_admin/auth/bootstrap`; the server refuses a second bootstrap.
 //! 3. **Roles** — renders the RBAC matrix from `Role::can_*`, which is the same
 //!    predicate the handlers enforce.
 //! 4. **Seed data** — seeds N rows per resource (or zero for a blank workspace)
-//!    and reports the counts the server actually ended up with.
+//!    while the in-memory backend is active and reports the server's row counts.
 
-use admin_core::config::{ConnectionStatus, DatabaseConnectionProfile};
+use admin_core::config::{ConnectionStatus, DatabaseConnectionProfile, DatabaseDriver};
 use admin_core::Role;
 use leptos::prelude::*;
 
@@ -20,7 +21,7 @@ use crate::admin_client::{
 };
 use crate::button::{Button, ButtonSize, ButtonVariant};
 
-const STEPS: [&str; 4] = ["Database", "Administrator", "Roles", "Seed data"];
+const STEPS: [&str; 4] = ["Administrator", "Database", "Roles", "Seed data"];
 
 #[allow(clippy::too_many_lines)]
 pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl IntoView {
@@ -60,7 +61,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         ConnectionStatus::Error(error) => format!("failed: {error}"),
                     };
                     message.set(Some((true, format!("{}: {detail}", profile.name))));
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -80,7 +81,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         .map(|profile| profile.name.clone())
                         .unwrap_or_else(|| "none".to_string());
                     message.set(Some((true, format!("Live backend is now {active}"))));
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -113,7 +114,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         ),
                     )));
                     password.set(String::new());
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -135,7 +136,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         .collect::<Vec<_>>()
                         .join(", ");
                     message.set(Some((true, format!("Seeded — {summary}"))));
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -191,8 +192,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
 
             <div class="rounded-lg border border-zinc-200 bg-white p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950">
                 {move || match step.get() {
-                    0 => connection_step(status.get(), busy.get(), test_connection, activate_connection).into_any(),
-                    1 => admin_step(
+                    0 => admin_step(
                         status.get(),
                         busy.get(),
                         email,
@@ -200,6 +200,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         password,
                         Callback::new(move |_| create_admin()),
                     ).into_any(),
+                    1 => connection_step(status.get(), busy.get(), test_connection, activate_connection).into_any(),
                     2 => roles_step(status.get()).into_any(),
                     _ => seed_step(status.get(), busy.get(), keep, Callback::new(move |_| seed())).into_any(),
                 }}
@@ -240,10 +241,40 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
     }
 }
 
-async fn refresh_for(client: &AdminClient) {
-    // Best effort: the wizard already shows the action result, this only
-    // refreshes the row counts shown above it.
-    let _ = client.setup_status().await;
+async fn refresh_for(client: &AdminClient, status: RwSignal<Option<SetupStatus>>) {
+    // Best effort: the wizard already shows the action result; this keeps the
+    // displayed statuses, user count and row counts in sync with the server.
+    if let Ok(next) = client.setup_status().await {
+        status.set(Some(next));
+    }
+}
+
+fn admin_gate_message(status: Option<&SetupStatus>, action: &str) -> Option<String> {
+    let status = status?;
+    if status.mode != "session" {
+        return None;
+    }
+    if status.authenticated && status.role == Some(Role::Admin) {
+        return None;
+    }
+    if status.setup_required {
+        Some(format!(
+            "Create the first administrator in step 1 before you {action}."
+        ))
+    } else if !status.authenticated {
+        Some(format!("Sign in as an administrator before you {action}."))
+    } else {
+        Some(format!("Administrator access is required to {action}."))
+    }
+}
+
+fn active_non_memory(status: Option<&SetupStatus>) -> Option<(String, &'static str)> {
+    let status = status?;
+    status
+        .database_connections
+        .iter()
+        .find(|profile| profile.is_active && profile.driver != DatabaseDriver::InMemory)
+        .map(|profile| (profile.name.clone(), profile.driver.label()))
 }
 
 fn connection_step(
@@ -252,20 +283,27 @@ fn connection_step(
     on_test: Callback<String>,
     on_activate: Callback<String>,
 ) -> impl IntoView {
+    let gate = admin_gate_message(status.as_ref(), "test or activate database connections");
+    let can_manage = status.is_some() && gate.is_none();
     let profiles = status
         .map(|status| status.database_connections)
         .unwrap_or_default();
 
     view! {
         <div class="space-y-3">
-            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"1. Database connection"</h2>
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"2. Database connection"</h2>
             <p class="text-zinc-500">
                 "\"Test\" opens a pool and runs a real query. \"Activate\" swaps the live backend used by every CRUD handler; a failed switch rolls back to memory."
             </p>
+            {gate.map(|reason| view! {
+                <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                    {reason}
+                </p>
+            })}
             <div class="space-y-2">
                 {profiles
                     .into_iter()
-                    .map(|profile| connection_row(profile, busy, on_test, on_activate))
+                    .map(|profile| connection_row(profile, busy, can_manage, on_test, on_activate))
                     .collect_view()}
             </div>
         </div>
@@ -275,6 +313,7 @@ fn connection_step(
 fn connection_row(
     profile: DatabaseConnectionProfile,
     busy: bool,
+    can_manage: bool,
     on_test: Callback<String>,
     on_activate: Callback<String>,
 ) -> impl IntoView {
@@ -315,7 +354,7 @@ fn connection_row(
                 <Button
                     variant=ButtonVariant::Outline
                     size=ButtonSize::Sm
-                    disabled=Signal::derive(move || busy)
+                    disabled=Signal::derive(move || busy || !can_manage)
                     on_click=Callback::new(move |_| on_test.run(id_for_test.clone()))
                 >
                     "Test"
@@ -323,7 +362,11 @@ fn connection_row(
                 <Button
                     variant=ButtonVariant::Primary
                     size=ButtonSize::Sm
-                    disabled=Signal::derive(move || busy || profile.driver == admin_core::config::DatabaseDriver::InMemory && profile.is_active)
+                    disabled=Signal::derive(move || {
+                        busy
+                            || !can_manage
+                            || (profile.driver == DatabaseDriver::InMemory && profile.is_active)
+                    })
                     on_click=Callback::new(move |_| on_activate.run(id_for_activate.clone()))
                 >
                     "Activate"
@@ -342,6 +385,7 @@ fn admin_step(
     on_create: Callback<()>,
 ) -> impl IntoView {
     let setup_required = status.as_ref().map(|s| s.setup_required).unwrap_or(true);
+    let authenticated = status.as_ref().map(|s| s.authenticated).unwrap_or(false);
     let users = status.as_ref().and_then(|s| s.users);
     let dev_mode = status
         .as_ref()
@@ -350,7 +394,7 @@ fn admin_step(
 
     view! {
         <div class="space-y-3">
-            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"2. First administrator"</h2>
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"1. First administrator"</h2>
             {if dev_mode {
                 view! {
                     <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
@@ -405,7 +449,11 @@ fn admin_step(
                     <p class="text-zinc-500">
                         "This workspace already has "
                         <strong>{users.unwrap_or(0)}</strong>
-                        " user(s); the server refuses a second bootstrap. Sign in from the login screen."
+                        {if authenticated {
+                            " user(s); you are signed in and can continue to database setup."
+                        } else {
+                            " user(s); the server refuses a second bootstrap. Sign in from the login screen."
+                        }}
                     </p>
                 }.into_any()
             }}
@@ -471,14 +519,29 @@ fn seed_step(
     keep: RwSignal<usize>,
     on_seed: Callback<()>,
 ) -> impl IntoView {
+    let gate = admin_gate_message(status.as_ref(), "seed workspace data");
+    let non_memory = active_non_memory(status.as_ref());
+    let can_seed = status.is_some() && gate.is_none() && non_memory.is_none();
     let resources: Vec<ResourceSeed> = status.map(|s| s.resources).unwrap_or_default();
 
     view! {
         <div class="space-y-3">
             <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"4. Seed data"</h2>
             <p class="text-zinc-500">
-                "Seeding rebuilds each resource from the host's seed set. Zero produces a blank workspace; the server clamps to what the host supplied."
+                "Seeding rebuilds the in-memory store from the host's seed set. Zero produces a blank workspace; the server clamps to what the host supplied."
             </p>
+            {gate.map(|reason| view! {
+                <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                    {reason}
+                </p>
+            })}
+            {non_memory.map(|(name, label)| view! {
+                <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                    {format!(
+                        "Seeding is only available while the in-memory backend is active. '{name}' ({label}) is active; switch back to the in-memory profile in step 2 first."
+                    )}
+                </p>
+            })}
             <label class="flex items-center gap-2">
                 <span class="text-zinc-500">"Rows to keep per resource"</span>
                 <input
@@ -509,11 +572,84 @@ fn seed_step(
             <Button
                 variant=ButtonVariant::Primary
                 size=ButtonSize::Sm
-                disabled=Signal::derive(move || busy)
+                disabled=Signal::derive(move || busy || !can_seed)
                 on_click=Callback::new(move |_| on_seed.run(()))
             >
                 "Apply seed"
             </Button>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_status(
+        mode: &str,
+        setup_required: bool,
+        authenticated: bool,
+        role: Option<Role>,
+    ) -> SetupStatus {
+        SetupStatus {
+            mode: mode.to_string(),
+            setup_required,
+            authenticated,
+            role,
+            database_connections: Vec::new(),
+            resources: Vec::new(),
+            users: Some(usize::from(!setup_required)),
+        }
+    }
+
+    #[test]
+    fn admin_gate_requires_admin_only_in_session_mode() {
+        assert!(admin_gate_message(None, "seed").is_none());
+
+        let dev = sample_status("development-header", false, false, None);
+        assert!(admin_gate_message(Some(&dev), "seed").is_none());
+
+        let needs_bootstrap = sample_status("session", true, false, None);
+        let msg = admin_gate_message(Some(&needs_bootstrap), "seed").unwrap();
+        assert!(msg.contains("step 1"));
+
+        let anon = sample_status("session", false, false, None);
+        let msg = admin_gate_message(Some(&anon), "seed").unwrap();
+        assert!(msg.contains("Sign in"));
+
+        let viewer = sample_status("session", false, true, Some(Role::Viewer));
+        let msg = admin_gate_message(Some(&viewer), "seed").unwrap();
+        assert!(msg.contains("Administrator access"));
+
+        let admin = sample_status("session", false, true, Some(Role::Admin));
+        assert!(admin_gate_message(Some(&admin), "seed").is_none());
+    }
+
+    #[test]
+    fn active_non_memory_detects_active_sql_profile() {
+        let mut status = sample_status("session", false, true, Some(Role::Admin));
+        let mut mem = DatabaseConnectionProfile::new(
+            "conn-memory",
+            "Memory",
+            DatabaseDriver::InMemory,
+            "memory://local",
+        );
+        mem.is_active = true;
+        let mut sql = DatabaseConnectionProfile::new(
+            "conn-sqlite",
+            "SQLite",
+            DatabaseDriver::SQLite,
+            "sqlite::memory:",
+        );
+        status.database_connections = vec![mem.clone(), sql.clone()];
+        assert!(active_non_memory(Some(&status)).is_none());
+
+        mem.is_active = false;
+        sql.is_active = true;
+        status.database_connections = vec![mem, sql];
+        assert_eq!(
+            active_non_memory(Some(&status)),
+            Some(("SQLite".to_string(), DatabaseDriver::SQLite.label()))
+        );
     }
 }

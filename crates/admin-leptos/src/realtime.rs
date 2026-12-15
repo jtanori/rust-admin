@@ -1,10 +1,88 @@
 //! Live SSE delta subscription.
 
 use admin_core::AdminResource;
-use futures::StreamExt;
-use gloo_net::eventsource::futures::EventSource;
+use futures::{channel::mpsc, StreamExt};
 use leptos::prelude::*;
 use serde_json::Value;
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+use web_sys::{Event, EventSource, EventSourceInit, MessageEvent};
+
+enum StreamEvent {
+    Open,
+    Connecting,
+    Delta(String),
+}
+
+struct DeltaStream {
+    source: EventSource,
+    on_open: Closure<dyn FnMut(Event)>,
+    on_delta: Closure<dyn FnMut(MessageEvent)>,
+    on_error: Closure<dyn FnMut(Event)>,
+    receiver: mpsc::UnboundedReceiver<StreamEvent>,
+}
+
+fn attach(source: &EventSource, kind: &str, handler: &JsValue) -> Option<()> {
+    let result = source.add_event_listener_with_callback(kind, handler.unchecked_ref());
+    result.ok()
+}
+
+fn detach(source: &EventSource, kind: &str, handler: &JsValue) {
+    let _ = source.remove_event_listener_with_callback(kind, handler.unchecked_ref());
+}
+
+impl Drop for DeltaStream {
+    fn drop(&mut self) {
+        detach(&self.source, "open", self.on_open.as_ref());
+        detach(&self.source, "delta", self.on_delta.as_ref());
+        detach(&self.source, "error", self.on_error.as_ref());
+        self.source.close();
+    }
+}
+
+/// Opens `/api/events/live-stream` using `web_sys::EventSource` directly so
+/// `withCredentials` can be enabled on `gloo-net 0.6` (which predates
+/// `EventSourceBuilder::with_credentials`).
+fn open_delta_stream(url: &str, with_credentials: bool) -> Option<DeltaStream> {
+    let init = EventSourceInit::new();
+    init.set_with_credentials(with_credentials);
+    let source = EventSource::new_with_event_source_init_dict(url, &init).ok()?;
+    let (sender, receiver) = mpsc::unbounded();
+
+    let open_tx = sender.clone();
+    let on_open = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+        let _ = open_tx.unbounded_send(StreamEvent::Open);
+    });
+
+    let delta_tx = sender.clone();
+    let on_delta = Closure::<dyn FnMut(MessageEvent)>::new(move |message: MessageEvent| {
+        if let Some(raw) = message.data().as_string() {
+            let _ = delta_tx.unbounded_send(StreamEvent::Delta(raw));
+        }
+    });
+
+    let error_source = source.clone();
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+        if error_source.ready_state() == EventSource::CLOSED {
+            sender.close_channel();
+        } else {
+            let _ = sender.unbounded_send(StreamEvent::Connecting);
+        }
+    });
+
+    let stream = DeltaStream {
+        source,
+        on_open,
+        on_delta,
+        on_error,
+        receiver,
+    };
+
+    attach(&stream.source, "open", stream.on_open.as_ref())?;
+    attach(&stream.source, "delta", stream.on_delta.as_ref())?;
+    attach(&stream.source, "error", stream.on_error.as_ref())?;
+
+    Some(stream)
+}
 
 /// Patches local rows from the `/api/events/live-stream` SSE feed.
 ///
@@ -17,15 +95,12 @@ where
     let url = format!("{}/events/live-stream", base_url.trim_end_matches('/'));
 
     leptos::task::spawn_local(async move {
-        let Ok(mut source) = EventSource::new(&url) else {
-            return;
-        };
-        let Ok(mut stream) = source.subscribe("delta") else {
+        let Some(mut stream) = open_delta_stream(&url, true) else {
             return;
         };
 
-        while let Some(Ok((_event, message))) = stream.next().await {
-            let Some(raw) = message.data().as_string() else {
+        while let Some(event) = stream.receiver.next().await {
+            let StreamEvent::Delta(raw) = event else {
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Value>(&raw) else {
@@ -98,22 +173,20 @@ impl LiveFeed {
         let connected = self.connected;
 
         leptos::task::spawn_local(async move {
-            let Ok(mut source) = EventSource::new(&url) else {
-                return;
-            };
-            let Ok(mut stream) = source.subscribe("delta") else {
+            let Some(mut stream) = open_delta_stream(&url, true) else {
                 return;
             };
 
-            connected.set(true);
-
-            while let Some(Ok((_event, message))) = stream.next().await {
-                let Some(raw) = message.data().as_string() else {
-                    continue;
-                };
-                if let Ok(delta) = serde_json::from_str::<admin_core::EntityDelta>(&raw) {
-                    latest.set(Some(delta));
-                    seq.update(|tick| *tick += 1);
+            while let Some(event) = stream.receiver.next().await {
+                match event {
+                    StreamEvent::Open => connected.set(true),
+                    StreamEvent::Connecting => connected.set(false),
+                    StreamEvent::Delta(raw) => {
+                        if let Ok(delta) = serde_json::from_str::<admin_core::EntityDelta>(&raw) {
+                            latest.set(Some(delta));
+                            seq.update(|tick| *tick += 1);
+                        }
+                    }
                 }
             }
 
