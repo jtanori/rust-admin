@@ -1,6 +1,16 @@
 use leptos::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::utils::FOCUS_RING;
+
+static CONTROL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_control_id(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}",
+        CONTROL_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[component]
 pub fn Input(
@@ -12,6 +22,8 @@ pub fn Input(
     #[prop(into, optional)] input_type: Option<String>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] aria_label: Option<Signal<String>>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] class: String,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(optional)] readonly: bool,
@@ -27,6 +39,20 @@ pub fn Input(
         <input
             id=id
             type=input_type.unwrap_or_else(|| "text".to_string())
+            aria-label=move || aria_label.map(|signal| signal.get())
+            aria-invalid=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then_some("true")
+            }
+            aria-describedby=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then(|| described_by.clone())
+                    .flatten()
+            }
             class=move || {
                 let border = if has_error_for_class.map(|signal| signal.get()).unwrap_or(false) {
                     "border-rose-500 text-rose-900 placeholder:text-rose-300 focus-visible:ring-rose-500 dark:text-rose-100"
@@ -133,11 +159,17 @@ pub fn Switch(
 ) -> impl IntoView {
     let is_checked = move || checked.map(|signal| signal.get()).unwrap_or(false);
     let is_disabled = move || disabled.map(|signal| signal.get()).unwrap_or(false);
+    let button_id = if label.is_some() {
+        Some(id.unwrap_or_else(|| next_control_id("ra-switch")))
+    } else {
+        id
+    };
+    let label_for = button_id.clone();
 
     view! {
         <div class=format!("inline-flex items-center gap-2.5 {class}")>
             <button
-                id=id
+                id=button_id
                 type="button"
                 role="switch"
                 aria-checked=move || if is_checked() { "true" } else { "false" }
@@ -180,7 +212,12 @@ pub fn Switch(
                 }></span>
             </button>
             {label.map(|text| view! {
-                <span class="text-sm text-zinc-700 dark:text-zinc-200">{text}</span>
+                <label
+                    for=label_for
+                    class="cursor-pointer select-none text-sm text-zinc-700 dark:text-zinc-200"
+                >
+                    {text}
+                </label>
             })}
         </div>
     }
@@ -196,6 +233,8 @@ pub fn NullableBooleanInput(
     #[prop(into, optional)] true_label: Option<String>,
     #[prop(into, optional)] false_label: Option<String>,
     #[prop(into, optional)] aria_label: Option<String>,
+    #[prop(into, optional)] aria_labelledby: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] id: Option<String>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
@@ -207,12 +246,31 @@ pub fn NullableBooleanInput(
         (Some(false), false_label.unwrap_or_else(|| "No".to_string())),
     ];
     let is_disabled = move || disabled.map(|signal| signal.get()).unwrap_or(false);
+    let fallback_aria_label = if aria_labelledby.is_some() {
+        aria_label
+    } else {
+        Some(aria_label.unwrap_or_else(|| "Nullable boolean choice".to_string()))
+    };
 
     view! {
         <div
             id=id
             role="group"
-            aria-label=aria_label.unwrap_or_else(|| "Nullable boolean choice".to_string())
+            aria-label=fallback_aria_label
+            aria-labelledby=aria_labelledby
+            aria-invalid=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then_some("true")
+            }
+            aria-describedby=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then(|| described_by.clone())
+                    .flatten()
+            }
             class=move || {
                 let border = if has_error.map(|signal| signal.get()).unwrap_or(false) {
                     "border-rose-500"
@@ -286,6 +344,7 @@ fn temporal_input(
     clearable: bool,
     has_error: Option<Signal<bool>>,
     id: Option<String>,
+    described_by: Option<String>,
     disabled: Option<Signal<bool>>,
     readonly: bool,
     class: String,
@@ -306,6 +365,19 @@ fn temporal_input(
                 min=min
                 max=max
                 step=step
+                aria-invalid=move || {
+                    has_error
+                        .map(|signal| signal.get())
+                        .unwrap_or(false)
+                        .then_some("true")
+                }
+                aria-describedby=move || {
+                    has_error
+                        .map(|signal| signal.get())
+                        .unwrap_or(false)
+                        .then(|| described_by.clone())
+                        .flatten()
+                }
                 prop:value=move || value.map(|signal| signal.get()).unwrap_or_default()
                 disabled=is_disabled
                 readonly=readonly
@@ -364,6 +436,7 @@ pub fn DatePicker(
     #[prop(default = true)] clearable: bool,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(optional)] readonly: bool,
     #[prop(into, optional)] class: String,
@@ -380,6 +453,7 @@ pub fn DatePicker(
         clearable,
         has_error,
         id,
+        described_by,
         disabled,
         readonly,
         class,
@@ -398,6 +472,7 @@ pub fn TimePicker(
     #[prop(default = true)] clearable: bool,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(optional)] readonly: bool,
     #[prop(into, optional)] class: String,
@@ -414,6 +489,7 @@ pub fn TimePicker(
         clearable,
         has_error,
         id,
+        described_by,
         disabled,
         readonly,
         class,
@@ -432,6 +508,7 @@ pub fn DateTimePicker(
     #[prop(default = true)] clearable: bool,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(optional)] readonly: bool,
     #[prop(into, optional)] class: String,
@@ -448,6 +525,7 @@ pub fn DateTimePicker(
         clearable,
         has_error,
         id,
+        described_by,
         disabled,
         readonly,
         class,
@@ -470,6 +548,7 @@ pub fn ColorPicker(
     #[prop(into, optional)] placeholder: Option<String>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
@@ -478,6 +557,13 @@ pub fn ColorPicker(
         .unwrap_or_default();
     let draft = RwSignal::new(initial);
     let is_disabled = move || disabled.map(|signal| signal.get()).unwrap_or(false);
+    let draft_error_id = StoredValue::new(id.as_ref().map_or_else(
+        || next_control_id("ra-color-err"),
+        |base| format!("{base}-hex-error"),
+    ));
+    let invalid_draft = Memo::new(move |_| {
+        draft.with(|current| !current.trim().is_empty() && normalize_hex_color(current).is_none())
+    });
 
     Effect::new(move |_| {
         if let Some(signal) = value {
@@ -531,13 +617,28 @@ pub fn ColorPicker(
                     type="text"
                     placeholder=placeholder.unwrap_or_else(|| "#6366f1".to_string())
                     disabled=is_disabled
+                    aria-invalid=move || {
+                        (has_error.map(|signal| signal.get()).unwrap_or(false)
+                            || invalid_draft.get())
+                        .then_some("true")
+                    }
+                    aria-describedby=move || {
+                        let mut ids = Vec::new();
+                        if has_error.map(|signal| signal.get()).unwrap_or(false) {
+                            if let Some(ext) = described_by.as_ref() {
+                                ids.push(ext.as_str());
+                            }
+                        }
+                        let local_id = draft_error_id.get_value();
+                        if invalid_draft.get() {
+                            ids.push(local_id.as_str());
+                        }
+                        (!ids.is_empty()).then(|| ids.join(" "))
+                    }
                     prop:value=move || draft.get()
                     class=move || {
-                        let invalid_draft = draft.with(|current| {
-                            !current.trim().is_empty() && normalize_hex_color(current).is_none()
-                        });
                         let border = if has_error.map(|signal| signal.get()).unwrap_or(false)
-                            || invalid_draft
+                            || invalid_draft.get()
                         {
                             "border-rose-500 text-rose-900 focus-visible:ring-rose-500 dark:text-rose-100"
                         } else {
@@ -599,6 +700,19 @@ pub fn ColorPicker(
                     })
                 }}
             </div>
+
+            {move || {
+                invalid_draft.get().then(|| {
+                    view! {
+                        <p
+                            id=draft_error_id.get_value()
+                            class="text-[11px] font-medium text-rose-500 dark:text-rose-400"
+                        >
+                            "Enter a 3- or 6-digit hex color (e.g. #6366f1)."
+                        </p>
+                    }
+                })
+            }}
 
             {(!preset_swatches.is_empty()).then(|| view! {
                 <div class="flex flex-wrap gap-1.5">

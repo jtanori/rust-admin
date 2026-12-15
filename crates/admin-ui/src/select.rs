@@ -1,7 +1,12 @@
 use leptos::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use wasm_bindgen::JsCast;
 
+use crate::reference::next_highlighted_index;
 use crate::utils::FOCUS_RING;
+
+static TAG_LISTBOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectOption {
@@ -112,37 +117,57 @@ pub fn Checkbox(
     }
 }
 
-/// Appends `candidate` to `tags` after trimming whitespace, rejecting empties,
-/// entries past `max_tags`, and case-insensitive duplicates.
-pub fn append_tag(tags: &mut Vec<String>, candidate: &str, max_tags: Option<usize>) -> bool {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() {
+/// Appends `candidate` to `tags` after rejecting empties, entries past
+/// `max_tags`, and duplicates. When `exact_identity` is `true`, `candidate` is
+/// preserved verbatim and compared case-sensitively (for predefined option IDs);
+/// otherwise it is trimmed and deduplicated ASCII case-insensitively.
+fn append_tag_with_mode(
+    tags: &mut Vec<String>,
+    candidate: &str,
+    max_tags: Option<usize>,
+    exact_identity: bool,
+) -> bool {
+    let normalized = if exact_identity {
+        candidate
+    } else {
+        candidate.trim()
+    };
+    if normalized.trim().is_empty() {
         return false;
     }
     if max_tags.is_some_and(|limit| tags.len() >= limit) {
         return false;
     }
-    if tags
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-    {
+    let duplicate = if exact_identity {
+        tags.iter().any(|existing| existing == normalized)
+    } else {
+        tags.iter()
+            .any(|existing| existing.eq_ignore_ascii_case(normalized))
+    };
+    if duplicate {
         return false;
     }
-    tags.push(trimmed.to_string());
+    tags.push(normalized.to_string());
     true
 }
 
+#[cfg(test)]
+fn append_tag(tags: &mut Vec<String>, candidate: &str, max_tags: Option<usize>) -> bool {
+    append_tag_with_mode(tags, candidate, max_tags, false)
+}
+
 /// Splits comma- or newline-delimited input into `(completed, trailing)` so
-/// typing or pasting `"a, b, c"` commits `"a"` and `"b"` while keeping `"c"` in
-/// the draft box until Enter or blur.
+/// typing or pasting `"a, b, c"` or `"a\nb"` commits `"a"` (and `"b"` when a
+/// trailing delimiter is present) while keeping the trailing fragment in the
+/// draft box until Enter or blur.
 pub(crate) fn split_completed_tags(raw: &str) -> (Vec<String>, String) {
-    let Some(last_sep) = raw.rfind([',', '\n']) else {
+    let Some(last_sep) = raw.rfind([',', '\n', '\r']) else {
         return (Vec::new(), raw.to_string());
     };
     let head = &raw[..last_sep];
-    let tail = raw[last_sep + 1..].to_string();
+    let tail = raw[last_sep + 1..].replace('\r', "");
     let completed = head
-        .split([',', '\n'])
+        .split([',', '\n', '\r'])
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(str::to_string)
@@ -150,28 +175,76 @@ pub(crate) fn split_completed_tags(raw: &str) -> (Vec<String>, String) {
     (completed, tail)
 }
 
+/// Converts a UTF-16 code-unit offset (from `HtmlInputElement::selection_start`
+/// / `selection_end`) into a valid UTF-8 byte index clamped to `text.len()`.
+fn utf16_to_byte_index(text: &str, utf16_offset: usize) -> usize {
+    let mut units = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if units >= utf16_offset {
+            return byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+/// Replaces the UTF-16 selection range `start..end` in `current` with
+/// `inserted` (normalizing `\r\n` and `\r` to `\n`).
+fn splice_utf16_text(
+    current: &str,
+    inserted: &str,
+    start: Option<usize>,
+    end: Option<usize>,
+) -> String {
+    let normalized = inserted.replace("\r\n", "\n").replace('\r', "\n");
+    let start_byte = utf16_to_byte_index(current, start.unwrap_or(usize::MAX));
+    let end_byte = utf16_to_byte_index(current, end.unwrap_or(usize::MAX)).max(start_byte);
+    let mut out = String::with_capacity(current.len() - (end_byte - start_byte) + normalized.len());
+    out.push_str(&current[..start_byte]);
+    out.push_str(&normalized);
+    out.push_str(&current[end_byte..]);
+    out
+}
+
+/// Resolves typed text to `(value, is_predefined)`.
+///
+/// Prefers exact value match, then exact label match, then a unique
+/// case-insensitive value/label match so distinct case-variant IDs like `"US"`
+/// and `"us"` are never conflated.
 fn resolve_tag_candidate(
     raw: &str,
     suggestions: &[SelectOption],
     allow_custom: bool,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(matched) = suggestions.iter().find(|option| {
-        option.value.eq_ignore_ascii_case(trimmed) || option.label.eq_ignore_ascii_case(trimmed)
-    }) {
-        return Some(matched.value.clone());
+    if let Some(exact) = suggestions.iter().find(|option| option.value == trimmed) {
+        return Some((exact.value.clone(), true));
     }
-    allow_custom.then(|| trimmed.to_string())
+    if let Some(exact_label) = suggestions.iter().find(|option| option.label == trimmed) {
+        return Some((exact_label.value.clone(), true));
+    }
+    let mut ci_matches = suggestions.iter().filter(|option| {
+        option.value.eq_ignore_ascii_case(trimmed) || option.label.eq_ignore_ascii_case(trimmed)
+    });
+    if let Some(first) = ci_matches.next() {
+        if ci_matches.next().is_none() {
+            return Some((first.value.clone(), true));
+        }
+        return None;
+    }
+    allow_custom.then(|| (trimmed.to_string(), false))
 }
 
 /// Multi-select chip/tag input for `Vec<String>`.
 ///
-/// Supports Enter / comma submission, pasted comma-separated lists, Backspace
-/// removal of the last chip, optional predefined `suggestions`, and
-/// `allow_custom = false` to restrict choices strictly to `suggestions`.
+/// Supports Enter / comma submission, comma- and newline-separated clipboard
+/// pastes, Backspace removal of the last chip, optional predefined
+/// `suggestions` with `ArrowDown` / `ArrowUp` / `Enter` keyboard navigation,
+/// and `allow_custom = false` to restrict choices strictly to `suggestions`.
+#[allow(clippy::too_many_lines)]
 #[component]
 pub fn MultiTagSelectInput(
     #[prop(into)] values: Signal<Vec<String>>,
@@ -182,14 +255,36 @@ pub fn MultiTagSelectInput(
     #[prop(optional)] max_tags: Option<usize>,
     #[prop(into, optional)] placeholder: Option<String>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let open = RwSignal::new(false);
+    let highlighted = RwSignal::new(Option::<usize>::None);
+    let listbox_id = StoredValue::new(id.as_ref().map_or_else(
+        || {
+            format!(
+                "ra-tag-listbox-{}",
+                TAG_LISTBOX_COUNTER.fetch_add(1, Ordering::Relaxed)
+            )
+        },
+        |input_id| format!("{input_id}-listbox"),
+    ));
+    let has_suggestions = suggestions.is_some();
     let is_disabled = move || disabled.map(|flag| flag.get()).unwrap_or(false);
     let is_disabled_untracked = move || disabled.map(|flag| flag.get_untracked()).unwrap_or(false);
+
+    let commit_exact = move |value: String| {
+        if is_disabled_untracked() {
+            return;
+        }
+        let mut next = values.get_untracked();
+        if append_tag_with_mode(&mut next, &value, max_tags, true) {
+            on_change.run(next);
+        }
+    };
 
     let commit_candidates = move |candidates: Vec<String>| {
         if is_disabled_untracked() || candidates.is_empty() {
@@ -201,8 +296,10 @@ pub fn MultiTagSelectInput(
         let mut next = values.get_untracked();
         let mut changed = false;
         for raw in candidates {
-            if let Some(resolved) = resolve_tag_candidate(&raw, &option_list, allow_custom) {
-                if append_tag(&mut next, &resolved, max_tags) {
+            if let Some((resolved, is_predefined)) =
+                resolve_tag_candidate(&raw, &option_list, allow_custom)
+            {
+                if append_tag_with_mode(&mut next, &resolved, max_tags, is_predefined) {
                     changed = true;
                 }
             }
@@ -218,14 +315,11 @@ pub fn MultiTagSelectInput(
         };
         let needle = draft.get().trim().to_ascii_lowercase();
         let current = values.get();
+        let selected_set: HashSet<&str> = current.iter().map(String::as_str).collect();
         signal
             .get()
             .into_iter()
-            .filter(|option| {
-                !current
-                    .iter()
-                    .any(|tag| tag.eq_ignore_ascii_case(&option.value))
-            })
+            .filter(|option| !selected_set.contains(option.value.as_str()))
             .filter(|option| {
                 needle.is_empty()
                     || option.label.to_ascii_lowercase().contains(&needle)
@@ -251,16 +345,19 @@ pub fn MultiTagSelectInput(
             }>
                 {move || {
                     let option_list = suggestions.map(|signal| signal.get()).unwrap_or_default();
+                    let label_by_id: HashMap<&str, &str> = option_list
+                        .iter()
+                        .map(|option| (option.value.as_str(), option.label.as_str()))
+                        .collect();
                     let disabled_now = is_disabled();
                     values
                         .get()
                         .into_iter()
                         .enumerate()
                         .map(|(index, tag)| {
-                            let label = option_list
-                                .iter()
-                                .find(|option| option.value.eq_ignore_ascii_case(&tag))
-                                .map(|option| option.label.clone())
+                            let label = label_by_id
+                                .get(tag.as_str())
+                                .map(|text| (*text).to_string())
                                 .unwrap_or(tag);
                             let remove_label = format!("Remove {label}");
                             view! {
@@ -295,6 +392,38 @@ pub fn MultiTagSelectInput(
                 <input
                     id=id
                     type="text"
+                    role=has_suggestions.then_some("combobox")
+                    aria-autocomplete=has_suggestions.then_some("list")
+                    aria-expanded=move || {
+                        has_suggestions.then(|| {
+                            let visible = open.get()
+                                && !is_disabled()
+                                && !at_limit()
+                                && filtered_suggestions.with(|list| !list.is_empty());
+                            if visible { "true" } else { "false" }
+                        })
+                    }
+                    aria-controls=has_suggestions.then(|| listbox_id.get_value())
+                    aria-activedescendant=move || {
+                        (has_suggestions && open.get())
+                            .then(|| highlighted.get())
+                            .flatten()
+                            .filter(|&idx| filtered_suggestions.with(|list| idx < list.len()))
+                            .map(|idx| format!("{}-opt-{idx}", listbox_id.get_value()))
+                    }
+                    aria-invalid=move || {
+                        has_error
+                            .map(|flag| flag.get())
+                            .unwrap_or(false)
+                            .then_some("true")
+                    }
+                    aria-describedby=move || {
+                        has_error
+                            .map(|flag| flag.get())
+                            .unwrap_or(false)
+                            .then(|| described_by.clone())
+                            .flatten()
+                    }
                     placeholder=move || {
                         if values.with(Vec::is_empty) {
                             placeholder_text.clone()
@@ -306,7 +435,43 @@ pub fn MultiTagSelectInput(
                     prop:value=move || draft.get()
                     class="min-w-[6rem] flex-1 bg-transparent text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:text-zinc-50"
                     on:focus=move |_| {
-                        if !is_disabled_untracked() && suggestions.is_some() {
+                        if !is_disabled_untracked() && has_suggestions {
+                            open.set(true);
+                        }
+                    }
+                    on:click=move |_| {
+                        if !is_disabled_untracked() && has_suggestions && !open.get_untracked() {
+                            open.set(true);
+                        }
+                    }
+                    on:paste=move |event| {
+                        let Some(pasted) = event
+                            .clipboard_data()
+                            .and_then(|data| data.get_data("text/plain").ok())
+                        else {
+                            return;
+                        };
+                        if !pasted.contains(['\n', '\r']) {
+                            return;
+                        }
+                        event.prevent_default();
+                        let input = event
+                            .target()
+                            .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok());
+                        let start = input
+                            .as_ref()
+                            .and_then(|el| el.selection_start().ok().flatten())
+                            .map(|idx| idx as usize);
+                        let end = input
+                            .as_ref()
+                            .and_then(|el| el.selection_end().ok().flatten())
+                            .map(|idx| idx as usize);
+                        let combined = splice_utf16_text(&draft.get_untracked(), &pasted, start, end);
+                        let (completed, tail) = split_completed_tags(&combined);
+                        draft.set(tail);
+                        highlighted.set(None);
+                        commit_candidates(completed);
+                        if has_suggestions {
                             open.set(true);
                         }
                     }
@@ -314,15 +479,49 @@ pub fn MultiTagSelectInput(
                         let raw = event_target_value(&event);
                         let (completed, tail) = split_completed_tags(&raw);
                         draft.set(tail);
+                        highlighted.set(None);
                         commit_candidates(completed);
-                        if suggestions.is_some() {
+                        if has_suggestions {
                             open.set(true);
                         }
                     }
                     on:keydown=move |event| match event.key().as_str() {
-                        "Enter" | "," => {
+                        "ArrowDown" if has_suggestions && !is_disabled_untracked() && !at_limit() => {
+                            event.prevent_default();
+                            if !open.get_untracked() {
+                                open.set(true);
+                            }
+                            let len = filtered_suggestions.with_untracked(Vec::len);
+                            highlighted.update(|current| {
+                                *current = next_highlighted_index(*current, len, 1);
+                            });
+                        }
+                        "ArrowUp" if has_suggestions && !is_disabled_untracked() && !at_limit() => {
+                            event.prevent_default();
+                            if !open.get_untracked() {
+                                open.set(true);
+                            }
+                            let len = filtered_suggestions.with_untracked(Vec::len);
+                            highlighted.update(|current| {
+                                *current = next_highlighted_index(*current, len, -1);
+                            });
+                        }
+                        "Enter" => {
+                            if has_suggestions && open.get_untracked() {
+                                let active = highlighted.get_untracked().and_then(|idx| {
+                                    filtered_suggestions
+                                        .with_untracked(|list| list.get(idx).cloned())
+                                });
+                                if let Some(option) = active {
+                                    event.prevent_default();
+                                    commit_exact(option.value);
+                                    draft.set(String::new());
+                                    highlighted.set(None);
+                                    return;
+                                }
+                            }
                             let current = draft.get_untracked();
-                            if !current.trim().is_empty() || event.key() == "," {
+                            if !current.trim().is_empty() {
                                 event.prevent_default();
                                 let parts: Vec<String> = current
                                     .split([',', '\n'])
@@ -330,7 +529,19 @@ pub fn MultiTagSelectInput(
                                     .collect();
                                 commit_candidates(parts);
                                 draft.set(String::new());
+                                highlighted.set(None);
                             }
+                        }
+                        "," => {
+                            event.prevent_default();
+                            let current = draft.get_untracked();
+                            let parts: Vec<String> = current
+                                .split([',', '\n'])
+                                .map(str::to_string)
+                                .collect();
+                            commit_candidates(parts);
+                            draft.set(String::new());
+                            highlighted.set(None);
                         }
                         "Backspace" => {
                             if draft.with_untracked(String::is_empty) && !is_disabled_untracked() {
@@ -343,6 +554,7 @@ pub fn MultiTagSelectInput(
                         "Escape" if open.get_untracked() => {
                             event.prevent_default();
                             open.set(false);
+                            highlighted.set(None);
                         }
                         _ => {}
                     }
@@ -357,6 +569,7 @@ pub fn MultiTagSelectInput(
                             draft.set(String::new());
                         }
                         open.set(false);
+                        highlighted.set(None);
                         if let Some(handler) = on_blur {
                             handler.run(());
                         }
@@ -372,37 +585,59 @@ pub fn MultiTagSelectInput(
 
             {move || {
                 let choices = filtered_suggestions.get();
-                (open.get() && !is_disabled() && !at_limit() && !choices.is_empty()).then(|| view! {
-                    <div
-                        role="listbox"
-                        class="absolute left-0 right-0 z-40 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
-                    >
-                        {choices
-                            .into_iter()
-                            .map(|option| {
-                                let value = option.value.clone();
-                                let label = option.label.clone();
-                                view! {
-                                    <button
-                                        type="button"
-                                        role="option"
-                                        aria-selected="false"
-                                        class=format!(
-                                            "flex w-full cursor-pointer items-center justify-between rounded px-2 py-1.5 text-left text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800 {FOCUS_RING}"
-                                        )
-                                        on:mousedown=move |event| event.prevent_default()
-                                        on:click=move |_| {
-                                            commit_candidates(vec![value.clone()]);
-                                            draft.set(String::new());
-                                        }
-                                    >
-                                        <span>{label}</span>
-                                        <span class="font-mono text-[10px] text-zinc-400">{option.value}</span>
-                                    </button>
-                                }
-                            })
-                            .collect_view()}
-                    </div>
+                (open.get() && !is_disabled() && !at_limit() && !choices.is_empty()).then(|| {
+                    let prefix = listbox_id.get_value();
+                    view! {
+                        <div
+                            id=prefix.clone()
+                            role="listbox"
+                            class="absolute left-0 right-0 z-40 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
+                        >
+                            {choices
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, option)| {
+                                    let option_id = format!("{prefix}-opt-{idx}");
+                                    let value = option.value.clone();
+                                    let label = option.label.clone();
+                                    view! {
+                                        <button
+                                            id=option_id
+                                            type="button"
+                                            role="option"
+                                            aria-selected=move || {
+                                                if highlighted.get() == Some(idx) {
+                                                    "true"
+                                                } else {
+                                                    "false"
+                                                }
+                                            }
+                                            class=move || {
+                                                let tone = if highlighted.get() == Some(idx) {
+                                                    "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                                                } else {
+                                                    "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                                                };
+                                                format!(
+                                                    "flex w-full cursor-pointer items-center justify-between rounded px-2 py-1.5 text-left {tone}"
+                                                )
+                                            }
+                                            on:mouseenter=move |_| highlighted.set(Some(idx))
+                                            on:mousedown=move |event| event.prevent_default()
+                                            on:click=move |_| {
+                                                commit_exact(value.clone());
+                                                draft.set(String::new());
+                                                highlighted.set(None);
+                                            }
+                                        >
+                                            <span>{label}</span>
+                                            <span class="font-mono text-[10px] text-zinc-400">{option.value}</span>
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    }
                 })
             }}
         </div>
@@ -412,13 +647,17 @@ pub fn MultiTagSelectInput(
 /// Partitions `options` into filtered `(available, selected)` lists for
 /// [`DualListTransfer`], preserving `options` order on the left and `selected`
 /// order on the right (including unknown selected IDs so data is never lost).
-pub fn partition_transfer_options(
+fn partition_transfer_options(
     options: &[SelectOption],
     selected: &[String],
     available_filter: &str,
     selected_filter: &str,
 ) -> (Vec<SelectOption>, Vec<SelectOption>) {
     let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let by_id: HashMap<&str, &SelectOption> = options
+        .iter()
+        .map(|option| (option.value.as_str(), option))
+        .collect();
     let left_needle = available_filter.trim().to_ascii_lowercase();
     let right_needle = selected_filter.trim().to_ascii_lowercase();
 
@@ -440,9 +679,9 @@ pub fn partition_transfer_options(
         .iter()
         .filter(|value| seen_selected.insert(value.as_str()))
         .map(|value| {
-            options
-                .iter()
-                .find(|option| option.value == *value)
+            by_id
+                .get(value.as_str())
+                .copied()
                 .cloned()
                 .unwrap_or_else(|| SelectOption::new(value.clone(), value.clone()))
         })
@@ -454,7 +693,7 @@ pub fn partition_transfer_options(
 
 /// Appends keys from `to_add` (in `options` order) that are not already in
 /// `current`.
-pub fn transfer_to_selected(
+fn transfer_to_selected(
     current: &[String],
     to_add: &HashSet<String>,
     options: &[SelectOption],
@@ -470,7 +709,7 @@ pub fn transfer_to_selected(
 }
 
 /// Returns `current` with every key present in `to_remove` dropped.
-pub fn transfer_to_available(current: &[String], to_remove: &HashSet<String>) -> Vec<String> {
+fn transfer_to_available(current: &[String], to_remove: &HashSet<String>) -> Vec<String> {
     current
         .iter()
         .filter(|value| !to_remove.contains(*value))
@@ -869,5 +1108,56 @@ mod tests {
 
         let remove: HashSet<String> = ["legacy".into(), "r1".into()].into_iter().collect();
         assert_eq!(transfer_to_available(&after_add, &remove), vec!["r3", "r2"]);
+    }
+
+    #[test]
+    fn exact_identity_distinguishes_case_variant_predefined_options() {
+        let options = vec![
+            SelectOption::new("US", "Upper"),
+            SelectOption::new("us", "Lower"),
+            SelectOption::new("eu", "Europe"),
+        ];
+        assert_eq!(
+            resolve_tag_candidate("US", &options, false),
+            Some(("US".into(), true))
+        );
+        assert_eq!(
+            resolve_tag_candidate("us", &options, false),
+            Some(("us".into(), true))
+        );
+        assert_eq!(
+            resolve_tag_candidate("Lower", &options, false),
+            Some(("us".into(), true))
+        );
+        // Ambiguous case-insensitive match is rejected rather than guessing.
+        assert_eq!(resolve_tag_candidate("Us", &options, true), None);
+        // Unambiguous case-insensitive match resolves to the option value.
+        assert_eq!(
+            resolve_tag_candidate("EU", &options, false),
+            Some(("eu".into(), true))
+        );
+
+        let mut tags = Vec::new();
+        assert!(append_tag_with_mode(&mut tags, "US", None, true));
+        assert!(append_tag_with_mode(&mut tags, "us", None, true));
+        assert!(!append_tag_with_mode(&mut tags, "us", None, true));
+        assert_eq!(tags, vec!["US", "us"]);
+    }
+
+    #[test]
+    fn splice_utf16_text_handles_selection_crlf_and_emoji() {
+        assert_eq!(
+            splice_utf16_text("", "alpha\r\nbeta\rgamma", None, None),
+            "alpha\nbeta\ngamma"
+        );
+        // "🦀" occupies 2 UTF-16 code units.
+        assert_eq!(
+            splice_utf16_text("a🦀z", "one\ntwo", Some(1), Some(3)),
+            "aone\ntwoz"
+        );
+        assert_eq!(
+            split_completed_tags("alpha\nbeta"),
+            (vec!["alpha".into()], "beta".into())
+        );
     }
 }

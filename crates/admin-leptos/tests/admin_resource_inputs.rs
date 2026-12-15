@@ -93,13 +93,20 @@ fn reference_fields_and_columns_reflect_metadata() {
         ]
     );
 
-    // Multi-select `Vec<String>` fields must not be exposed as single-value selects or badges.
+    // Multi-select `Vec<String>` fields must not be exposed as single-value selects or badges,
+    // and list columns stay read-only in the grid to prevent comma-splitting on inline edits.
     assert!(Ticket::editable_select_fields().is_empty());
     let channels_col = Ticket::columns()
         .into_iter()
         .find(|col| col.key == "channels")
         .expect("channels column present");
     assert!(!channels_col.is_badge);
+    assert!(channels_col.readonly);
+    let tags_col = Ticket::columns()
+        .into_iter()
+        .find(|col| col.key == "tags")
+        .expect("tags column present");
+    assert!(tags_col.readonly);
 }
 
 #[test]
@@ -148,8 +155,14 @@ fn field_value_and_set_field_value_round_trip_new_types() {
     assert!(ticket.set_field_value("tags", " urgent, billing , , p1 "));
     assert_eq!(ticket.tags, vec!["urgent", "billing", "p1"]);
     assert_eq!(ticket.field_value("tags"), "urgent, billing, p1");
+    // Required list setter rejects empty/blank-only updates without mutating.
+    assert!(!ticket.set_field_value("tags", " ,  "));
+    assert_eq!(ticket.tags, vec!["urgent", "billing", "p1"]);
 
     assert!(ticket.set_field_value("channels", "email, chat"));
+    assert_eq!(ticket.channels, vec!["email", "chat"]);
+    // Select-constrained list setter rejects unknown options without mutating.
+    assert!(!ticket.set_field_value("channels", "email, pigeon"));
     assert_eq!(ticket.channels, vec!["email", "chat"]);
 
     assert!(ticket.set_field_value("checklist", "step 1, step 2"));
@@ -168,9 +181,45 @@ fn validate_resource_checks_required_refs_and_string_list_options() {
 
     ticket.title = "Valid".into();
     ticket.customer_id = 1;
+    // Blank-only draft rows do not satisfy `required`.
+    ticket.tags = vec!["   ".into(), "".into()];
+    let errors = Ticket::validate_resource(&ticket).expect_err("blank tags should fail");
+    assert!(errors.contains_key("tags"));
+
     ticket.tags = vec!["ops".into()];
     ticket.channels = vec!["email".into(), "pigeon".into()];
     let errors = Ticket::validate_resource(&ticket).expect_err("invalid channel should fail");
     assert!(errors.contains_key("channels"));
     assert_eq!(errors.len(), 1);
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, AdminResource)]
+#[admin(resource = "approvals", label = "Approvals")]
+pub struct Approval {
+    #[admin(id, readonly)]
+    pub id: u64,
+    #[admin(label = "Decision", required)]
+    pub decision: Option<bool>,
+    #[admin(label = "Steps", input = "array", required, min_length = 2)]
+    pub steps: Vec<String>,
+}
+
+#[test]
+fn validate_and_setter_enforce_required_nullable_bool_and_nonblank_min_length() {
+    let mut approval = Approval::default();
+    let errors = Approval::validate_resource(&approval).expect_err("unset decision + empty steps");
+    assert!(errors.contains_key("decision"));
+    assert!(errors.contains_key("steps"));
+
+    approval.decision = Some(false);
+    approval.steps = vec!["one".into(), "   ".into(), "".into()];
+    let errors = Approval::validate_resource(&approval).expect_err("only 1 nonblank step");
+    assert!(!errors.contains_key("decision"));
+    assert!(errors.contains_key("steps"));
+
+    // Setter enforces `min_length = 2` before mutating.
+    assert!(!approval.set_field_value("steps", "only-one, "));
+    assert_eq!(approval.steps, vec!["one", "   ", ""]);
+    assert!(approval.set_field_value("steps", "first, second"));
+    assert!(Approval::validate_resource(&approval).is_ok());
 }

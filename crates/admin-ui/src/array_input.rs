@@ -6,13 +6,14 @@
 //! focus and internal state intact without requiring each item to carry an ID.
 
 use leptos::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::input::Input;
 use crate::utils::FOCUS_RING;
 
 /// Removes the item at `index` when in bounds.
-pub fn remove_item_at<T>(items: &mut Vec<T>, index: usize) -> Option<T> {
+fn remove_item_at<T>(items: &mut Vec<T>, index: usize) -> Option<T> {
     if index < items.len() {
         Some(items.remove(index))
     } else {
@@ -22,7 +23,7 @@ pub fn remove_item_at<T>(items: &mut Vec<T>, index: usize) -> Option<T> {
 
 /// Moves the item at `from` to `to`, shifting intervening items while keeping
 /// their relative order. Returns `true` when the slice changed.
-pub fn move_item<T>(items: &mut [T], from: usize, to: usize) -> bool {
+fn move_item<T>(items: &mut [T], from: usize, to: usize) -> bool {
     if from >= items.len() || to >= items.len() || from == to {
         return false;
     }
@@ -71,6 +72,10 @@ pub fn ArrayFieldIterator<TItem, FNew, FRender, V>(
     #[prop(optional)] max_items: Option<usize>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
+    #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] aria_label: Option<String>,
+    #[prop(into, optional)] aria_labelledby: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView
 where
@@ -92,6 +97,10 @@ where
         max_items,
         disabled,
         has_error,
+        id,
+        aria_label,
+        aria_labelledby,
+        described_by,
         class,
     )
 }
@@ -110,6 +119,10 @@ fn array_field_iterator_inner<TItem, FNew, FRender, V>(
     max_items: Option<usize>,
     disabled: Option<Signal<bool>>,
     has_error: Option<Signal<bool>>,
+    id: Option<String>,
+    aria_label: Option<String>,
+    aria_labelledby: Option<String>,
+    described_by: Option<String>,
     class: String,
 ) -> impl IntoView
 where
@@ -124,6 +137,14 @@ where
     reconcile_row_keys(&mut initial_keys, &mut seed, initial_len);
 
     let row_keys = RwSignal::new(initial_keys);
+    let key_positions = Memo::new(move |_| {
+        row_keys.with(|keys| {
+            keys.iter()
+                .enumerate()
+                .map(|(index, &key)| (key, index))
+                .collect::<HashMap<u64, usize>>()
+        })
+    });
     let next_key = StoredValue::new(seed);
     let create_item = StoredValue::new(create_item);
     let render_item = Arc::new(render_item);
@@ -167,9 +188,34 @@ where
     let add_text = add_label.unwrap_or_else(|| "+ Add item".to_string());
     let empty_text = empty_label.unwrap_or_else(|| "No items yet.".to_string());
     let has_header = label.as_deref().is_some_and(|text| !text.is_empty()) || max_items.is_some();
+    let group_aria_label = if aria_labelledby.is_some() {
+        None
+    } else {
+        aria_label
+            .filter(|text| !text.is_empty())
+            .or_else(|| label.as_ref().filter(|text| !text.is_empty()).cloned())
+    };
 
     view! {
-        <div class=move || {
+        <div
+            id=id
+            role="group"
+            aria-label=group_aria_label
+            aria-labelledby=aria_labelledby
+            aria-invalid=move || {
+                has_error
+                    .map(|flag| flag.get())
+                    .unwrap_or(false)
+                    .then_some("true")
+            }
+            aria-describedby=move || {
+                has_error
+                    .map(|flag| flag.get())
+                    .unwrap_or(false)
+                    .then(|| described_by.clone())
+                    .flatten()
+            }
+            class=move || {
             let border = if has_error.map(|flag| flag.get()).unwrap_or(false) {
                 "border-rose-500"
             } else {
@@ -254,7 +300,7 @@ where
 
                         let current_index = Signal::derive(move || {
                             if let Some(position) =
-                                row_keys.with(|keys| keys.iter().position(|key| *key == row_key))
+                                key_positions.with(|map| map.get(&row_key).copied())
                             {
                                 last_index.set_value(position);
                                 position
@@ -264,8 +310,7 @@ where
                         });
 
                         let item_signal = Signal::derive(move || {
-                            let position =
-                                row_keys.with(|keys| keys.iter().position(|key| *key == row_key));
+                            let position = key_positions.with(|map| map.get(&row_key).copied());
                             if let Some(value) =
                                 position.and_then(|idx| items.with(|list| list.get(idx).cloned()))
                             {
@@ -280,8 +325,8 @@ where
                             if is_disabled_untracked() {
                                 return;
                             }
-                            let Some(idx) = row_keys
-                                .with_untracked(|keys| keys.iter().position(|key| *key == row_key))
+                            let Some(idx) =
+                                key_positions.with_untracked(|map| map.get(&row_key).copied())
                             else {
                                 return;
                             };
@@ -296,8 +341,8 @@ where
                             if is_disabled_untracked() {
                                 return;
                             }
-                            let Some(from) = row_keys
-                                .with_untracked(|keys| keys.iter().position(|key| *key == row_key))
+                            let Some(from) =
+                                key_positions.with_untracked(|map| map.get(&row_key).copied())
                             else {
                                 return;
                             };
@@ -317,8 +362,8 @@ where
                             if is_disabled_untracked() {
                                 return;
                             }
-                            let Some(idx) = row_keys
-                                .with_untracked(|keys| keys.iter().position(|key| *key == row_key))
+                            let Some(idx) =
+                                key_positions.with_untracked(|map| map.get(&row_key).copied())
                             else {
                                 return;
                             };
@@ -415,14 +460,25 @@ pub fn ArrayStringInput(
     #[prop(optional)] max_items: Option<usize>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
+    #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] aria_label: Option<String>,
+    #[prop(into, optional)] aria_labelledby: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
     let placeholder = placeholder.unwrap_or_else(|| "Enter value…".to_string());
+    let row_label_prefix = aria_label
+        .as_ref()
+        .filter(|text| !text.is_empty())
+        .or_else(|| label.as_ref().filter(|text| !text.is_empty()))
+        .cloned()
+        .unwrap_or_else(|| "Item".to_string());
     let border_error = has_error;
-    let render_string = move |_index: Signal<usize>,
+    let render_string = move |index: Signal<usize>,
                               value: Signal<String>,
                               on_update: Callback<String>| {
         let placeholder = placeholder.clone();
+        let prefix = row_label_prefix.clone();
         view! {
             <Input
                 value=value
@@ -432,6 +488,7 @@ pub fn ArrayStringInput(
                         handler.run(());
                     }
                 })
+                aria_label=Signal::derive(move || format!("{prefix} item {}", index.get() + 1))
                 placeholder=placeholder
                 disabled=Signal::derive(move || disabled.map(|flag| flag.get()).unwrap_or(false))
                 has_error=Signal::derive(move || border_error.map(|flag| flag.get()).unwrap_or(false))
@@ -453,6 +510,10 @@ pub fn ArrayStringInput(
         max_items,
         disabled,
         has_error,
+        id,
+        aria_label,
+        aria_labelledby,
+        described_by,
         class,
     )
 }
