@@ -14,14 +14,26 @@ session, and the role header is ignored whenever session auth is on.
 | `AuthMode::Session` | the signed session cookie | anything with real users |
 
 ```rust,ignore
+use admin_axum::AdminAxumRouter;
+
 // Development: the demo server does this. The header is trusted by design.
-let app = crud_router(state);
+let app = AdminAxumRouter::new().into_router();
 
 // Session mode: the header no longer authorizes anything.
-let app = crud_router(state).secure_auth(auth_service);       // or
-let app = crud_router(state).secure_auth_ephemeral();          // generated key,
-                                                               // new admins on restart
+// `secure_auth` panics if the secret is shorter than 32 bytes (fail closed).
+let app = AdminAxumRouter::new()
+    .secure_auth(session_secret)
+    .into_router();
+
+// Or pass a pre-built `AuthService`, or generate an ephemeral key on start:
+let app = AdminAxumRouter::new().with_auth_service(auth_service).into_router();
+let app = AdminAxumRouter::new().secure_auth_ephemeral().into_router();
 ```
+
+In session mode the default CORS layer is same-origin (`CorsLayer::new()`), so
+session cookies are not exposed to untrusted origins; call `.with_cors(...)` to
+allow an explicit frontend origin. In development mode the default is
+`CorsLayer::very_permissive()` so a separate local dev port can send cookies.
 
 In session mode every request resolves the cookie to a user id, then re-reads
 the user from the store. Disabling an account or demoting a role takes effect on
@@ -50,15 +62,15 @@ ra_session=<token>; HttpOnly; SameSite=Lax; Path=/
 cross-site form posts while keeping normal navigation working.
 
 Expiry is checked on every request against an injectable clock, so tests can
-assert the behaviour without sleeping. Rotating `logout` clears the cookie and
-writes an audit event.
+assert the behaviour without sleeping. Calling `logout` clears the session
+cookie.
 
 ## First-run bootstrap
 
 `POST /api/_admin/auth/bootstrap` creates the first administrator and signs them
 in. It succeeds **once**:
 
-* first call → `200`, user + `expires_in_secs`, session cookie set
+* first call → `201 Created`, user + `expires_in_secs`, session cookie set
 * second call → `409 Conflict`
 
 `GET /api/_admin/auth/status` reports `setup_required` without exposing whether
@@ -101,5 +113,11 @@ that would fail.
 * second bootstrap → `409`
 * wrong password → `401`
 * viewer delete → `403`
+* `secure_auth` panics on a secret shorter than 32 bytes
+* `/api/_admin/connections` and `/api/events/live-stream` require authentication in session mode (and `Admin` for connections)
+* CORS defaults are `very_permissive` in development mode and same-origin in session mode
+
+`crates/admin-auth/src/lib.rs` covers:
+
 * demotion applies to the next request
 * disabling an account invalidates its session

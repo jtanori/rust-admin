@@ -21,18 +21,23 @@ view! {
 | `GET` | `/api/_admin/setup` | mode, setup state, connection profiles, resource row counts |
 | `POST` | `/api/_admin/setup/seed` | rebuild resources from the host's seed data |
 | `GET` | `/api/_admin/connections` | list profiles (URIs redacted) |
+| `POST` | `/api/_admin/connections` | register a new connection profile |
 | `POST` | `/api/_admin/connections/{id}/test` | open a pool, run a real query |
 | `POST` | `/api/_admin/connections/{id}/activate` | swap the live storage backend |
 
-These routes are served by `admin_axum::setup_router` and
-`admin_axum::connections_router`. In session mode they require `Admin`.
+These routes are mounted automatically by `AdminAxumRouter::into_router` via
+`admin_axum::setup::setup_router` and `admin_axum::connections::connections_router`.
+In session mode, `GET /api/_admin/setup` remains readable before sign-in for
+first-run discovery; `POST /api/_admin/setup/seed` and all
+`/api/_admin/connections*` routes require `Admin`.
 
 ## Step 1 — database
 
 `Test` calls `StorageBackend::probe`: it opens a pool, executes a trivial query,
 measures wall-clock latency, and counts rows with a real `SELECT COUNT(*)`.
 `Activate` swaps the backend used by every CRUD handler while the process keeps
-running. A failed swap leaves the previous backend in place.
+running. If a swap fails mid-way, every resource is currently rolled back to a
+fresh in-memory backend (restoring the prior backend is tracked in issue #3).
 
 A driver without an adapter (`MongoDB`, `Firestore`) reports a `400` with the
 reason. The translator crates build query documents; they do not pretend to be
@@ -56,7 +61,7 @@ These are the same predicates the request guards call.
 
 ## Step 4 — seed data
 
-`POST /setup/seed` takes `{ "keep": N, "resources": [...] }` and rebuilds the
+`POST /api/_admin/setup/seed` takes `{ "keep": N, "resources": [...] }` and rebuilds the
 in-memory store from the host's seed functions, clamping `keep` to what the host
 actually supplied. The response reports the resulting row count per resource,
 which is what the wizard displays. `keep: 0` produces a blank workspace.

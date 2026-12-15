@@ -17,7 +17,14 @@ use std::collections::BTreeMap;
 
 /// Keywords this generator deliberately does not interpret.
 pub const UNSUPPORTED_KEYWORDS: [&str; 8] = [
-    "oneOf", "anyOf", "allOf", "$ref", "if", "then", "else", "patternProperties",
+    "oneOf",
+    "anyOf",
+    "allOf",
+    "$ref",
+    "if",
+    "then",
+    "else",
+    "patternProperties",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,7 +129,7 @@ impl JsonSchema {
                 let label = property
                     .description
                     .clone()
-                    .filter(|description| description.len() <= 40)
+                    .filter(|description| description.chars().count() <= 40)
                     .unwrap_or_else(|| humanise(key));
                 SchemaField {
                     key: key.clone(),
@@ -229,7 +236,7 @@ mod tests {
             "born_on": { "type": "string", "format": "date" },
             "status": { "enum": ["Active", "Pending"] },
             "tags": { "type": "array" },
-            "bio": { "type": "string", "max_length": 2000 }
+            "bio": { "type": "string", "maxLength": 2000 }
         }
     }"#;
 

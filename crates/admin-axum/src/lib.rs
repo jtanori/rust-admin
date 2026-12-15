@@ -40,7 +40,10 @@ use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::sse::{Event, KeepAlive, Sse},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
@@ -420,6 +423,16 @@ pub async fn live_event_stream() -> Sse<impl futures::Stream<Item = Result<Event
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
 }
 
+async fn live_event_stream_guarded(
+    State(auth): State<auth::AuthGuard>,
+    headers: HeaderMap,
+) -> Response {
+    if auth.is_session_mode() && auth.role(&headers).is_none() {
+        return unauthorized().into_response();
+    }
+    live_event_stream().await.into_response()
+}
+
 /// Builder that mounts one router per resource and owns the connection
 /// registry used to switch storage drivers at runtime.
 pub struct AdminAxumRouter {
@@ -429,6 +442,7 @@ pub struct AdminAxumRouter {
     switches: Vec<Arc<dyn switch::ErasedSwitch>>,
     auth: auth::AuthGuard,
     auth_service: Option<AuthService>,
+    cors: Option<CorsLayer>,
 }
 
 impl Default for AdminAxumRouter {
@@ -448,22 +462,35 @@ impl AdminAxumRouter {
             switches: Vec::new(),
             auth: auth::AuthGuard::development(),
             auth_service: None,
+            cors: None,
         }
+    }
+
+    /// Overrides the CORS layer applied by [`Self::into_router`].
+    ///
+    /// By default, session mode keeps responses same-origin (`CorsLayer::new()`)
+    /// so browsers never send session cookies across untrusted origins, while
+    /// development mode uses `CorsLayer::very_permissive()` so a separate local
+    /// frontend port can call the API with credentials.
+    pub fn with_cors(mut self, cors: CorsLayer) -> Self {
+        self.cors = Some(cors);
+        self
     }
 
     /// Requires signed session cookies for every request. The `/api/_admin/auth`
     /// routes are mounted so the client can bootstrap, log in and log out.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `secret` is shorter than `admin_auth::MIN_SECRET_LEN` (32 bytes)
+    /// so a misconfigured deployment fails closed instead of falling back to
+    /// `AuthMode::DevelopmentHeader`.
     pub fn secure_auth(mut self, secret: impl AsRef<[u8]>) -> Self {
-        match SessionSigner::new(secret, admin_auth::DEFAULT_TTL_SECS) {
-            Ok(signer) => {
-                let service = AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
-                self.auth = auth::AuthGuard::session(service.clone());
-                self.auth_service = Some(service);
-            }
-            Err(error) => {
-                eprintln!("⚠ secure_auth ignored: {error}");
-            }
-        }
+        let signer = SessionSigner::new(secret, admin_auth::DEFAULT_TTL_SECS)
+            .unwrap_or_else(|error| panic!("invalid session secret for secure_auth: {error}"));
+        let service = AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
+        self.auth = auth::AuthGuard::session(service.clone());
+        self.auth_service = Some(service);
         self
     }
 
@@ -520,20 +547,25 @@ impl AdminAxumRouter {
         let mut router = self.router;
 
         if self.live_stream {
-            router = router.route("/api/events/live-stream", get(live_event_stream));
+            let live_router = Router::new()
+                .route("/api/events/live-stream", get(live_event_stream_guarded))
+                .with_state(self.auth.clone());
+            router = router.merge(live_router);
         }
 
         let switches = Arc::new(self.switches);
+        let session_mode = self.auth.is_session_mode();
 
         router = router.merge(connections::connections_router(
             connections::ConnectionsState {
+                auth: self.auth.clone(),
                 registry: self.registry.clone(),
                 switches: switches.clone(),
             },
         ));
 
         router = router.merge(setup::setup_router(setup::SetupState {
-            auth: self.auth.clone(),
+            auth: self.auth,
             service: self.auth_service.clone(),
             registry: self.registry,
             switches,
@@ -543,12 +575,20 @@ impl AdminAxumRouter {
             router = router.merge(auth::auth_router(auth::AuthState { service }));
         }
 
+        let cors = self.cors.unwrap_or_else(|| {
+            if session_mode {
+                CorsLayer::new()
+            } else {
+                CorsLayer::very_permissive()
+            }
+        });
+
         router
             .route(
                 "/api/health",
                 get(|| async { Json(serde_json::json!({ "status": "ok" })) }),
             )
-            .layer(CorsLayer::permissive())
+            .layer(cors)
     }
 }
 
@@ -1007,5 +1047,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid session secret")]
+    fn secure_auth_panics_on_short_secret() {
+        let _ = AdminAxumRouter::new().secure_auth("too-short");
+    }
+
+    #[tokio::test]
+    async fn session_mode_guards_connections_and_live_stream() {
+        let signer =
+            admin_auth::SessionSigner::new("a-32-byte-secret-for-tests-0123456", 3600).unwrap();
+        let service = admin_auth::AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
+        service
+            .bootstrap("admin@example.com", "Admin", "super-secret-1")
+            .unwrap();
+        service
+            .store()
+            .create_user(
+                "viewer@example.com",
+                "Viewer",
+                "super-secret-2",
+                Role::Viewer,
+            )
+            .unwrap();
+        let (_, admin_token) = service
+            .login("admin@example.com", "super-secret-1")
+            .unwrap();
+        let (_, viewer_token) = service
+            .login("viewer@example.com", "super-secret-2")
+            .unwrap();
+
+        let app = AdminAxumRouter::new()
+            .with_auth_service(service)
+            .with_live_stream()
+            .into_router();
+
+        let anon_conn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/connections")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon_conn.status(), StatusCode::UNAUTHORIZED);
+
+        let anon_sse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events/live-stream")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon_sse.status(), StatusCode::UNAUTHORIZED);
+
+        let viewer_conn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/connections")
+                    .header("cookie", format!("ra_session={viewer_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer_conn.status(), StatusCode::FORBIDDEN);
+
+        let admin_conn = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/connections")
+                    .header("cookie", format!("ra_session={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_conn.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cors_defaults_match_auth_mode() {
+        let origin = "http://127.0.0.1:8080";
+        let dev_resp = AdminAxumRouter::new()
+            .into_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dev_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+        assert_eq!(
+            dev_resp
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        let session_resp = AdminAxumRouter::new()
+            .secure_auth("a-32-byte-secret-for-tests-0123456")
+            .into_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(session_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
     }
 }

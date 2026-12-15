@@ -493,14 +493,30 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                     let fields = T::columns()
                                                         .into_iter()
                                                         .map(|column| {
-                                                            let value = detail.field_value(column.key);
+                                                            let raw = detail.field_value(column.key);
+                                                            let display = match <T as EnterprisePolicy<T>>::field_permission(
+                                                                &current_role,
+                                                                column.key,
+                                                            ) {
+                                                                FieldPermission::Hidden => "—".to_string(),
+                                                                FieldPermission::Masked => {
+                                                                    admin_core::rbac::mask_sensitive_value(&raw)
+                                                                }
+                                                                FieldPermission::ReadOnly | FieldPermission::ReadWrite => {
+                                                                    if raw.is_empty() {
+                                                                        "—".to_string()
+                                                                    } else {
+                                                                        raw
+                                                                    }
+                                                                }
+                                                            };
                                                             view! {
                                                                 <div class="min-w-0">
                                                                     <dt class="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
                                                                         {column.label}
                                                                     </dt>
                                                                     <dd class="truncate font-mono text-xs text-zinc-700 dark:text-zinc-200">
-                                                                        {if value.is_empty() { "—".to_string() } else { value }}
+                                                                        {display}
                                                                     </dd>
                                                                 </div>
                                                             }

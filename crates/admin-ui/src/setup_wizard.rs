@@ -60,7 +60,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         ConnectionStatus::Error(error) => format!("failed: {error}"),
                     };
                     message.set(Some((true, format!("{}: {detail}", profile.name))));
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -80,7 +80,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         .map(|profile| profile.name.clone())
                         .unwrap_or_else(|| "none".to_string());
                     message.set(Some((true, format!("Live backend is now {active}"))));
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -113,7 +113,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         ),
                     )));
                     password.set(String::new());
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -135,7 +135,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         .collect::<Vec<_>>()
                         .join(", ");
                     message.set(Some((true, format!("Seeded — {summary}"))));
-                    refresh_for(&client).await;
+                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -240,10 +240,12 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
     }
 }
 
-async fn refresh_for(client: &AdminClient) {
-    // Best effort: the wizard already shows the action result, this only
-    // refreshes the row counts shown above it.
-    let _ = client.setup_status().await;
+async fn refresh_for(client: &AdminClient, status: RwSignal<Option<SetupStatus>>) {
+    // Best effort: the wizard already shows the action result; this keeps the
+    // displayed statuses, user count and row counts in sync with the server.
+    if let Ok(next) = client.setup_status().await {
+        status.set(Some(next));
+    }
 }
 
 fn connection_step(

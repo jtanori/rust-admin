@@ -71,8 +71,8 @@ impl Locale {
             return value.to_string();
         }
         let (decimal, grouping, size) = self.number_style();
-        let negative = value.is_sign_negative();
         let text = format!("{:.*}", fraction_digits, value.abs());
+        let negative = value.is_sign_negative() && text.chars().any(|ch| ch != '0' && ch != '.');
         let (integer, fraction) = match text.split_once('.') {
             Some((integer, fraction)) => (integer.to_string(), Some(fraction.to_string())),
             None => (text, None),
@@ -246,7 +246,10 @@ mod tests {
     #[test]
     fn missing_keys_fall_back_to_english_then_the_key() {
         // All catalogs share keys, so simulate a miss with an absent key.
-        assert_eq!(translate_owned(Locale::DeDe, "nope.nothing"), "nope.nothing");
+        assert_eq!(
+            translate_owned(Locale::DeDe, "nope.nothing"),
+            "nope.nothing"
+        );
         assert_eq!(translate(Locale::DeDe, "action.save"), Some("Speichern"));
         assert_eq!(translate(Locale::EnUs, "action.save"), Some("Save"));
         assert_eq!(translate(Locale::EnUs, "nope.nothing"), None);
@@ -256,7 +259,10 @@ mod tests {
     fn numbers_use_locale_separators() {
         assert_eq!(Locale::EnUs.format_number(1_284_500.5, 1), "1,284,500.5");
         assert_eq!(Locale::DeDe.format_number(1_284_500.5, 1), "1.284.500,5");
-        assert_eq!(Locale::FrFr.format_number(1_284_500.5, 1), "1\u{202f}284\u{202f}500,5");
+        assert_eq!(
+            Locale::FrFr.format_number(1_284_500.5, 1),
+            "1\u{202f}284\u{202f}500,5"
+        );
         assert_eq!(Locale::EsEs.format_number(1_284_500.5, 1), "1.284.500,5");
         assert_eq!(Locale::JaJp.format_number(1_284_500.5, 1), "1,284,500.5");
     }
@@ -265,6 +271,8 @@ mod tests {
     fn numbers_keep_signs_and_rounding() {
         assert_eq!(Locale::EnUs.format_number(-1234.567, 2), "-1,234.57");
         assert_eq!(Locale::EnUs.format_number(0.0, 0), "0");
+        assert_eq!(Locale::EnUs.format_number(-0.0, 0), "0");
+        assert_eq!(Locale::EnUs.format_number(-0.001, 2), "0.00");
         assert_eq!(Locale::EnUs.format_number(999.0, 0), "999");
         assert_eq!(Locale::EnUs.format_number(1000.0, 0), "1,000");
         assert_eq!(Locale::EnUs.format_number(f64::NAN, 2), "NaN");

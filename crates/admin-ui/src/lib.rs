@@ -30,8 +30,8 @@ pub mod setup_wizard;
 pub mod sheet;
 pub mod theme;
 pub mod toast;
-pub mod visual_filter;
 pub mod utils;
+pub mod visual_filter;
 
 pub use admin_client::*;
 pub use app_shell::*;
@@ -58,5 +58,5 @@ pub use setup_wizard::*;
 pub use sheet::*;
 pub use theme::*;
 pub use toast::*;
-pub use visual_filter::*;
 pub use utils::*;
+pub use visual_filter::*;

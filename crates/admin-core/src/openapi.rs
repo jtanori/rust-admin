@@ -118,7 +118,7 @@ pub fn openapi_document(title: &str, version: &str, resources: &[ResourceDocumen
         );
 
         schemas.insert(
-            pascal_case(resource.name).to_string(),
+            pascal_case(resource.name),
             json!({
                 "type": "object",
                 "description": format!(

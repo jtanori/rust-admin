@@ -84,15 +84,22 @@ complete. Each is rebuilt for real or reported as missing.
 | :--- | :--- | :--- |
 | M0 | **done** | workspace committed, baseline logs from `scripts/prep_phase0_audit.sh`, `sqlx` 0.8 |
 | M1 | **done** | `admin-db` (InMemory/SQLite/Postgres) + registry + real probes; `StorageBackend` router; Postgres round trip passes against the 5435 container (2 tests); Mongo/Firestore translated to query builders, drivers reported `MISSING` |
-| M2 | **done** | `admin-auth` (Argon2id, HMAC sessions, user store), `/api/_admin/auth/*`, `/api/_admin/setup`, session-mode tests (401/409/403/demotion/disabled), first-run wizard + typed client |
-| M3 | **in progress** | aggregation, calendar math, RFC 4180 import, density, column visibility, footer aggregates, preferences persistence, import dialog, `Order.placed_on` + `calendar` attribute. Remaining: calendar view mode, master-detail split view, visual filter builder |
+| M2 | **in progress** | `admin-auth` (Argon2id, HMAC sessions, user store), `/api/_admin/auth/*`, `/api/_admin/setup`, session-mode guards on `/api/_admin/connections*` and `/api/events/live-stream`, first-run wizard + typed client. Remaining: `admin-ui::skeleton` / `admin-ui::states` (#2), settings route + session-auth demo wiring + prior-backend rollback (#3) |
+| M3 | **in progress** | aggregation, calendar math, `calendar_view`, RFC 4180 import, density, column visibility, footer aggregates, preferences persistence, import dialog, `Order.placed_on` + `calendar` attribute, inline row-detail expansion (RBAC-aware), `VisualFilterBuilder` + quoted `query_dsl` round-trip. Remaining: wiring `VisualFilterBuilder` & `CalendarView` into `ResourcePage` (#4), `get_many_reference` + master-detail sub-tables (#5), multi-sort & column controls (#6), relational/array inputs (#7), autosave (#8), lifecycle middleware + RPC (#9), soft-delete recycle bin (#10) |
+| M4 | **started** | `admin-core::theme` and `admin-core::i18n` primitives only. Remaining: theme configurator + `--ra-*` migration (#11), reactive `I18nController` + locale switcher (#12), grouped nav + breadcrumbs (#13), federated search + tour + measured telemetry (#14), real dashboard aggregates (#15) |
+| M5 | **started** | `admin-core::schema` subset validator and `admin-core::openapi` generator primitives only. Remaining: dynamic JSON-Schema forms (#16), OpenAPI route + inference + `cargo admin infer` (#17), Markdown/JSON editors (#18), `AiProvider` contract (#19), relationship helpers (#20) |
+| M6 | **started** | `scripts/measure_perf.sh` benchmark script and initial mdBook pages. Remaining: `rust-admin` facade crate (#21), measured benchmarks + 18-file `audit/` report suite (#22) |
 
 ### Honest gaps to carry into the audit
 
 * The demo runs in development-header mode; session auth is implemented and
-  tested but the demo does not use it.
+  tested (with `/api/_admin/connections*` and `/api/events/live-stream` guarded
+  and fail-closed `secure_auth`), but the demo does not use it yet.
 * `admin-dashboard` charts still plot hardcoded illustrative series; row counts
   are props, the trends are not measured.
 * Mongo and Firestore are query translators only; no driver is implemented.
-* Calendar, master-detail, filter builder, theme tokens, i18n, global search,
-  tour, telemetry, AI providers and JSON-Schema forms are pending their gates.
+* `POST /api/_admin/connections/:id/activate` currently rolls back to a fresh
+  in-memory backend on failure rather than restoring the previous backend (#3).
+* `VisualFilterBuilder`, `calendar_view`, `theme`, `i18n`, `schema`, and
+  `openapi` are built as standalone primitives; UI/page integration and the
+  remaining M2–M6 items are tracked in GitHub issues #2–#22.

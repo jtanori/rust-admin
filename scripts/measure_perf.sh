@@ -80,22 +80,28 @@ name, url, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ITERATIONS = 20
 latencies = []
 sizes = []
+status_codes = {}
+# Wall-clock timing includes curl subprocess spawn overhead (~few ms).
 for _ in range(ITERATIONS):
     start = time.perf_counter()
     result = subprocess.run(
-        ["curl", "-s", "-o", "-", "-w", "\n%{size_download}", url],
+        ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}\n%{size_download}", url],
         capture_output=True,
+        text=True,
     )
     elapsed_ms = (time.perf_counter() - start) * 1000
     if result.returncode != 0:
-        latencies.append(float("nan"))
-        sizes.append(0)
+        status_codes["curl_error"] = status_codes.get("curl_error", 0) + 1
         continue
-    body, _, size = result.stdout.rpartition(b"\n")
-    latencies.append(elapsed_ms)
-    sizes.append(int(size or 0))
+    lines = result.stdout.splitlines()
+    code_str = lines[0] if lines else "000"
+    size_str = lines[1] if len(lines) > 1 else "0"
+    status_codes[code_str] = status_codes.get(code_str, 0) + 1
+    if code_str.isdigit() and 200 <= int(code_str) < 300:
+        latencies.append(elapsed_ms)
+        sizes.append(int(size_str or 0))
 
-clean = sorted(value for value in latencies if value == value)
+clean = sorted(latencies)
 def p95(values):
     if not values:
         return None
@@ -107,6 +113,8 @@ summary = {
     "url": url,
     "iterations": ITERATIONS,
     "successes": len(clean),
+    "failures": ITERATIONS - len(clean),
+    "status_codes": status_codes,
     "min_ms": round(min(clean), 2) if clean else None,
     "median_ms": round(statistics.median(clean), 2) if clean else None,
     "p95_ms": p95(clean),

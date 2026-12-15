@@ -9,10 +9,10 @@
 //! The grid itself (leap years, month lengths, Monday-based weeks) comes from
 //! `admin_core::calendar`, which is unit-tested against known dates.
 
-use admin_core::calendar::{bucket_by_day, month_grid, CivilDate, MonthGrid};
+use admin_core::calendar::{month_grid, CivilDate, MonthGrid};
 use admin_core::AdminResource;
 use leptos::prelude::*;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Records shown inside one day cell before the "+N more" summary appears.
 const CHIPS_PER_DAY: usize = 3;
@@ -68,25 +68,24 @@ pub fn calendar_view<T: AdminResource>(
 
     let grid: Signal<MonthGrid> = Signal::derive(move || month_grid(anchor.get()));
 
-    // One pass over the rows per change: parse once, bucket once. `HashMap` on
-    // purpose — the view only ever looks cells up by date.
-    let buckets: Signal<HashMap<CivilDate, Vec<T>>> = Signal::derive(move || {
-        let rows = data.get();
-        let (_, buckets, _) = bucket_by_day(
-            anchor.get(),
-            rows.into_iter()
-                .map(|row| (row.field_value(date_field), row)),
-        );
-        buckets.into_iter().collect()
-    });
-
-    let undated: Signal<usize> = Signal::derive(move || {
+    // One pass over the rows per dataset change: parse once, bucket all dates
+    // once, and count undated rows without cloning them. Depends only on
+    // `data`, so stepping between months never re-parses or clones rows.
+    let indexed: Signal<(BTreeMap<CivilDate, Vec<T>>, usize)> = Signal::derive(move || {
         data.with(|rows| {
-            rows.iter()
-                .filter(|row| CivilDate::parse(&row.field_value(date_field)).is_err())
-                .count()
+            let mut buckets: BTreeMap<CivilDate, Vec<T>> = BTreeMap::new();
+            let mut undated = 0usize;
+            for row in rows {
+                match CivilDate::parse(&row.field_value(date_field)) {
+                    Ok(date) => buckets.entry(date).or_default().push(row.clone()),
+                    Err(_) => undated += 1,
+                }
+            }
+            (buckets, undated)
         })
     });
+
+    let undated: Signal<usize> = Signal::derive(move || indexed.with(|(_, count)| *count));
 
     view! {
         <div class="space-y-2">
@@ -145,41 +144,47 @@ pub fn calendar_view<T: AdminResource>(
                 <div class="grid grid-cols-7 gap-px bg-zinc-200 dark:bg-zinc-800">
                     {move || {
                         let grid = grid.get();
-                        let buckets = buckets.get();
-                        grid.weeks
-                            .into_iter()
-                            .flatten()
-                            .map(|cell| {
-                                let date = cell.date;
-                                let records = buckets.get(&date).cloned().unwrap_or_default();
-                                let count = records.len();
-                                let visible: Vec<T> = records.into_iter().take(CHIPS_PER_DAY).collect();
-                                let hidden = count.saturating_sub(CHIPS_PER_DAY);
-                                let is_today = date == today();
-                                view! {
-                                    <div class=move || {
-                                        let base = "min-h-28 space-y-1 p-1.5 align-top text-xs";
-                                        if cell.in_focus_month {
-                                            format!("{base} bg-white dark:bg-zinc-950")
-                                        } else {
-                                            format!("{base} bg-zinc-50/60 text-zinc-400 dark:bg-zinc-900/40")
-                                        }
-                                    }>
-                                        <div class="flex items-center justify-between">
-                                            <span class=move || {
-                                                let day = if cell.in_focus_month {
-                                                    "text-zinc-700 dark:text-zinc-200"
-                                                } else {
-                                                    "text-zinc-400 dark:text-zinc-600"
-                                                };
-                                                if is_today {
-                                                    format!("inline-flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500 font-semibold text-white {day}")
-                                                } else {
-                                                    format!("font-medium {day}")
-                                                }
-                                            }>
-                                                {date.day}
-                                            </span>
+                        let current_day = today();
+                        indexed.with(|(buckets, _)| {
+                            grid.weeks
+                                .into_iter()
+                                .flatten()
+                                .map(|cell| {
+                                    let date = cell.date;
+                                    let (count, visible) = match buckets.get(&date) {
+                                        Some(records) => (
+                                            records.len(),
+                                            records
+                                                .iter()
+                                                .take(CHIPS_PER_DAY)
+                                                .cloned()
+                                                .collect::<Vec<T>>(),
+                                        ),
+                                        None => (0, Vec::new()),
+                                    };
+                                    let hidden = count.saturating_sub(CHIPS_PER_DAY);
+                                    let is_today = date == current_day;
+                                    view! {
+                                        <div class=move || {
+                                            let base = "min-h-28 space-y-1 p-1.5 align-top text-xs";
+                                            if cell.in_focus_month {
+                                                format!("{base} bg-white dark:bg-zinc-950")
+                                            } else {
+                                                format!("{base} bg-zinc-50/60 text-zinc-400 dark:bg-zinc-900/40")
+                                            }
+                                        }>
+                                            <div class="flex items-center justify-between">
+                                                <span class=move || {
+                                                    if is_today {
+                                                        "inline-flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500 font-semibold text-white"
+                                                    } else if cell.in_focus_month {
+                                                        "font-medium text-zinc-700 dark:text-zinc-200"
+                                                    } else {
+                                                        "font-medium text-zinc-400 dark:text-zinc-600"
+                                                    }
+                                                }>
+                                                    {date.day}
+                                                </span>
                                             {(count > 0).then(|| view! {
                                                 <span class="rounded bg-zinc-100 px-1 font-mono text-[10px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
                                                     {count}
@@ -209,10 +214,11 @@ pub fn calendar_view<T: AdminResource>(
                                                 {format!("+{hidden} more")}
                                             </p>
                                         })}
-                                    </div>
-                                }
-                            })
-                            .collect_view()
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        })
                     }}
                 </div>
             </div>

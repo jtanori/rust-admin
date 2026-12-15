@@ -3,12 +3,14 @@
 //! Every "test" performs a real round trip and every "activate" genuinely swaps
 //! the storage backend used by the CRUD handlers.
 
+use crate::auth::AuthGuard;
 use crate::switch::ErasedSwitch;
 use admin_core::config::{ConnectionStatus, DatabaseConnectionProfile, DatabaseDriver};
+use admin_core::Role;
 use admin_db::ConnectionRegistry;
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -17,8 +19,29 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct ConnectionsState {
+    pub auth: AuthGuard,
     pub registry: ConnectionRegistry,
     pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
+}
+
+fn require_admin(
+    state: &ConnectionsState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, String)> {
+    if !state.auth.is_session_mode() {
+        return Ok(());
+    }
+    match state.auth.role(headers) {
+        Some(Role::Admin) => Ok(()),
+        Some(_) => Err((
+            StatusCode::FORBIDDEN,
+            "only administrators can manage database connections".to_string(),
+        )),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            "sign in as an administrator first".to_string(),
+        )),
+    }
 }
 
 pub fn connections_router(state: ConnectionsState) -> Router {
@@ -37,8 +60,10 @@ pub fn connections_router(state: ConnectionsState) -> Router {
 
 async fn list_connections(
     State(state): State<ConnectionsState>,
-) -> Json<Vec<DatabaseConnectionProfile>> {
-    Json(state.registry.list_redacted().await)
+    headers: HeaderMap,
+) -> Result<Json<Vec<DatabaseConnectionProfile>>, (StatusCode, String)> {
+    require_admin(&state, &headers)?;
+    Ok(Json(state.registry.list_redacted().await))
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,8 +82,10 @@ pub struct AddConnectionBody {
 
 async fn add_connection(
     State(state): State<ConnectionsState>,
+    headers: HeaderMap,
     Json(body): Json<AddConnectionBody>,
 ) -> Result<(StatusCode, Json<DatabaseConnectionProfile>), (StatusCode, String)> {
+    require_admin(&state, &headers)?;
     let Some(driver) = DatabaseDriver::from_key(&body.driver) else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -87,8 +114,10 @@ async fn add_connection(
 
 async fn test_connection(
     State(state): State<ConnectionsState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<DatabaseConnectionProfile>, (StatusCode, String)> {
+    require_admin(&state, &headers)?;
     let profile = state.registry.get(&id).await.ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -162,8 +191,10 @@ async fn test_connection(
 
 async fn activate_connection(
     State(state): State<ConnectionsState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<DatabaseConnectionProfile>>, (StatusCode, String)> {
+    require_admin(&state, &headers)?;
     let profile = state.registry.get(&id).await.ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,

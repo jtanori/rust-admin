@@ -142,6 +142,7 @@ impl AdminClient {
     ) -> Result<T, AdminClientError> {
         let response = self
             .request(path)
+            .method(Method::POST)
             .json(body)
             .map_err(|error| AdminClientError {
                 status: 0,
