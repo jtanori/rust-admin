@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 admin-core.workspace = true
+admin-db.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

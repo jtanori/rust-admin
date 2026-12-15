@@ -9,7 +9,7 @@
 //! Every registered resource automatically gets:
 //!
 //! ```text
-//! GET    /api/{resource}                 list (search, sort, paginate)
+//! GET    /api/{resource}                 list (search, filter, trash, sort, paginate)
 //! POST   /api/{resource}                 create
 //! GET    /api/{resource}/many?ids=1,2    batched fetch (N+1 killer)
 //! POST   /api/{resource}/batch-update    atomic bulk field update
@@ -18,12 +18,22 @@
 //! PUT    /api/{resource}/{id}            update one
 //! DELETE /api/{resource}/{id}            delete one
 //! GET    /api/events/live-stream         SSE delta stream
+//! GET    /api/_admin/connections         database connection control plane
 //! ```
+//!
+//! Storage is pluggable: every handler talks to
+//! [`admin_db::StorageBackend<T>`], so the same router runs over the in-memory
+//! store, SQLite or PostgreSQL, and the connection registry can swap the live
+//! backend without a restart.
 
+pub mod connections;
+pub mod switch;
+
+use admin_core::querying::list_query_from_pairs;
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, GetListResult, RestListQuery, Role,
-    SortOrder,
+    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId, Role,
 };
+use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -33,20 +43,12 @@ use axum::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    cmp::Ordering,
-    collections::HashSet,
+    collections::HashMap,
     convert::Infallible,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock},
 };
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
-
-/// Shared, thread-safe collection backing one resource.
-pub type Collection<T> = Arc<RwLock<Vec<T>>>;
-
-pub fn collection<T>(seed: Vec<T>) -> Collection<T> {
-    Arc::new(RwLock::new(seed))
-}
 
 pub use admin_core::{DeltaKind, EntityDelta};
 
@@ -106,26 +108,29 @@ fn conflict() -> (StatusCode, String) {
     )
 }
 
-/// Smart comparator: numeric when both values parse as currency/number.
-fn smart_cmp(a: &str, b: &str) -> Ordering {
-    let clean = |value: &str| {
-        value
-            .trim()
-            .trim_start_matches(['$', '#', '€', '£'])
-            .replace(',', "")
+/// Maps a storage error onto an HTTP response.
+fn to_http(error: DataError) -> (StatusCode, String) {
+    let status = match &error {
+        DataError::NotFound(_) => StatusCode::NOT_FOUND,
+        DataError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        DataError::Serialization(_) => StatusCode::BAD_REQUEST,
+        DataError::Network(_) | DataError::Custom(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
+    (status, error.message())
+}
 
-    let (clean_a, clean_b) = (clean(a), clean(b));
-    match (clean_a.parse::<f64>(), clean_b.parse::<f64>()) {
-        (Ok(number_a), Ok(number_b)) => number_a.partial_cmp(&number_b).unwrap_or(Ordering::Equal),
-        _ => a.cmp(b),
+fn parse_record_id(raw: &str) -> RecordId {
+    match raw.parse::<u64>() {
+        Ok(number) => RecordId::Number(number),
+        Err(_) => RecordId::String(raw.to_string()),
     }
 }
 
-/// Builds the per-resource router with every CRUD and batch endpoint.
-pub fn create_admin_router<T>(state: Collection<T>) -> Router
+/// Builds the per-resource router with every CRUD and batch endpoint, backed by
+/// any [`StorageBackend`].
+pub fn create_admin_router<T>(backend: Arc<dyn StorageBackend<T>>) -> Router
 where
-    T: AdminResource + Serialize + DeserializeOwned + Send + Sync + 'static,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
     Router::new()
         .route("/", get(list_records::<T>).post(create_record::<T>))
@@ -138,7 +143,7 @@ where
                 .put(update_record::<T>)
                 .delete(delete_record::<T>),
         )
-        .with_state(state)
+        .with_state(backend)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -147,120 +152,52 @@ pub struct ManyQuery {
 }
 
 async fn list_records<T>(
-    State(state): State<Collection<T>>,
-    Query(query): Query<RestListQuery>,
-) -> Json<GetListResult<T>>
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<GetListResult<T>>, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
-    let guard = state
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    let search = query
-        .search
-        .as_ref()
-        .map(|term| term.trim().to_lowercase())
-        .filter(|term| !term.is_empty());
-
-    let searchable: Vec<&'static str> = T::columns()
-        .into_iter()
-        .filter(|column| column.searchable)
-        .map(|column| column.key)
-        .collect();
-
-    let mut filtered: Vec<T> = match search {
-        Some(term) => guard
-            .iter()
-            .filter(|row| {
-                searchable
-                    .iter()
-                    .any(|key| row.field_value(key).to_lowercase().contains(&term))
-            })
-            .cloned()
-            .collect(),
-        None => guard.clone(),
-    };
-    drop(guard);
-
-    if let Some(field) = query.sort_field.as_ref() {
-        let order = query.sort_order.unwrap_or(SortOrder::Asc);
-        filtered.sort_by(|a, b| {
-            let ordering = smart_cmp(&a.field_value(field), &b.field_value(field));
-            match order {
-                SortOrder::Asc => ordering,
-                SortOrder::Desc => ordering.reverse(),
-            }
-        });
-    }
-
-    let total = filtered.len() as u64;
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(100_000).min(100_000);
-    let start = ((page - 1) * per_page) as usize;
-    let end = start.saturating_add(per_page as usize).min(filtered.len());
-
-    let data = if start < filtered.len() {
-        filtered[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
-
-    Json(GetListResult { data, total })
+    let query = list_query_from_pairs(params);
+    backend.list(&query).await.map(Json).map_err(to_http)
 }
 
 async fn get_many_records<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     Query(query): Query<ManyQuery>,
-) -> Json<Vec<T>>
+) -> Result<Json<Vec<T>>, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
-    let ids: HashSet<String> = query
+    let ids: Vec<RecordId> = query
         .ids
         .split(',')
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(str::to_string)
+        .map(parse_record_id)
         .collect();
 
-    let guard = state
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let records = guard
-        .iter()
-        .filter(|row| ids.contains(&row.record_id().to_string()))
-        .cloned()
-        .collect();
-
-    Json(records)
+    backend.get_many(&ids).await.map(Json).map_err(to_http)
 }
 
 async fn get_record<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     Path(id): Path<String>,
-) -> Result<Json<T>, StatusCode>
+) -> Result<Json<T>, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
-    let guard = state
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .iter()
-        .find(|row| row.record_id().to_string() == id)
-        .cloned()
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+    let id = parse_record_id(&id);
+    backend.get_one(&id).await.map(Json).map_err(to_http)
 }
 
 async fn create_record<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     headers: HeaderMap,
     Json(payload): Json<T>,
 ) -> Result<(StatusCode, Json<T>), (StatusCode, String)>
 where
-    T: AdminResource + Serialize + DeserializeOwned + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
     if chaos_requested(&headers) {
         return Err(conflict());
@@ -270,31 +207,26 @@ where
         return Err(deny(role, "create records"));
     }
 
-    {
-        let mut guard = state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.push(payload.clone());
-    }
+    let created = backend.create(payload).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
         kind: DeltaKind::Created,
-        id: Some(payload.record_id().to_string()),
-        payload: serde_json::to_value(&payload).ok(),
+        id: Some(created.record_id().to_string()),
+        payload: serde_json::to_value(&created).ok(),
     });
 
-    Ok((StatusCode::CREATED, Json(payload)))
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn update_record<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<T>,
 ) -> Result<Json<T>, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + DeserializeOwned + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
     let role = role_from(&headers);
     if !role.can_edit() {
@@ -304,24 +236,13 @@ where
         return Err(conflict());
     }
 
-    let updated = {
-        let mut guard = state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(existing) = guard
-            .iter_mut()
-            .find(|row| row.record_id().to_string() == id)
-        else {
-            return Err((StatusCode::NOT_FOUND, format!("Record #{id} not found")));
-        };
-        *existing = payload.clone();
-        payload.clone()
-    };
+    let id = parse_record_id(&id);
+    let updated = backend.update(&id, payload).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
         kind: DeltaKind::Updated,
-        id: Some(id),
+        id: Some(id.to_string()),
         payload: serde_json::to_value(&updated).ok(),
     });
 
@@ -329,12 +250,12 @@ where
 }
 
 async fn delete_record<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
     let role = role_from(&headers);
     if !role.can_delete() {
@@ -344,35 +265,26 @@ where
         return Err(conflict());
     }
 
-    let removed = {
-        let mut guard = state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = guard.len();
-        guard.retain(|row| row.record_id().to_string() != id);
-        before != guard.len()
-    };
+    let id = parse_record_id(&id);
+    backend.delete(&id).await.map_err(to_http)?;
 
-    if removed {
-        live_hub().emit(EntityDelta {
-            resource: T::RESOURCE_NAME.to_string(),
-            kind: DeltaKind::Deleted,
-            id: Some(id),
-            payload: None,
-        });
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err((StatusCode::NOT_FOUND, format!("Record #{id} not found")))
-    }
+    live_hub().emit(EntityDelta {
+        resource: T::RESOURCE_NAME.to_string(),
+        kind: DeltaKind::Deleted,
+        id: Some(id.to_string()),
+        payload: None,
+    });
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn batch_update_records<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     headers: HeaderMap,
     Json(request): Json<BatchUpdateRequest>,
 ) -> Result<Json<usize>, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
     let role = role_from(&headers);
     if !role.can_edit() {
@@ -382,50 +294,29 @@ where
         return Err(conflict());
     }
 
-    let id_set: HashSet<String> = request.ids.iter().map(ToString::to_string).collect();
-    let mut updated = 0usize;
-    let mut deltas: Vec<serde_json::Value> = Vec::new();
+    let updated = backend.batch_update(&request).await.map_err(to_http)?;
 
-    {
-        let mut guard = state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for row in guard.iter_mut() {
-            if id_set.contains(&row.record_id().to_string())
-                && row.set_field_value(&request.field, &request.value)
-            {
-                updated += 1;
-                if deltas.len() < 64 {
-                    if let Ok(value) = serde_json::to_value(&*row) {
-                        deltas.push(value);
-                    }
-                }
-            }
+    if let Ok(rows) = backend.get_many(&request.ids).await {
+        for row in rows.iter().take(64) {
+            live_hub().emit(EntityDelta {
+                resource: T::RESOURCE_NAME.to_string(),
+                kind: DeltaKind::Updated,
+                id: Some(row.record_id().to_string()),
+                payload: serde_json::to_value(row).ok(),
+            });
         }
-    }
-
-    for payload in deltas {
-        live_hub().emit(EntityDelta {
-            resource: T::RESOURCE_NAME.to_string(),
-            kind: DeltaKind::Updated,
-            id: payload
-                .get("id")
-                .and_then(|id| id.as_u64())
-                .map(|id| id.to_string()),
-            payload: Some(payload),
-        });
     }
 
     Ok(Json(updated))
 }
 
 async fn batch_delete_records<T>(
-    State(state): State<Collection<T>>,
+    State(backend): State<Arc<dyn StorageBackend<T>>>,
     headers: HeaderMap,
     Json(request): Json<BatchDeleteRequest>,
 ) -> Result<Json<usize>, (StatusCode, String)>
 where
-    T: AdminResource + Serialize + Send + Sync,
+    T: AdminResource + Serialize + DeserializeOwned,
 {
     let role = role_from(&headers);
     if !role.can_delete() {
@@ -435,17 +326,9 @@ where
         return Err(conflict());
     }
 
-    let id_set: HashSet<String> = request.ids.iter().map(ToString::to_string).collect();
-    let removed = {
-        let mut guard = state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = guard.len();
-        guard.retain(|row| !id_set.contains(&row.record_id().to_string()));
-        before - guard.len()
-    };
+    let removed = backend.batch_delete(&request).await.map_err(to_http)?;
 
-    for id in request.ids {
+    for id in &request.ids {
         live_hub().emit(EntityDelta {
             resource: T::RESOURCE_NAME.to_string(),
             kind: DeltaKind::Deleted,
@@ -482,10 +365,13 @@ pub async fn live_event_stream() -> Sse<impl futures::Stream<Item = Result<Event
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
 }
 
-/// Builder that mounts one router per resource.
+/// Builder that mounts one router per resource and owns the connection
+/// registry used to switch storage drivers at runtime.
 pub struct AdminAxumRouter {
     router: Router,
     live_stream: bool,
+    registry: ConnectionRegistry,
+    switches: Vec<Arc<dyn switch::ErasedSwitch>>,
 }
 
 impl Default for AdminAxumRouter {
@@ -499,17 +385,25 @@ impl AdminAxumRouter {
         Self {
             router: Router::new(),
             live_stream: false,
+            registry: ConnectionRegistry::new_with_defaults(),
+            switches: Vec::new(),
         }
     }
 
-    /// Mounts `/api/{RESOURCE_NAME}` for `T`.
+    /// Mounts `/api/{RESOURCE_NAME}` for `T` over the in-memory store.
     pub fn register_resource<T>(mut self, seed: Vec<T>) -> Self
     where
-        T: AdminResource + Serialize + DeserializeOwned + Send + Sync + 'static,
+        T: AdminResource + Serialize + DeserializeOwned,
     {
         let path = format!("/api/{}", T::RESOURCE_NAME);
-        let sub_router = create_admin_router::<T>(collection(seed));
-        self.router = self.router.nest(&path, sub_router);
+        let switchable = Arc::new(switch::SwitchableBackend::<T>::new(Arc::new(
+            InMemoryBackend::new(seed.clone()),
+        )));
+        let backend: Arc<dyn StorageBackend<T>> = switchable.clone();
+
+        self.switches
+            .push(Arc::new(switch::SwitchTarget::<T>::new(switchable, seed)));
+        self.router = self.router.nest(&path, create_admin_router::<T>(backend));
         self
     }
 
@@ -519,12 +413,25 @@ impl AdminAxumRouter {
         self
     }
 
+    /// Access the connection registry before mounting (e.g. to pre-register a
+    /// profile supplied by the host application).
+    pub fn connection_registry(&self) -> ConnectionRegistry {
+        self.registry.clone()
+    }
+
     pub fn into_router(self) -> Router {
         let mut router = self.router;
 
         if self.live_stream {
             router = router.route("/api/events/live-stream", get(live_event_stream));
         }
+
+        router = router.merge(connections::connections_router(
+            connections::ConnectionsState {
+                registry: self.registry,
+                switches: Arc::new(self.switches),
+            },
+        ));
 
         router
             .route(
@@ -668,6 +575,24 @@ mod tests {
 
         let json = body_json(response).await;
         assert_eq!(json["data"][0]["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn filters_by_structured_field() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?f_status=Pending&per_page=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["data"][0]["name"], "Beta");
     }
 
     #[tokio::test]

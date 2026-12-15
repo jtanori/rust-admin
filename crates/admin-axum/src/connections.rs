@@ -1,0 +1,246 @@
+//! `/api/_admin/connections` — database connection control plane.
+//!
+//! Every "test" performs a real round trip and every "activate" genuinely swaps
+//! the storage backend used by the CRUD handlers.
+
+use crate::switch::ErasedSwitch;
+use admin_core::config::{ConnectionStatus, DatabaseConnectionProfile, DatabaseDriver};
+use admin_db::ConnectionRegistry;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ConnectionsState {
+    pub registry: ConnectionRegistry,
+    pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
+}
+
+pub fn connections_router(state: ConnectionsState) -> Router {
+    Router::new()
+        .route(
+            "/api/_admin/connections",
+            get(list_connections).post(add_connection),
+        )
+        .route("/api/_admin/connections/:id/test", post(test_connection))
+        .route(
+            "/api/_admin/connections/:id/activate",
+            post(activate_connection),
+        )
+        .with_state(state)
+}
+
+async fn list_connections(
+    State(state): State<ConnectionsState>,
+) -> Json<Vec<DatabaseConnectionProfile>> {
+    Json(state.registry.list_redacted().await)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddConnectionBody {
+    pub name: String,
+    /// Driver key: memory | postgres | sqlite | mongodb | firestore | supabase
+    pub driver: String,
+    pub connection_uri: String,
+    #[serde(default)]
+    pub database_name: String,
+    #[serde(default)]
+    pub max_pool_size: Option<u32>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+}
+
+async fn add_connection(
+    State(state): State<ConnectionsState>,
+    Json(body): Json<AddConnectionBody>,
+) -> Result<(StatusCode, Json<DatabaseConnectionProfile>), (StatusCode, String)> {
+    let Some(driver) = DatabaseDriver::from_key(&body.driver) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("unknown database driver '{}'", body.driver),
+        ));
+    };
+
+    let profile = DatabaseConnectionProfile::new(
+        String::new(), // let the registry allocate an id
+        body.name,
+        driver,
+        body.connection_uri,
+    )
+    .with_database(body.database_name)
+    .with_pool_size(body.max_pool_size.unwrap_or(16))
+    .with_token(body.auth_token.filter(|token| !token.trim().is_empty()));
+
+    let saved = state
+        .registry
+        .add(profile)
+        .await
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+
+    Ok((StatusCode::CREATED, Json(saved.redacted())))
+}
+
+async fn test_connection(
+    State(state): State<ConnectionsState>,
+    Path(id): Path<String>,
+) -> Result<Json<DatabaseConnectionProfile>, (StatusCode, String)> {
+    let profile = state.registry.get(&id).await.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("connection '{id}' not found"),
+        )
+    })?;
+
+    if profile.driver == DatabaseDriver::InMemory {
+        // The in-memory driver has no URI to dial: verify that every live
+        // backend answers a health check and report the real row total.
+        let mut record_count = 0u64;
+        let mut latency_ms = 0u64;
+        for switch in state.switches.iter() {
+            match switch.health().await {
+                ConnectionStatus::Connected {
+                    latency_ms: latency,
+                    record_count: rows,
+                } => {
+                    record_count += rows;
+                    latency_ms = latency_ms.max(latency);
+                }
+                ConnectionStatus::Error(message) => {
+                    state
+                        .registry
+                        .set_status(&id, ConnectionStatus::Error(message.clone()))
+                        .await;
+                    return Err((StatusCode::BAD_GATEWAY, message));
+                }
+                ConnectionStatus::Disconnected => {
+                    let message = "in-memory backend is not responding".to_string();
+                    state
+                        .registry
+                        .set_status(&id, ConnectionStatus::Error(message.clone()))
+                        .await;
+                    return Err((StatusCode::BAD_GATEWAY, message));
+                }
+            }
+        }
+        state
+            .registry
+            .set_status(
+                &id,
+                ConnectionStatus::Connected {
+                    latency_ms,
+                    record_count,
+                },
+            )
+            .await;
+    } else {
+        state
+            .registry
+            .test_profile(&id)
+            .await
+            .map_err(|error| (StatusCode::BAD_GATEWAY, error))?;
+    }
+
+    Ok(Json(
+        state
+            .registry
+            .get(&id)
+            .await
+            .map(|profile| profile.redacted())
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("connection '{id}' not found"),
+                )
+            })?,
+    ))
+}
+
+async fn activate_connection(
+    State(state): State<ConnectionsState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<DatabaseConnectionProfile>>, (StatusCode, String)> {
+    let profile = state.registry.get(&id).await.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("connection '{id}' not found"),
+        )
+    })?;
+
+    if !profile.driver.has_storage_adapter() {
+        let message = format!(
+            "no storage adapter is implemented for {}",
+            profile.driver.label()
+        );
+        state
+            .registry
+            .set_status(&id, ConnectionStatus::Error(message.clone()))
+            .await;
+        return Err((StatusCode::BAD_REQUEST, message));
+    }
+
+    let mut total_rows = 0u64;
+    let mut max_latency = 0u64;
+    let mut failure: Option<String> = None;
+
+    for switch in state.switches.iter() {
+        match switch
+            .switch(
+                profile.driver,
+                &profile.connection_uri,
+                profile.max_pool_size,
+            )
+            .await
+        {
+            Ok(ConnectionStatus::Connected {
+                latency_ms,
+                record_count,
+            }) => {
+                total_rows += record_count;
+                max_latency = max_latency.max(latency_ms);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+
+    if let Some(error) = failure {
+        // Roll every resource back to the in-memory driver so the server is
+        // never left half-switched.
+        for switch in state.switches.iter() {
+            let _ = switch
+                .switch(DatabaseDriver::InMemory, "memory://rollback", 1)
+                .await;
+        }
+        state
+            .registry
+            .set_status(&id, ConnectionStatus::Error(error.clone()))
+            .await;
+        return Err((StatusCode::BAD_REQUEST, error));
+    }
+
+    state
+        .registry
+        .set_active(&id)
+        .await
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    state
+        .registry
+        .set_status(
+            &id,
+            ConnectionStatus::Connected {
+                latency_ms: max_latency,
+                record_count: total_rows,
+            },
+        )
+        .await;
+
+    Ok(Json(state.registry.list_redacted().await))
+}
