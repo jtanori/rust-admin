@@ -104,7 +104,7 @@ pub struct Order {
     )]
     pub status: String,
 
-    #[admin(label = "Placed On", sortable, readonly)]
+    #[admin(label = "Placed On", sortable)]
     pub placed_on: String,
 }
 
@@ -676,6 +676,21 @@ mod tests {
         assert_eq!(fields[0].key, "status");
         assert_eq!(fields[0].options.len(), 3);
         assert_eq!(Order::kanban_sum_field(), Some("total_amount"));
+    }
+
+    #[test]
+    fn order_calendar_field_is_editable() {
+        assert_eq!(Order::calendar_field(), Some("placed_on"));
+        assert_eq!(Customer::calendar_field(), None);
+        let column = Order::columns()
+            .into_iter()
+            .find(|col| col.key == "placed_on")
+            .expect("orders exposes placed_on column");
+        assert!(!column.readonly);
+
+        let mut order = Order::default();
+        assert!(order.set_field_value("placed_on", "2026-12-20"));
+        assert_eq!(order.field_value("placed_on"), "2026-12-20");
     }
 
     #[test]

@@ -302,7 +302,7 @@ impl WorkspacePreferences {
             .hidden_columns = columns;
     }
 
-    /// The view the resource last used (`"grid"`, `"kanban"`, `"tree"`).
+    /// The view the resource last used (`"grid"`, `"kanban"`, `"tree"`, `"calendar"`).
     pub fn view_for(&self, resource: &str) -> &str {
         self.resource_configs
             .get(resource)
@@ -395,5 +395,17 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let back: WorkspacePreferences = serde_json::from_str(&json).unwrap();
         assert_eq!(back, prefs);
+    }
+
+    #[test]
+    fn preferences_round_trip_calendar_view() {
+        let mut prefs = WorkspacePreferences::default();
+        assert_eq!(prefs.view_for("orders"), "grid");
+        prefs.set_view("orders", "calendar");
+        assert_eq!(prefs.view_for("orders"), "calendar");
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: WorkspacePreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.view_for("orders"), "calendar");
     }
 }

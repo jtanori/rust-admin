@@ -1,9 +1,11 @@
 //! The turnkey `<ResourcePage<T> />` view.
 //!
-//! One call gives you: live search with a structured DSL, saved views, a 100k
-//! row virtual grid, inline-editable cells, a Kanban board, a hierarchical tree
-//! view, bulk actions, streaming CSV/JSON export, an optimistic slide-over
-//! editor with revision history, and audit logging.
+//! One call gives you: live search with a structured DSL, a visual filter
+//! builder, saved views, a 100k row virtual grid, inline-editable cells, a
+//! Kanban board, a hierarchical tree view, a month calendar view with
+//! drag-and-drop rescheduling (when `#[admin(calendar = "...")]` is set), bulk
+//! actions, streaming CSV/JSON export, an optimistic slide-over editor with
+//! revision history, and audit logging.
 
 use admin_core::aggregation::AggregationKind;
 use admin_core::config::GridDensity;
@@ -20,13 +22,14 @@ use admin_ui::{
     trigger_browser_export, AccessDeniedState, Badge, BadgeVariant, BulkActionToolbar, Button,
     ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
     FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, SavedViewsBar, Sheet,
-    ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
+    ToastController, ToastVariant, TopLoadingBar, UnauthorizedState, VisualFilterBuilder,
 };
 use leptos::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::auth_context::{AuditController, AuthController};
+use crate::calendar_view::calendar_view;
 use crate::undo_stack::{UndoCommand, UndoRedoController};
 use crate::use_list::{use_list, ListGeneration};
 
@@ -35,28 +38,52 @@ pub trait AdminResourceView: AdminResource + PartialEq + Serialize + Deserialize
     fn render_form(form: FormContext<Self>) -> AnyView;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewMode {
     Grid,
     Kanban,
     Tree,
+    Calendar,
 }
 
 impl ViewMode {
-    fn storage_key(&self) -> &'static str {
+    fn storage_key(self) -> &'static str {
         match self {
             ViewMode::Grid => "grid",
             ViewMode::Kanban => "kanban",
             ViewMode::Tree => "tree",
+            ViewMode::Calendar => "calendar",
         }
     }
 
-    fn label(&self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             ViewMode::Grid => "Grid",
             ViewMode::Kanban => "Kanban",
             ViewMode::Tree => "Tree",
+            ViewMode::Calendar => "Calendar",
         }
+    }
+
+    fn from_storage(key: &str, has_kanban: bool, has_calendar: bool) -> Self {
+        match key {
+            "kanban" if has_kanban => ViewMode::Kanban,
+            "tree" => ViewMode::Tree,
+            "calendar" if has_calendar => ViewMode::Calendar,
+            _ => ViewMode::Grid,
+        }
+    }
+
+    fn available(has_kanban: bool, has_calendar: bool) -> Vec<Self> {
+        let mut modes = vec![ViewMode::Grid];
+        if has_kanban {
+            modes.push(ViewMode::Kanban);
+        }
+        modes.push(ViewMode::Tree);
+        if has_calendar {
+            modes.push(ViewMode::Calendar);
+        }
+        modes
     }
 }
 
@@ -82,6 +109,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let total = controller.total;
     let sort = controller.sort;
     let set_sort = controller.set_sort;
+    let search = controller.search;
     let set_search = controller.set_search;
     let is_revalidating = controller.is_revalidating;
     let loading = controller.loading;
@@ -119,11 +147,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let pending_delete = RwSignal::new(Option::<(ListGeneration, Vec<RecordId>)>::None);
     let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
-    let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
-        "kanban" => ViewMode::Kanban,
-        "tree" => ViewMode::Tree,
-        _ => ViewMode::Grid,
-    };
+    let select_fields = T::editable_select_fields();
+    let kanban_fields = select_fields.clone();
+    let has_kanban = !select_fields.is_empty();
+    let calendar_field = T::calendar_field();
+    let has_calendar = calendar_field.is_some();
+
+    let initial_view = ViewMode::from_storage(
+        preferences.get_value().view_for(T::RESOURCE_NAME),
+        has_kanban,
+        has_calendar,
+    );
     let view_mode = RwSignal::new(initial_view);
 
     // Persist every presentation change so a reload restores it.
@@ -152,17 +186,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             format!("Stored saved views use unsupported schema v{version}; using defaults."),
         );
     }
-    let (query_text, set_query_text) = signal(String::new());
+    let query_text = RwSignal::new(String::new());
+    let set_query_text = query_text.write_only();
     let (views, set_views) = signal(initial_views);
 
-    let select_fields = T::editable_select_fields();
-    let kanban_fields = select_fields.clone();
-    let has_kanban = !select_fields.is_empty();
-
-    // Push the free-text portion of the DSL to the data provider.
+    // Push the free-text portion of the DSL to the data provider only when it
+    // changes, so toggling structured filter chips does not trigger a refetch.
     Effect::new(move |_| {
         let parsed = ParsedSmartQuery::parse(&query_text.get());
-        set_search.set(parsed.free_text_terms.join(" "));
+        let next_search = parsed.free_text_terms.join(" ");
+        if search.get_untracked() != next_search {
+            set_search.set(next_search);
+        }
     });
 
     let filtered = Signal::derive(move || {
@@ -867,6 +902,31 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         loaded.revision == current_rev && loaded.source_epoch == current_epoch
     });
 
+    let can_reschedule = bool_signal(move || can_edit.get() && rows_match_current_source.get());
+    let on_reschedule = Callback::new(move |(id, field, value): (RecordId, String, String)| {
+        if !can_edit.get_untracked() {
+            return;
+        }
+        let current_rev = invalidation_revision.get_untracked();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        let loaded = data_generation.get_untracked();
+        let matches = loaded
+            .is_some_and(|gen| gen.revision == current_rev && gen.source_epoch == current_epoch);
+        if !matches {
+            if let Some(gen) = loaded {
+                if gen.source_epoch != current_epoch && gen.revision == current_rev {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+            }
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before rescheduling.",
+            );
+            return;
+        }
+        commit_field.run((id, field, value));
+    });
+
     let on_request_bulk_delete = Callback::new(move |_| {
         let ids = selection.ids();
         if ids.is_empty() {
@@ -1067,9 +1127,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     </div>
 
                     <div class="flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
-                        {[ViewMode::Grid, ViewMode::Kanban, ViewMode::Tree]
+                        {ViewMode::available(has_kanban, has_calendar)
                             .into_iter()
-                            .filter(|mode| *mode != ViewMode::Kanban || has_kanban)
                             .map(|mode| {
                                 let is_current = move || view_mode.get() == mode;
                                 view! {
@@ -1229,6 +1288,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 on_save_current_view=on_save_view
                 on_delete_view=on_delete_view
             />
+
+            <VisualFilterBuilder columns=T::columns() query=query_text />
 
             {move || {
                 if data.with(Vec::is_empty) {
@@ -1397,6 +1458,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     </div>
                 }
                 .into_any(),
+                BodyState::Content(ViewMode::Calendar) => {
+                    if let Some(date_field) = calendar_field {
+                        view! {
+                            <div>
+                                {calendar_view::<T>(
+                                    filtered,
+                                    date_field,
+                                    can_reschedule,
+                                    on_reschedule,
+                                    Callback::new(move |record: T| editing.set(Some(record))),
+                                )}
+                            </div>
+                        }
+                        .into_any()
+                    } else {
+                        view! { <div /> }.into_any()
+                    }
+                }
                 BodyState::Content(ViewMode::Grid) => view! {
                     <div>
                         {virtual_data_grid::<T>(
@@ -1617,5 +1696,71 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 "Double-click a cell to edit • ⌘K commands • ⌘Z undo • ⌘⇧Z redo"
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ViewMode;
+
+    #[test]
+    fn view_mode_round_trips_storage_keys_and_falls_back_when_unsupported() {
+        assert_eq!(ViewMode::from_storage("grid", false, false), ViewMode::Grid);
+        assert_eq!(ViewMode::from_storage("tree", false, false), ViewMode::Tree);
+        assert_eq!(
+            ViewMode::from_storage("kanban", true, false),
+            ViewMode::Kanban
+        );
+        assert_eq!(
+            ViewMode::from_storage("kanban", false, false),
+            ViewMode::Grid
+        );
+        assert_eq!(
+            ViewMode::from_storage("calendar", false, true),
+            ViewMode::Calendar
+        );
+        assert_eq!(
+            ViewMode::from_storage("calendar", true, false),
+            ViewMode::Grid
+        );
+        assert_eq!(
+            ViewMode::from_storage("unknown", true, true),
+            ViewMode::Grid
+        );
+
+        for mode in [
+            ViewMode::Grid,
+            ViewMode::Kanban,
+            ViewMode::Tree,
+            ViewMode::Calendar,
+        ] {
+            assert_eq!(ViewMode::from_storage(mode.storage_key(), true, true), mode);
+            assert!(!mode.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn view_mode_available_gates_kanban_and_calendar() {
+        assert_eq!(
+            ViewMode::available(false, false),
+            vec![ViewMode::Grid, ViewMode::Tree]
+        );
+        assert_eq!(
+            ViewMode::available(true, false),
+            vec![ViewMode::Grid, ViewMode::Kanban, ViewMode::Tree]
+        );
+        assert_eq!(
+            ViewMode::available(false, true),
+            vec![ViewMode::Grid, ViewMode::Tree, ViewMode::Calendar]
+        );
+        assert_eq!(
+            ViewMode::available(true, true),
+            vec![
+                ViewMode::Grid,
+                ViewMode::Kanban,
+                ViewMode::Tree,
+                ViewMode::Calendar
+            ]
+        );
     }
 }
