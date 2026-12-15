@@ -26,11 +26,11 @@ loads with `data-trunk rel="css"`.
 ## 2. Start the backend
 
 ```bash
-cargo run -p crm-server
+cargo run --release -p crm-server
 ```
 
 ```
-🚀 RustAdmin Axum backend listening on http://127.0.0.1:3000
+🚀 RustAdmin Axum backend listening on http://localhost:3000
    ├─ /api/customers   100,000 rows
    ├─ /api/products     10,000 SKUs
    ├─ /api/orders       50,000 records
@@ -54,6 +54,13 @@ trunk serve --open
 
 Trunk compiles the crate to WASM, runs the Tailwind hook, and serves
 `http://127.0.0.1:8080`.
+
+> **⚡ Performance note:** `Trunk.toml` sets `release = true`, so `trunk serve`
+> builds an optimized WASM bundle (the same profile as `cargo build --release`).
+> The first compile takes a few minutes; the demo parses a 100k-row JSON payload
+> in the browser and a debug build takes close to a minute to render the first
+> rows. While the dataset loads, the grid shows a "Loading records from the data
+> provider…" state and the header a "Loading rows…" badge.
 
 > **💡 Offline mode:** the demo does not require the backend. The first request
 > failure switches `ResilientDataProvider` to its in-memory dataset and the
@@ -79,8 +86,16 @@ cd examples/crm-demo
 trunk build --release
 ```
 
-The release pipeline sets `opt-level = 3`, `lto = "thin"` and runs `wasm-opt`
-through Trunk. See [Production deployment](../recipes/production-deployment.md).
+The default release profile uses `opt-level = 3` with Cargo's default codegen
+units and no LTO, which keeps rebuilds fast enough for `trunk serve`. For a
+shipping bundle, add thin LTO and a single codegen unit:
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  trunk build --release
+```
+
+See [Production deployment](../recipes/production-deployment.md).
 
 ## 6. Run the tests
 

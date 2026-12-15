@@ -186,8 +186,9 @@ impl SavedViewPreset {
     }
 
     pub fn default_presets() -> Vec<Self> {
+        // The views bar renders its own "All Records" button, so presets only
+        // carry actual filters.
         vec![
-            Self::new("all", "All Records", ""),
             Self::new("active", "Active", "status:Active"),
             Self::new("pending", "Pending", "status:Pending"),
             Self::new("high-value", "High Value > $50k", "amount:>50000"),

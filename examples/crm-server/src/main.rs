@@ -23,8 +23,15 @@ async fn main() {
         .with_live_stream()
         .into_router();
 
-    let address = "127.0.0.1:3000";
-    println!("🚀 RustAdmin Axum backend listening on http://{address}");
+    // `localhost` resolves to ::1 first on macOS and some Linux setups, while
+    // browsers may not fall back to IPv4. Listen on both loopback addresses so
+    // http://localhost:3000 and http://127.0.0.1:3000 both work.
+    let ipv4 = tokio::net::TcpListener::bind("127.0.0.1:3000")
+        .await
+        .expect("failed to bind 127.0.0.1:3000");
+    let ipv6 = tokio::net::TcpListener::bind("[::1]:3000").await.ok();
+
+    println!("🚀 RustAdmin Axum backend listening on http://localhost:3000");
     println!("   ├─ /api/customers   100,000 rows");
     println!("   ├─ /api/products     10,000 SKUs");
     println!("   ├─ /api/orders       50,000 records");
@@ -32,9 +39,25 @@ async fn main() {
     println!("   ├─ /api/events/live-stream   SSE deltas");
     println!("   └─ /api/health");
 
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .expect("failed to bind 127.0.0.1:3000");
+    let ipv4_app = app.clone();
+    let ipv4_server = tokio::spawn(async move { axum::serve(ipv4, ipv4_app).await });
 
-    axum::serve(listener, app).await.expect("server error");
+    match ipv6 {
+        Some(listener) => {
+            println!("   (also listening on [::1]:3000 for IPv6 localhost)");
+            let ipv6_server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let (v4, v6) = tokio::join!(ipv4_server, ipv6_server);
+            if let Ok(Err(error)) = v4 {
+                eprintln!("IPv4 server error: {error}");
+            }
+            if let Ok(Err(error)) = v6 {
+                eprintln!("IPv6 server error: {error}");
+            }
+        }
+        None => {
+            if let Ok(Err(error)) = ipv4_server.await {
+                eprintln!("server error: {error}");
+            }
+        }
+    }
 }

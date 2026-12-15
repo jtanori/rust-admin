@@ -7,17 +7,24 @@ cd examples/crm-demo
 trunk build --release
 ```
 
-The workspace release profile is tuned for size:
+The workspace release profile is tuned for a fast build of an optimized binary:
 
 ```toml
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
 ```
 
-Trunk runs `wasm-opt` (via `wasm-bindgen` + binaryen) when available. Useful extra
-flags:
+`Trunk.toml` sets `release = true`, so `trunk serve` uses the same profile. For a
+smaller shipping bundle, add thin LTO and a single codegen unit (build time grows
+from a few minutes to roughly half an hour):
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  trunk build --release
+```
+
+Trunk runs `wasm-opt` (via `wasm-bindgen` + binaryen) when available. Other
+useful knobs:
 
 ```bash
 # smaller, slightly slower

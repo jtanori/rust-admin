@@ -12,13 +12,16 @@ fi
 
 TRUNK_BIN="$(command -v trunk || echo "$HOME/.cargo/bin/trunk")"
 
-echo "▶ starting crm-server on :3000"
-cargo run -p crm-server &
+echo "▶ starting crm-server on :3000 (release build: the first run compiles for a few minutes)"
+cargo run --release -p crm-server &
 SERVER_PID=$!
 
 cleanup() {
   echo
   echo "■ stopping crm-server"
+  # cargo spawns the server binary as a child; stop the child first so the
+  # port is released even if cargo itself ignores the signal.
+  pkill -P "$SERVER_PID" 2>/dev/null || true
   kill "$SERVER_PID" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM

@@ -15,6 +15,7 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
     selection: SelectionController,
     on_edit_row: Callback<T>,
     expanded: RwSignal<HashSet<RecordId>>,
+    loading: Signal<bool>,
     viewport_height: f64,
     row_height: f64,
     overscan: usize,
@@ -111,12 +112,21 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
                             let start = window.start_index.min(all.len());
                             let end = window.end_index.min(all.len());
                             let slice = all[start..end].to_vec();
+                            let is_loading = loading.get();
 
                             if slice.is_empty() {
                                 return view! {
                                     <tr>
                                         <td colspan=col_span class="p-10 text-center text-zinc-400">
-                                            "No tree nodes found."
+                                            {if is_loading {
+                                                view! {
+                                                    <span class="animate-pulse text-indigo-500 dark:text-indigo-400">
+                                                        "Loading records from the data provider…"
+                                                    </span>
+                                                }.into_any()
+                                            } else {
+                                                view! { <span>"No tree nodes found."</span> }.into_any()
+                                            }}
                                         </td>
                                     </tr>
                                 }.into_any();

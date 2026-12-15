@@ -28,6 +28,7 @@ pub fn virtual_data_grid<T: AdminResource>(
     on_sort_change: Callback<Option<Sort>>,
     on_edit_row: Callback<T>,
     can_edit: Signal<bool>,
+    loading: Signal<bool>,
     role: Signal<Role>,
     selection: SelectionController,
     on_cell_commit: Callback<(RecordId, String, String)>,
@@ -119,12 +120,22 @@ pub fn virtual_data_grid<T: AdminResource>(
                                     </button>
                                 </span>
                             }.into_any()
+                        } else if loading.get() {
+                            view! {
+                                <span class="animate-pulse text-sky-400">"Loading records…"</span>
+                            }.into_any()
                         } else {
                             view! { <span class="text-zinc-500">"60 FPS virtualized engine"</span> }.into_any()
                         }
                     }}
                 </div>
             </div>
+
+            {move || {
+                loading
+                    .get()
+                    .then(|| view! { <div class="h-0.5 w-full animate-pulse bg-indigo-500"></div> })
+            }}
 
             <div
                 class="relative w-full overflow-y-auto"
@@ -221,13 +232,23 @@ pub fn virtual_data_grid<T: AdminResource>(
                             let cols = T::columns();
                             let current_role = role.get();
                             let editable = can_edit.get();
+                            let is_loading = loading.get();
 
                             data.with(|rows| {
                                 if rows.is_empty() {
                                     return view! {
                                         <tr>
                                             <td colspan=col_span class="p-12 text-center text-zinc-400">
-                                                "No matching records found."
+                                                {if is_loading {
+                                                    view! {
+                                                        <span class="inline-flex animate-pulse items-center gap-2 text-indigo-500 dark:text-indigo-400">
+                                                            <span class="inline-block h-2 w-2 rounded-full bg-indigo-500"></span>
+                                                            "Loading records from the data provider…"
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! { <span>"No matching records found."</span> }.into_any()
+                                                }}
                                             </td>
                                         </tr>
                                     }.into_any();

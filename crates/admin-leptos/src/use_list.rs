@@ -16,6 +16,7 @@ pub struct ListController<T: 'static> {
     pub set_data: WriteSignal<Vec<T>>,
     pub total: ReadSignal<u64>,
     pub loading: ReadSignal<bool>,
+    pub error: ReadSignal<Option<String>>,
     pub is_revalidating: ReadSignal<bool>,
     pub search: ReadSignal<String>,
     pub set_search: WriteSignal<String>,
@@ -36,6 +37,7 @@ where
     let (data, set_data) = signal(Vec::<T>::new());
     let (total, set_total) = signal(0u64);
     let (loading, set_loading) = signal(true);
+    let (error, set_error) = signal(Option::<String>::None);
     let (is_revalidating, set_is_revalidating) = signal(false);
     let (search, set_search) = signal(String::new());
     let (sort, set_sort) = signal(Option::<Sort>::None);
@@ -61,6 +63,7 @@ where
             };
 
             let key = QueryKey::new(resource, &params);
+            set_error.set(None);
 
             if let Some(cached) = query_client.get_cached_list::<T>(&key) {
                 set_data.set(cached.data);
@@ -71,10 +74,15 @@ where
                 set_loading.set(true);
             }
 
-            if let Ok(result) = provider.get_list::<T>(resource, params).await {
-                query_client.set_cached_list(key, &result.data, result.total);
-                set_total.set(result.total);
-                set_data.set(result.data);
+            match provider.get_list::<T>(resource, params).await {
+                Ok(result) => {
+                    query_client.set_cached_list(key, &result.data, result.total);
+                    set_total.set(result.total);
+                    set_data.set(result.data);
+                }
+                Err(error) => {
+                    set_error.set(Some(error.to_string()));
+                }
             }
 
             set_loading.set(false);
@@ -107,6 +115,7 @@ where
         set_data,
         total,
         loading,
+        error,
         is_revalidating,
         search,
         set_search,

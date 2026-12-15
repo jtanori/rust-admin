@@ -106,11 +106,11 @@ clap = { version = "4.5", features = ["derive", "cargo"] }
 heck = "0.5"
 colored = "2.1"
 
+# Optimized, fast-to-build release profile. It backs `trunk serve` (see
+# examples/crm-demo/Trunk.toml) and `scripts/dev.sh`, where the demo parses
+# 100k-row JSON payloads in WASM and a debug build takes ~60s to show rows.
+# For shipping builds, trade build time for a smaller bundle:
+#   CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+#     trunk build --release
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
-
-[profile.wasm-release]
-inherits = "release"
-opt-level = "s"

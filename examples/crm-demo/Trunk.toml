@@ -1,10 +1,12 @@
 [build]
 target = "index.html"
 dist = "dist"
-release = false
+# Serve optimized builds: the demo parses 100k-row payloads in WASM, and a
+# debug build takes the better part of a minute to render the first rows.
+release = true
 
 [serve]
-address = "127.0.0.1"
+addresses = ["127.0.0.1"]
 port = 8080
 
 [[hooks]]

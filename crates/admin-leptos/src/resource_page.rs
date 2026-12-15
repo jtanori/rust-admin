@@ -62,6 +62,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let set_sort = controller.set_sort;
     let set_search = controller.set_search;
     let is_revalidating = controller.is_revalidating;
+    let loading = controller.loading;
+    let list_error = controller.error;
     let refetch = controller.refetch;
 
     let provider = StoredValue::new(expect_context::<SharedProvider>());
@@ -593,7 +595,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             {T::RESOURCE_LABEL}
                         </h2>
                         {move || {
-                            if is_revalidating.get() {
+                            if loading.get() {
+                                view! {
+                                    <span class="animate-pulse rounded-full border border-indigo-500/20 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] text-indigo-500 dark:text-indigo-300">
+                                        "↻ Loading…"
+                                    </span>
+                                }.into_any()
+                            } else if is_revalidating.get() {
                                 view! {
                                     <span class="animate-pulse rounded-full border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-500">
                                         "↻ SWR revalidating"
@@ -618,7 +626,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         <Input
                             id="resource-filter".to_string()
                             placeholder=format!(
-                                "Filter {}… (status:Active amount:>5000)",
+                                "Filter {}… (e.g. status:Active)",
                                 T::RESOURCE_LABEL.to_lowercase()
                             )
                             value=Signal::derive(move || query_text.get())
@@ -673,14 +681,31 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 on_delete_view=on_delete_view
             />
 
+            {move || {
+                list_error.get().map(|message| {
+                    view! {
+                        <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-600 dark:text-rose-400">
+                            <strong>"Could not load records: "</strong>
+                            {message}
+                        </div>
+                    }
+                })
+            }}
+
             <div class="flex items-center justify-between text-xs text-zinc-500">
                 <span>
-                    {move || format!(
-                        "{} of {} rows • {} selected",
-                        filtered_count.get(),
-                        total.get(),
-                        selection.count(),
-                    )}
+                    {move || {
+                        if loading.get() {
+                            "Loading rows…".to_string()
+                        } else {
+                            format!(
+                                "{} of {} rows • {} selected",
+                                filtered_count.get(),
+                                total.get(),
+                                selection.count(),
+                            )
+                        }
+                    }}
                 </span>
                 <div class="flex items-center gap-2">
                     <Button
@@ -746,6 +771,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             selection,
                             Callback::new(move |record: T| editing.set(Some(record))),
                             expanded,
+                            Signal::derive(move || loading.get()),
                             520.0,
                             44.0,
                             6,
@@ -761,6 +787,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             Callback::new(move |next_sort| set_sort.set(next_sort)),
                             Callback::new(move |record: T| editing.set(Some(record))),
                             can_edit,
+                            Signal::derive(move || loading.get()),
                             role,
                             selection,
                             Callback::new(move |(id, field, value)| {

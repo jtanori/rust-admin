@@ -43,8 +43,9 @@ cargo install --locked trunk          # or grab a prebuilt binary
 # 1. assets
 cd examples/crm-demo && npm install && cd ../..
 
-# 2. backend (:3000) — 160k seeded rows + SSE
-cargo run -p crm-server
+# 2. backend (:3000) — 160k seeded rows + SSE (release: the debug build is
+#    ~30x slower to serialize 100k rows)
+cargo run --release -p crm-server
 
 # 3. frontend (:8080), in a second terminal
 cd examples/crm-demo && trunk serve --open
