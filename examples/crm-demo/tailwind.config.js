@@ -13,6 +13,20 @@ module.exports = {
   ],
   theme: {
     extend: {
+      colors: {
+        // Semantic tokens — see the :root / .dark blocks in input.css.
+        surface: "rgb(var(--ra-surface) / <alpha-value>)",
+        panel: "rgb(var(--ra-panel) / <alpha-value>)",
+        line: "rgb(var(--ra-line) / <alpha-value>)",
+        ink: "rgb(var(--ra-ink) / <alpha-value>)",
+        subtle: "rgb(var(--ra-subtle) / <alpha-value>)",
+        positive: "rgb(var(--ra-positive) / <alpha-value>)",
+        warning: "rgb(var(--ra-warning) / <alpha-value>)",
+        danger: "rgb(var(--ra-danger) / <alpha-value>)",
+        accent: "var(--ra-accent)",
+        "accent-hover": "var(--ra-accent-hover)",
+        "accent-fg": "var(--ra-accent-fg)",
+      },
       fontFamily: {
         sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"],
         mono: ["JetBrains Mono", "ui-monospace", "monospace"],

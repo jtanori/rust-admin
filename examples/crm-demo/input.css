@@ -2,6 +2,45 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * Semantic design tokens (issue #3).
+ *
+ * The `--ra-accent*` / `--ra-radius` / `--ra-font-scale` variables are written
+ * at runtime by `admin_ui::theme::apply_theme` from `admin_core::theme::Theme`
+ * (driven by WorkspacePreferences). The surface tokens below are RGB channels
+ * so Tailwind can apply opacity modifiers (`bg-line/40`, `border-positive/30`).
+ * Components style with the semantic classes (`bg-panel`, `text-ink`,
+ * `border-line`, `text-subtle`, `bg-accent`, `text-positive`, `text-warning`,
+ * `text-danger`) instead of literal `zinc-*` utilities.
+ */
+:root {
+  --ra-accent: #4f46e5;
+  --ra-accent-hover: #4338ca;
+  --ra-accent-fg: #ffffff;
+  --ra-radius: 8px;
+  --ra-font-scale: 100%;
+
+  --ra-surface: 250 250 250;
+  --ra-panel: 255 255 255;
+  --ra-line: 228 228 231;
+  --ra-ink: 24 24 27;
+  --ra-subtle: 113 113 122;
+  --ra-positive: 5 150 105;
+  --ra-warning: 180 83 9;
+  --ra-danger: 225 29 72;
+}
+
+.dark {
+  --ra-surface: 9 9 11;
+  --ra-panel: 24 24 27;
+  --ra-line: 39 39 42;
+  --ra-ink: 250 250 250;
+  --ra-subtle: 161 161 170;
+  --ra-positive: 52 211 153;
+  --ra-warning: 251 191 36;
+  --ra-danger: 251 113 133;
+}
+
 @layer base {
   html {
     font-family:
@@ -11,6 +50,7 @@
       -apple-system,
       "Segoe UI",
       sans-serif;
+    font-size: var(--ra-font-scale);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }

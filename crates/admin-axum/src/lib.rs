@@ -55,7 +55,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tokio::sync::{broadcast, Mutex, RwLockReadGuard};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use admin_core::{DeltaKind, EntityDelta};
 
@@ -85,6 +85,64 @@ impl LiveHub {
 pub fn live_hub() -> &'static LiveHub {
     static HUB: OnceLock<LiveHub> = OnceLock::new();
     HUB.get_or_init(|| LiveHub::new(2_048))
+}
+
+/// CORS layer for session mode behind a split origin (e.g. the CRM demo on
+/// `http://127.0.0.1:8080` calling the API on `http://127.0.0.1:3000`).
+///
+/// Only the listed origins get an `Access-Control-Allow-Origin` echo; the
+/// layer allows credentials (required for the `HttpOnly` session cookie),
+/// the methods the admin UI uses, and the `content-type` / `x-admin-role` /
+/// `x-simulate-error` request headers. Unlike `CorsLayer::very_permissive`
+/// this never reflects arbitrary origins, so a deployed session-mode server
+/// stays protected from cross-site requests.
+///
+/// ```
+/// use admin_axum::{session_cors, AdminAxumRouter};
+///
+/// let app = AdminAxumRouter::new()
+///     .secure_auth("a-32-byte-secret-for-tests-0123456")
+///     .with_cors(session_cors(["http://127.0.0.1:8080"]))
+///     .into_router();
+/// # let _ = app;
+/// ```
+pub fn session_cors<I, S>(origins: I) -> CorsLayer
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    use axum::http::{header, HeaderValue, Method};
+
+    let allowed: Vec<HeaderValue> = origins
+        .into_iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.as_ref().trim()).ok())
+        .collect();
+
+    let mut layer = CorsLayer::new()
+        .allow_credentials(true)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::COOKIE,
+            header::AUTHORIZATION,
+            axum::http::HeaderName::from_static("x-admin-role"),
+            axum::http::HeaderName::from_static("x-simulate-error"),
+        ]);
+
+    layer = if allowed.is_empty() {
+        layer
+    } else {
+        layer.allow_origin(AllowOrigin::list(allowed))
+    };
+    layer
 }
 
 fn chaos_requested(headers: &HeaderMap) -> bool {
@@ -539,7 +597,7 @@ impl AdminAxumRouter {
         let signer = SessionSigner::new(secret, admin_auth::DEFAULT_TTL_SECS)
             .unwrap_or_else(|error| panic!("invalid session secret for secure_auth: {error}"));
         let service = AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
-        self.auth = auth::AuthGuard::session(service.clone());
+        self.auth.switch_to_session(service.clone());
         self.auth_service = Some(service);
         self
     }
@@ -553,13 +611,13 @@ impl AdminAxumRouter {
 
     /// Uses an existing [`AuthService`] (e.g. one backed by a shared user store).
     pub fn with_auth_service(mut self, service: AuthService) -> Self {
-        self.auth = auth::AuthGuard::session(service.clone());
+        self.auth.switch_to_session(service.clone());
         self.auth_service = Some(service);
         self
     }
 
     pub fn auth_mode(&self) -> AuthMode {
-        self.auth.mode
+        self.auth.mode()
     }
 
     /// Mounts `/api/{RESOURCE_NAME}` for `T` over the in-memory store.
@@ -881,6 +939,65 @@ mod tests {
                 status: "Active".into(),
             }])
             .into_router()
+    }
+
+    #[tokio::test]
+    async fn register_before_secure_auth_still_enforces_session_mode() {
+        // Builder order must not matter: a resource registered before
+        // `.secure_auth(..)` shares the guard's state, so it enforces the
+        // session exactly like the control-plane routes do.
+        let app = AdminAxumRouter::new()
+            .register_resource(vec![Widget {
+                id: 1,
+                name: "Alpha".into(),
+                status: "Active".into(),
+            }])
+            .secure_auth("a-32-byte-secret-for-tests-0123456")
+            .into_router();
+
+        let anonymous = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let cookie = bootstrap_admin(&app).await;
+        let with_cookie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_cookie.status(), StatusCode::OK);
+
+        // The role header cannot smuggle a write past the session.
+        let sneaky = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/widgets")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 9, "name": "Sneaky", "status": "Active" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sneaky.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn cookie_from(response: &axum::response::Response) -> String {
@@ -1239,6 +1356,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_cors_only_reflects_listed_origins_with_credentials() {
+        let app = AdminAxumRouter::new()
+            .secure_auth("a-32-byte-secret-for-tests-0123456")
+            .with_cors(session_cors(["http://127.0.0.1:8080"]))
+            .into_router();
+
+        let allowed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "http://127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            allowed
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+
+        let untrusted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(untrusted
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        // Preflight for a credentialed JSON mutation: the origin, the method
+        // and the content-type header must all be allowed for the browser to
+        // send the session cookie.
+        let preflight = app
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/_admin/connections")
+                    .header("origin", "http://127.0.0.1:8080")
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+        assert!(preflight
+            .headers()
+            .get("access-control-allow-methods")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|methods| methods.contains("POST")));
+        assert!(preflight
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|value| value.to_str().ok())
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn session_cors_with_no_origins_allows_nothing_cross_origin() {
+        let app = AdminAxumRouter::new()
+            .secure_auth("a-32-byte-secret-for-tests-0123456")
+            .with_cors(session_cors(Vec::<String>::new()))
+            .into_router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "http://127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn seed_works_in_memory_and_rejects_active_sqlite() {
         let app = AdminAxumRouter::new()
             .register_resource(vec![
@@ -1361,8 +1591,28 @@ mod tests {
             .and_then(|profile| profile["id"].as_str());
         assert_eq!(active_id, Some(conn_id.as_str()));
 
-        // A failed activation from SQLite rolls back to in-memory and resets
-        // the active profile flag to the in-memory profile.
+        // A live write into the active SQLite backend must survive a failed
+        // activation of another connection: rollback restores the exact prior
+        // backend instance instead of rebuilding a fresh in-memory store.
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/widgets")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 4, "name": "Delta", "status": "Active" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        // A failed activation from SQLite restores the prior SQLite backend
+        // and re-activates the profile that was active before the attempt.
         let bad_uri = format!("sqlite://{}", std::env::temp_dir().display());
         let bad_payload = serde_json::json!({
             "name": "Broken SQLite",
@@ -1401,6 +1651,26 @@ mod tests {
             .unwrap();
         assert_eq!(bad_act.status(), StatusCode::BAD_REQUEST);
 
+        // The SQLite backend is still live: the row created before the failed
+        // switch is there, and reads still come from SQLite (not a reset).
+        let list_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list_after_json = body_json(list_after).await;
+        assert_eq!(list_after_json["total"], 4);
+        assert!(list_after_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "Delta"));
+
         let after = app
             .oneshot(
                 Request::builder()
@@ -1416,8 +1686,19 @@ mod tests {
             .unwrap()
             .iter()
             .find(|profile| profile["is_active"] == true)
-            .and_then(|profile| profile["driver"].as_str());
-        assert_eq!(rolled_back, Some("InMemory"));
+            .and_then(|profile| profile["id"].as_str());
+        assert_eq!(
+            rolled_back,
+            Some(conn_id.as_str()),
+            "the previously active SQLite profile stays active after a failed switch"
+        );
+        let failed = after_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["id"] == bad_id.as_str())
+            .unwrap();
+        assert!(failed["status"]["Error"].is_string());
     }
 
     #[tokio::test]

@@ -84,8 +84,8 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
-            // Refresh on failure too so a server rollback to the in-memory
-            // backend immediately updates the active profile and seed gate.
+            // Refresh on failure too so the server's restored backend and
+            // active-profile flag are reflected immediately.
             let _ = refresh_for(&client, status, status_gen).await;
             busy.set(false);
         });
@@ -244,15 +244,15 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RefreshGeneration(u64);
+pub(crate) struct RefreshGeneration(u64);
 
 impl RefreshGeneration {
-    fn advance(&mut self) -> u64 {
+    pub(crate) fn advance(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(1);
         self.0
     }
 
-    fn is_current(self, ticket: u64) -> bool {
+    pub(crate) fn is_current(self, ticket: u64) -> bool {
         self.0 == ticket
     }
 }
@@ -260,7 +260,7 @@ impl RefreshGeneration {
 /// Fetches `/api/_admin/setup` and writes `status` only if no newer refresh
 /// started while the request was in flight. Returns `Some(error)` only when the
 /// request failed while still being the latest generation.
-async fn refresh_for(
+pub(crate) async fn refresh_for(
     client: &AdminClient,
     status: RwSignal<Option<SetupStatus>>,
     status_gen: RwSignal<RefreshGeneration>,
@@ -286,7 +286,7 @@ async fn refresh_for(
     }
 }
 
-fn admin_gate_message(status: Option<&SetupStatus>, action: &str) -> Option<String> {
+pub(crate) fn admin_gate_message(status: Option<&SetupStatus>, action: &str) -> Option<String> {
     let status = status?;
     if status.mode != "session" {
         return None;
@@ -330,7 +330,7 @@ fn connection_step(
         <div class="space-y-3">
             <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"2. Database connection"</h2>
             <p class="text-zinc-500">
-                "\"Test\" opens a pool and runs a real query. \"Activate\" swaps the live backend used by every CRUD handler; a failed switch rolls back to memory."
+                "\"Test\" opens a pool and runs a real query. \"Activate\" swaps the live backend used by every CRUD handler; a failed switch restores each resource's previous backend."
             </p>
             {gate.map(|reason| view! {
                 <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
