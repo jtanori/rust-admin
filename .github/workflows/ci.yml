@@ -23,38 +23,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Formatting
-        run: |
-          out=$(cargo fmt --all --check 2>&1) || {
-            echo "$out"
-            files=$(printf '%s' "$out" | grep '^Diff in ' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=fmt-files::$files"
-            msg=$(printf '%s' "$out" | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=fmt::$msg"
-          }
+        run: cargo fmt --all --check
 
       - name: Clippy
-        run: |
-          out=$(CARGO_TERM_COLOR=never cargo clippy --workspace --all-targets -- -D warnings 2>&1) || {
-            echo "$out"
-            msg=$(printf '%s' "$out" | grep -E '^(error|warning| *-->)' | head -n 30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=clippy::$msg"
-          }
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: |
-          out=$(CARGO_TERM_COLOR=never cargo test --workspace 2>&1) || {
-            echo "$out"
-            msg=$(printf '%s' "$out" | grep -E '^(error|test .* FAILED|thread .* panicked| *left:| *right:| *-->)' | head -n 30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=test::$msg"
-          }
+        run: cargo test --workspace
 
       - name: WASM type-check
-        run: |
-          out=$(CARGO_TERM_COLOR=never cargo check --target wasm32-unknown-unknown -p crm-demo 2>&1) || {
-            echo "$out"
-            msg=$(printf '%s' "$out" | grep -E '^(error| *-->| *\|| *= )' | head -n 30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=wasm::$msg"
-          }
+        run: cargo check --target wasm32-unknown-unknown -p crm-demo
 
   wasm:
     name: trunk build
@@ -85,10 +63,4 @@ jobs:
 
       - name: Build
         working-directory: examples/crm-demo
-        run: |
-          out=$(CARGO_TERM_COLOR=never trunk build --release 2>&1) || {
-            echo "$out"
-            msg=$(printf '%s' "$out" | tail -n 35 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=trunk::$msg"
-            exit 1
-          }
+        run: trunk build --release
