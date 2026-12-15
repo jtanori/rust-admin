@@ -6,6 +6,13 @@
 use admin_core::{AdminResource, BatchDeleteRequest, BatchUpdateRequest, RestListQuery, SortOrder};
 use sqlx::QueryBuilder;
 
+pub mod translate;
+
+pub use translate::{
+    firestore_structured_query, mongo_field_predicate, mongo_filter, mongo_find_command,
+    regex_escape,
+};
+
 
 /// Returns the static column key if `candidate` is a real column on `T`.
 pub fn validate_column_identifier<T: AdminResource>(candidate: &str) -> Option<&'static str> {
