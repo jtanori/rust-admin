@@ -96,6 +96,11 @@ pub fn virtual_data_grid<T: AdminResource>(
     let columns = T::columns();
     let col_span = columns.len() + 3;
     let detail_span = col_span - 1;
+    // Reserve the estimated body height on the mounted detail so a short
+    // state (empty sub-table, few visible fields) occupies exactly the
+    // space the virtualizer reserved — otherwise rows jump when the detail
+    // leaves the window and its spacer replaces the shorter content.
+    let detail_body_min_height = detail_row_height::<T>(&detail_renderer) - DETAIL_SHELL_PX;
     // Which row is expanded inline. One at a time keeps the window height
     // predictable for the virtualizer.
     let expanded = RwSignal::new(Option::<RecordId>::None);
@@ -611,7 +616,14 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                                     <span>"·"</span>
                                                                     <span>{T::RESOURCE_LABEL}</span>
                                                                 </div>
-                                                                {body}
+                                                                <div
+                                                                    style=(
+                                                                        "min-height",
+                                                                        format!("{detail_body_min_height}px"),
+                                                                    )
+                                                                >
+                                                                    {body}
+                                                                </div>
                                                             </td>
                                                         </tr>
                                                     }

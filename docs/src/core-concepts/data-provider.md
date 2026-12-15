@@ -58,7 +58,9 @@ callbacks require it — only the futures are local.
 ### Master-detail: `get_many_reference`
 
 `get_many_reference_raw` fetches the children of one parent row — every order
-whose `customer_name` equals a customer, say. Its default implementation folds
+whose `customer_id` equals a customer's id, say (link through a stable id, not
+an editable display name: renaming a customer must not orphan its orders).
+Its default implementation folds
 the predicate into `QueryFilter.fields` and delegates to `get_list_raw`, so
 **filtering runs before pagination**: `total` is the true number of matching
 children, never one page post-filtered on the client. On the wire the pair is
@@ -75,8 +77,8 @@ exactly and can never over-match another parent's children.
 let page = provider
     .get_many_reference::<Order>(
         "orders",
-        "customer_name",
-        &RecordId::String(customer.name.clone()),
+        "customer_id",
+        &RecordId::String(customer.id.to_string()),
         GetListParams::new(1, 25),
     )
     .await?;

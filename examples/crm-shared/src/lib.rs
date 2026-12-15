@@ -93,6 +93,13 @@ pub struct Order {
     #[admin(label = "Customer", required, sortable, searchable)]
     pub customer_name: String,
 
+    /// Stable foreign key to `Customer::id`. The reference sub-table links
+    /// through this — `customer_name` is a denormalized display value that
+    /// goes stale when a customer is renamed.
+    #[admin(label = "Customer ID", readonly, sortable)]
+    #[serde(default)]
+    pub customer_id: u64,
+
     #[admin(label = "Total Amount", required, sortable)]
     pub total_amount: String,
 
@@ -189,6 +196,8 @@ pub fn seed_orders(count: u64) -> Vec<Order> {
         .map(|index| Order {
             id: 500_000 + index,
             customer_name: format!("Customer {:06}", (index % 1_000) + 1),
+            // Same cycle as `customer_name`: `Customer 00000N` has id N.
+            customer_id: (index % 1_000) + 1,
             total_amount: format!("${}.00", (index % 20 + 1) * 250),
             status: STATUSES[(index as usize) % STATUSES.len()].to_string(),
             placed_on: order_date(index),
@@ -772,5 +781,24 @@ mod tests {
         .expect("empty reference page");
         assert_eq!(none.total, 0);
         assert!(none.data.is_empty());
+    }
+
+    #[test]
+    fn get_many_reference_links_by_stable_customer_id() {
+        use admin_core::{DataProviderExt, GetListParams, RecordId};
+
+        let provider = MemoryDataProvider::demo_light();
+        // `customer_id` is the stable FK the demo's reference field uses;
+        // customer 1 owns the same five orders as `Customer 000001`.
+        let page = futures::executor::block_on(provider.get_many_reference::<Order>(
+            "orders",
+            "customer_id",
+            &RecordId::String("1".into()),
+            GetListParams::new(1, 10),
+        ))
+        .expect("reference page");
+
+        assert_eq!(page.total, 5);
+        assert!(page.data.iter().all(|order| order.customer_id == 1));
     }
 }

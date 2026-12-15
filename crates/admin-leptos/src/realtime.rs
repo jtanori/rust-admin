@@ -202,6 +202,10 @@ pub struct LiveFeed {
     pub latest: RwSignal<Option<admin_core::EntityDelta>>,
     pub seq: RwSignal<u64>,
     pub connected: RwSignal<bool>,
+    /// Counts `Lagged` frames — moments where the stream dropped deltas that
+    /// are never replayed. Subscribers that cache data (query cache,
+    /// reference sub-tables) must resync when this changes.
+    pub lagged: RwSignal<u64>,
     control: StoredValue<FeedControl>,
 }
 
@@ -217,6 +221,7 @@ impl LiveFeed {
             latest: RwSignal::new(None),
             seq: RwSignal::new(0),
             connected: RwSignal::new(false),
+            lagged: RwSignal::new(0),
             control: StoredValue::new(FeedControl::default()),
         }
     }
@@ -239,6 +244,7 @@ impl LiveFeed {
         let latest = self.latest;
         let seq = self.seq;
         let connected = self.connected;
+        let lagged = self.lagged;
 
         leptos::task::spawn_local(async move {
             if !control.is_current(ticket) {
@@ -266,6 +272,18 @@ impl LiveFeed {
                         if let Ok(delta) = serde_json::from_str::<admin_core::EntityDelta>(&raw) {
                             if latest.try_set(Some(delta)).is_none() {
                                 seq.update(|tick| *tick += 1);
+                            }
+                        } else {
+                            // `{"type":"Lagged","skipped":N}`: deltas were
+                            // dropped and will never arrive — bump the lag
+                            // counter so subscribers resync from scratch.
+                            let is_lagged = serde_json::from_str::<serde_json::Value>(&raw)
+                                .map(|value| {
+                                    value.get("type").and_then(Value::as_str) == Some("Lagged")
+                                })
+                                .unwrap_or(false);
+                            if is_lagged {
+                                lagged.update(|count| *count += 1);
                             }
                         }
                     }

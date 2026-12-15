@@ -310,8 +310,8 @@ where
 }
 
 /// The customer → orders child sub-table mounted under an expanded Customer
-/// row: matches `Order::customer_name` against the customer's name through
-/// `get_many_reference`.
+/// row: matches `Order::customer_id` against the customer's stable id through
+/// `get_many_reference` — a rename cannot break the link.
 pub fn customer_orders_detail(customer: Customer) -> AnyView {
-    reference_many_field::<Order>("orders", "customer_name", customer.name.clone(), 8)
+    reference_many_field::<Order>("orders", "customer_id", customer.id.to_string(), 8)
 }

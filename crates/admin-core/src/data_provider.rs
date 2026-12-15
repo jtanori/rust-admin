@@ -116,6 +116,12 @@ pub trait DataProvider: 'static {
         target_id: &RecordId,
         params: GetListParams,
     ) -> Result<GetListResult<serde_json::Value>, DataError> {
+        // An empty reference id must match nothing: field projections fold
+        // null foreign keys to "", so filtering on "" would return rows
+        // whose FK is null (e.g. root categories) as if they were children.
+        if matches!(target_id, RecordId::String(id) if id.is_empty()) {
+            return Ok(GetListResult::new(Vec::new(), 0));
+        }
         let mut params = params;
         let literal = target_id.to_string().replace('\\', "\\\\");
         params.filter.fields.insert(
@@ -606,5 +612,22 @@ mod tests {
         assert_eq!(page.data[0].customer_name, "Acme");
         // The mock reports the number of injected filters as its "total".
         assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn get_many_reference_raw_with_empty_id_matches_nothing() {
+        let provider = provider(Vec::new());
+        let result = block_on_ready(provider.get_many_reference_raw(
+            "categories",
+            "parent_id",
+            &RecordId::String(String::new()),
+            GetListParams::new(1, 10),
+        ));
+        let page = result.expect("empty reference is a valid empty page");
+        assert_eq!(page.total, 0);
+        assert!(page.data.is_empty());
+        // No query is issued at all: a null foreign key projects to "" and
+        // would otherwise be returned as a "child".
+        assert!(provider.seen.lock().unwrap().is_empty());
     }
 }
