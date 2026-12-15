@@ -43,9 +43,9 @@ Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolc
 | `cargo fmt --all --check` | ✅ real rustfmt (also syntax-checks every `.rs`) |
 | Dep-free Cargo project: `cargo new/build/test/clippy`, `rustc file.rs` | ✅ native and `--target wasm32-unknown-unknown` |
 | `cargo metadata --no-deps --offline` | ✅ |
-| `cargo check/test/clippy --workspace` | ⚠️ works **only if** the repo has a `sandbox-vendor` branch (see below). Otherwise ❌: `Cargo.lock` needs 336 crates from crates.io → `SSL connect error`. |
-| `trunk build` / `trunk serve` | ⚠️ works only with the `sandbox-vendor` branch (`bin.tar.gz` supplies `trunk`, `wasm-bindgen`, `wasm-bindgen-test-runner`, `mdbook`, `cargo-nextest`; the `sandbox-vendor` workflow on `main` publishes it); otherwise ❌ — trunk is not installable (crates.io + GitHub releases blocked) |
-| `scripts/verify.sh` (the acceptance gate) | ❌/⚠️ cannot run end-to-end without vendored sources; CI (`.github/workflows/ci.yml`) runs it on `ubuntu-latest` |
+| `cargo check/test/clippy --workspace` | ✅ **once the bootstrap has fetched `origin/sandbox-vendor`** (it exists on `main`; see below) — run the bootstrap, then add `--offline`. Without the branch ❌: `Cargo.lock` needs 336 crates from crates.io → `SSL connect error`. |
+| `trunk build` / `trunk serve`, `mdbook build docs`, `cargo nextest` | ✅ with the branch (`bin.tar.gz` supplies `trunk` 0.22.2, `wasm-bindgen` 0.2.130, `wasm-bindgen-test-runner`, `mdbook` 0.5.4, `cargo-nextest` 0.9.152); otherwise ❌ — not installable here (crates.io + GitHub releases blocked) |
+| `scripts/verify.sh` (the acceptance gate) | ✅ **in-sandbox, offline**, after the bootstrap fetched `sandbox-vendor` (`CARGO_NET_OFFLINE=true ./scripts/verify.sh` — measured 4m14s cold). CI (`.github/workflows/ci.yml`) also runs it on `ubuntu-latest`. |
 
 ### Vendored crates and prebuilt tools (optional `sandbox-vendor` branch)
 
@@ -72,8 +72,11 @@ touches `Cargo.lock` / the scripts, or manual `workflow_dispatch`). The
 workflow installs the pinned tools with `taiki-e/install-action@v2`, runs the
 provisioner with `SKIP_IF_UNCHANGED=1`/`REQUIRE_BINS=1`, then re-installs the
 published branch in a simulated sandbox and runs `cargo check --workspace
---offline --locked`. If the branch is missing the bootstrap says so and nothing
-else changes. Note: vendoring is pinned to `Cargo.lock` — if you edit
+--offline --locked`. It **has run on `main`**: `sandbox-vendor` exists and
+serves `vendor.tar.gz` (49.6 MB, 319 crates), `bin.tar.gz` (39.2 MB, all five
+tools), `cargo-vendor-config.toml`, `sha256sum.txt` and `Cargo.lock.sha256`
+matching `main`'s lockfile. If the branch is missing the bootstrap says so and
+nothing else changes. Note: vendoring is pinned to `Cargo.lock` — if you edit
 dependencies, the pairing is invalid and you are back to needing CI (or a
 `workflow_dispatch` of `sandbox-vendor` once the change is on `main`). Full
 protocol and caveats: `docs/src/recipes/agent-sandbox-toolchain.md` §2.9.
@@ -96,4 +99,4 @@ for you; do the same if you install by hand.
 
 * The repo pins Rust **1.99.1** in `rust-toolchain.toml`; npm publishes **1.99.0**. The script auto-falls back. `cargo` here is a direct binary (no rustup shim), so it will not try to download the pinned version.
 * The install lives in `~/.rust-<version>` (override with `RUST_PREFIX=...`) — **outside the repo, so it is not persisted between sandbox sessions.** Re-run the bootstrap at the start of each session (~30 s, re-downloads ~250 MB); within a session it persists across tool calls.
-* Known baseline: `cargo fmt --all --check` currently reports 12 hunks in 6 files (`admin-core/{i18n,query_dsl,schema,theme}.rs`, `admin-ui/{lib,visual_filter}.rs`) — pre-existing on this branch, not caused by you.
+* Known baseline: `cargo fmt --all --check` is **clean** (0 hunks) on `main` at `3cdf25c`; `scripts/verify.sh` passes offline after the bootstrap. If fmt reports hunks, they came from your edit.

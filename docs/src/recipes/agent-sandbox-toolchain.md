@@ -32,17 +32,20 @@ rustc hello.rs && ./hello        # native binary
 cargo new demo && cargo build    # dependency-free Cargo project
 cargo clippy --workspace --all-targets   # lints only crates with no third-party deps
 
-# 3. If (and only if) the `sandbox-vendor` branch was provisioned (§2.9):
+# 3. Because `origin/sandbox-vendor` exists on main (published by CI, §2.9),
+#    the bootstrap above also vendored the crates and installed trunk/wasm-bindgen/
+#    mdbook/nextest — all of this now works offline in the sandbox:
 cargo check --workspace --offline
 cargo test  --workspace --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo check --target wasm32-unknown-unknown -p crm-demo --offline
-( cd examples/crm-demo && trunk build --release )   # trunk comes from bin.tar.gz
+CARGO_NET_OFFLINE=true ./scripts/verify.sh           # full gate, ~4 min cold
+( cd examples/crm-demo && npm ci && trunk build --release )   # npm ci: tailwind hook; trunk from bin.tar.gz
 mdbook build docs                                    # mdbook comes from bin.tar.gz
 
-# 4. What does NOT work without that branch — do not burn time on it:
-cargo check --workspace          # needs crates.io (336 locked crates) → TLS connect error
-trunk build / trunk serve        # trunk binary not installable here
+# 4. What still does NOT work — do not burn time on it:
+cargo check --workspace          # WITHOUT the branch (unreachable crates.io) → TLS connect error
+cargo install X                  # crates.io blocked; tools come from bin.tar.gz instead
 ```
 
 **Never install Rust with `rustup` or `apt` in this sandbox** — see [§3](#3-what-is-blocked-and-why).
@@ -374,7 +377,7 @@ cargo check --workspace --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test  --workspace --offline
 cargo check --target wasm32-unknown-unknown -p crm-demo --offline
-( cd examples/crm-demo && trunk build --release )      # needs trunk from bin.tar.gz
+( cd examples/crm-demo && npm ci && trunk build --release )      # trunk from bin.tar.gz; npm ci for the tailwind hook
 mdbook build docs                                       # needs mdbook from bin.tar.gz
 ```
 
@@ -382,10 +385,11 @@ mdbook build docs                                       # needs mdbook from bin.
 
 * **It only works once the branch has been provisioned.** Inside the sandbox
   `cargo vendor` cannot create it; the `sandbox-vendor` workflow on `main` (or
-  `scripts/provision_sandbox_vendor.sh` on any host with network) does. Until
-  the first successful run exists, `git ls-remote` shows no `sandbox-vendor`;
-  the bootstrap prints a clear note when it is missing and does not pretend to
-  succeed.
+  `scripts/provision_sandbox_vendor.sh` on any host with network) does. It has
+  run: `origin/sandbox-vendor` was created by the workflow run on `main` at
+  `3cdf25c` (2026-12-15) and serves the five files for the current lockfile.
+  (`git ls-remote origin sandbox-vendor` shows its commit; the bootstrap prints
+  a clear note when a branch is missing and does not pretend to succeed.)
 * **`bin.tar.gz` is executable code from a branch you choose to trust** — it is
   hash-checked against `sha256sum.txt`, but the hashes live in the same branch.
   Only point `VENDOR_REMOTE`/`VENDOR_BRANCH` at a repo you control.
@@ -432,12 +436,25 @@ extraction into `$PREFIX/bin` with exec bits (all five tools incl.
 (`.sandbox-bin-sha`), vendor-only branches, missing-branch notes, unsafe-path
 archive rejection, and `cargo build --offline` resolving both a registry crate
 (hand-built vendor dir with `.cargo-checksum.json`) and a git dependency from
-the shipped snippet. **Not** exercised: a real `cargo vendor` of this 336-crate
-lockfile, the `sandbox-vendor` workflow itself (first run is on `main`), and a
-real `trunk build` / `mdbook build` (need the provisioned branch + host
-artifacts).
+the shipped snippet.
+
+**Exercised for real on `main`** (after the `sandbox-vendor` workflow published
+the branch, `main` @ `3cdf25c`): CI ran `cargo vendor --locked` over the
+336-crate lockfile and the publish job's verify step passed; in a fresh sandbox
+the bootstrap fetched the branch (13 s), installed all five tools and then, all
+offline: `cargo check --workspace --locked`, `cargo check --target
+wasm32-unknown-unknown -p crm-demo`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test --workspace` (201 passed), `trunk build` in
+`examples/crm-demo` (2m21s), `mdbook build docs` (0.2 s) and
+`CARGO_NET_OFFLINE=true ./scripts/verify.sh` (4m14s, "all checks passed").
+`mdbook build` needed a one-line `docs/book.toml` fix (`edition = "2021"` moved
+from `[book]` to `[rust]`; mdbook 0.5.4 rejects it in `[book]`).
 
 ## 3. What is blocked, and why
+
+The failures below are what happens on a **bare sandbox** (no `sandbox-vendor`
+branch fetched). With the branch provisioned and the bootstrap run, the first
+three rows succeed offline — see §2.9.
 
 | Goal | Command | Failure | Cause |
 | :--- | :--- | :--- | :--- |
@@ -475,15 +492,15 @@ pulled it, fmt/clippy/test can run with `--offline`; the wasm check
 * `rustc` directly on any single file (`rustc file.rs`, `rustc --target wasm32-unknown-unknown --crate-type cdylib`).
 * `cargo metadata --no-deps --offline` — validates workspace/lockfile structure without resolving crates.
 
-### 3.3 Known baseline state
+### 3.3 Baseline state
 
-With a working rustfmt, `cargo fmt --all --check` on the current tree reports
-**12 formatting hunks in 6 files** (`admin-core`: `i18n.rs`, `query_dsl.rs`,
-`schema.rs`, `theme.rs`; `admin-ui`: `lib.rs`, `visual_filter.rs`). That is
-where the branch's `chore: work not finished` baseline stands — do not treat it
-as caused by your change. `cargo check`/`clippy`/`test` baseline is unknown
-because it cannot run here; rely on CI (`.github/workflows/ci.yml` runs on
-`ubuntu-latest` with full network).
+On `main` at `3cdf25c` (2026-12-15) `cargo fmt --all --check` is **clean** (0
+hunks) and `CARGO_NET_OFFLINE=true ./scripts/verify.sh` passes end-to-end after
+the bootstrap fetched `sandbox-vendor` (fmt → clippy `-D warnings` → test →
+wasm32 check). So any fmt/clippy/test failure you see is almost certainly yours.
+An earlier snapshot reported 12 fmt hunks in 6 files — that is historical. CI
+(`.github/workflows/ci.yml`) still runs the same gate on `ubuntu-latest` with
+full network.
 
 ## 4. Verify it yourself
 
@@ -517,13 +534,13 @@ the rest `200`); the remaining hosts exit 35 (TLS) or 52/000.
 | :--- | :--- |
 | Format or syntax-check Rust | `eval "$(./scripts/bootstrap_rust_npm.sh --env)"` then `cargo fmt --all --check` |
 | Prove a Rust snippet / algorithm compiles & runs | dependency-free `cargo new` project or bare `rustc`, native or `--target wasm32-unknown-unknown` |
-| Run `cargo check/test/clippy --workspace` | **only if** `origin/sandbox-vendor` exists (§2.9): run the bootstrap (it fetches it), then add `--offline`. Otherwise not possible — say so. |
+| Run `cargo check/test/clippy --workspace` | run the bootstrap (it fetches `origin/sandbox-vendor`, §2.9), then add `--offline`. If the branch is ever missing, not possible — say so. |
 | Optimize a `.wasm` | `npm pack @wasm-opt/linux-x64@2.0.1` → `chmod +x package/bin/wasm-opt` → `wasm-opt -Oz` |
 | Compile C / C++ (host or cross, incl. wasm) | `gcc`/`g++` are preinstalled; `pip install ziglang cmake ninja` → `python -m ziglang cc` / `zig c++`, CMake 4.5 + Ninja |
 | Use a Rust-written tool | `pip install ruff uv maturin ...` or `npm install esbuild @biomejs/biome @swc/core` |
 | Use a Rust crate as a dependency | only `path = "..."` or `git = "https://github.com/..."` **if the crate has zero registry deps**; crates.io resolution still fails |
-| Edit `Cargo.toml` deps | fine, but you cannot verify resolution locally (vendoring is pinned to `Cargo.lock`); note it in the PR and let CI run `cargo check` |
-| Run the workspace tests / clippy / trunk | **not possible before vendor provisioning** — state it explicitly, don't claim success |
+| Edit `Cargo.toml` deps | fine for deps already in the vendor dir, but a **new** crate cannot resolve offline (vendor is pinned to `Cargo.lock`); note it in the PR and let CI run `cargo check` |
+| Run the workspace tests / clippy / trunk | run the bootstrap first: branch artifacts make `verify.sh`, `trunk build` and `mdbook build` work offline (add `--offline`). Without the branch, state that it could not run. |
 | Install a CLI tool | only if it is on npm (registry) or PyPI; no `cargo install`, no `apt`, no GitHub release binaries |
 | Tailwind CSS | `cd examples/crm-demo && npm ci` works |
 
