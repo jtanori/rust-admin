@@ -72,6 +72,29 @@ live_feed.connect("http://127.0.0.1:3000/api".to_string());
 provide_context(live_feed);
 ```
 
+### Session mode
+
+When `AdminAxumRouter` runs in session mode, `/api/events/live-stream` returns
+`401` to unauthenticated requests. Browsers do not automatically retry
+`EventSource` after a `401` (it transitions to `CLOSED`), so calling
+`connect` once before sign-in leaves `connected == false` until you reopen it.
+
+Defer `connect` until a session exists, or call `live_feed.connect(...)` again
+after login or bootstrap succeeds — `connect` cancels and closes any prior
+stream before opening the new one, and `disconnect` closes it on sign-out:
+
+```rust
+let signed_in = Memo::new(move |_| auth.user.get().map(|user| user.id));
+Effect::new(move |_| match signed_in.get() {
+    Some(_) => live_feed.connect(api_base.clone()),
+    None => live_feed.disconnect(),
+});
+```
+
+Keying the `Memo` on the user id reconnects when switching accounts without
+churning on demo role toggles. Wiring `examples/crm-demo` to real session auth
+is tracked in issue #3.
+
 `LiveFeed` exposes `latest: RwSignal<Option<EntityDelta>>`, `seq: RwSignal<u64>` and
 `connected: RwSignal<bool>`. Each resource page subscribes with an effect:
 
@@ -146,7 +169,7 @@ lease; the optimistic layer rolls back on any non-2xx response.
 | Concern | Guidance |
 | :--- | :--- |
 | Multiple servers | replace the in-process `broadcast` with Redis pub/sub or NATS |
-| Reconnect | the browser reconnects automatically; on reconnect, refetch the visible page |
+| Reconnect | the browser reconnects automatically on transient errors (refetch the visible page); after a `401` in session mode, call `LiveFeed::connect` once signed in |
 | Throughput | batch updates emit at most 64 deltas per request in `admin-axum` |
 | Ordering | SSE is ordered per connection; `seq` is per-client, not global |
 

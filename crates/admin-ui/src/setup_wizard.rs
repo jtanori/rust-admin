@@ -28,6 +28,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
     let client = StoredValue::new(client);
     let step = RwSignal::new(0usize);
     let status = RwSignal::new(Option::<SetupStatus>::None);
+    let status_gen = RwSignal::new(RefreshGeneration::default());
     let busy = RwSignal::new(false);
     let message = RwSignal::new(Option::<(bool, String)>::None);
     let email = RwSignal::new(String::new());
@@ -38,9 +39,8 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
     let refresh = move || {
         let client = client.get_value();
         leptos::task::spawn_local(async move {
-            match client.setup_status().await {
-                Ok(next) => status.set(Some(next)),
-                Err(error) => message.set(Some((false, error.to_string()))),
+            if let Some(error) = refresh_for(&client, status, status_gen).await {
+                let _ = message.try_set(Some((false, error)));
             }
         });
     };
@@ -61,7 +61,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         ConnectionStatus::Error(error) => format!("failed: {error}"),
                     };
                     message.set(Some((true, format!("{}: {detail}", profile.name))));
-                    refresh_for(&client, status).await;
+                    let _ = refresh_for(&client, status, status_gen).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -81,10 +81,12 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         .map(|profile| profile.name.clone())
                         .unwrap_or_else(|| "none".to_string());
                     message.set(Some((true, format!("Live backend is now {active}"))));
-                    refresh_for(&client, status).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
+            // Refresh on failure too so a server rollback to the in-memory
+            // backend immediately updates the active profile and seed gate.
+            let _ = refresh_for(&client, status, status_gen).await;
             busy.set(false);
         });
     });
@@ -114,7 +116,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         ),
                     )));
                     password.set(String::new());
-                    refresh_for(&client, status).await;
+                    let _ = refresh_for(&client, status, status_gen).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -136,7 +138,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         .collect::<Vec<_>>()
                         .join(", ");
                     message.set(Some((true, format!("Seeded — {summary}"))));
-                    refresh_for(&client, status).await;
+                    let _ = refresh_for(&client, status, status_gen).await;
                 }
                 Err(error) => message.set(Some((false, error.to_string()))),
             }
@@ -241,11 +243,46 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
     }
 }
 
-async fn refresh_for(client: &AdminClient, status: RwSignal<Option<SetupStatus>>) {
-    // Best effort: the wizard already shows the action result; this keeps the
-    // displayed statuses, user count and row counts in sync with the server.
-    if let Ok(next) = client.setup_status().await {
-        status.set(Some(next));
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefreshGeneration(u64);
+
+impl RefreshGeneration {
+    fn advance(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+
+    fn is_current(self, ticket: u64) -> bool {
+        self.0 == ticket
+    }
+}
+
+/// Fetches `/api/_admin/setup` and writes `status` only if no newer refresh
+/// started while the request was in flight. Returns `Some(error)` only when the
+/// request failed while still being the latest generation.
+async fn refresh_for(
+    client: &AdminClient,
+    status: RwSignal<Option<SetupStatus>>,
+    status_gen: RwSignal<RefreshGeneration>,
+) -> Option<String> {
+    let mut current = status_gen.try_get_untracked()?;
+    let ticket = current.advance();
+    if status_gen.try_set(current).is_some() {
+        return None;
+    }
+
+    let result = client.setup_status().await;
+    let latest = status_gen.try_get_untracked()?;
+    if !latest.is_current(ticket) {
+        return None;
+    }
+
+    match result {
+        Ok(next) => {
+            let _ = status.try_set(Some(next));
+            None
+        }
+        Err(error) => Some(error.to_string()),
     }
 }
 
@@ -651,5 +688,26 @@ mod tests {
             active_non_memory(Some(&status)),
             Some(("SQLite".to_string(), DatabaseDriver::SQLite.label()))
         );
+    }
+
+    #[test]
+    fn refresh_generation_rejects_stale_tickets_and_wraps() {
+        let mut counter = RefreshGeneration::default();
+        let first = counter.advance();
+        assert_eq!(first, 1);
+        assert!(counter.is_current(first));
+
+        // Claiming a second ticket invalidates the first, even if the second
+        // request later fails without updating `status`.
+        let second = counter.advance();
+        assert_eq!(second, 2);
+        assert!(!counter.is_current(first));
+        assert!(counter.is_current(second));
+
+        let mut max = RefreshGeneration(u64::MAX);
+        let wrapped = max.advance();
+        assert_eq!(wrapped, 0);
+        assert!(!max.is_current(u64::MAX));
+        assert!(max.is_current(wrapped));
     }
 }
