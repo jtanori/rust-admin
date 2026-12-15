@@ -859,6 +859,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_filters_run_before_pagination() {
+        // Both widgets have a non-empty name; a master-detail style query
+        // (`f_<fk>=…`) must report the true pre-pagination total even though
+        // only one row fits the page — never a post-filtered single page.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?f_name=__not_empty__&per_page=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["total"], 2, "filter must run before pagination");
+        assert_eq!(json["data"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
     async fn viewers_cannot_update() {
         let response = app()
             .oneshot(

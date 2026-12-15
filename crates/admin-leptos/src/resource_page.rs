@@ -13,7 +13,7 @@ use admin_core::{
     SavedViewPreset, SharedProvider,
 };
 use admin_forms::{use_form, FieldErrors, FormContext};
-use admin_grid::{virtual_data_grid, virtual_tree_grid, SelectionController};
+use admin_grid::{virtual_data_grid, virtual_tree_grid, DetailRenderer, SelectionController};
 use admin_query::QueryClient;
 use admin_ui::{
     load_preferences, load_saved_views_versioned, persist_preferences, persist_saved_views,
@@ -82,6 +82,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let auth = expect_context::<AuthController>();
     let audit = expect_context::<AuditController>();
     let shortcuts = use_context::<crate::keyboard::ShortcutController>();
+    // Optional host-supplied row-detail renderer (e.g. a master-detail child
+    // sub-table). Absent → the grid's default RBAC-masked field summary.
+    let detail_renderer: Option<DetailRenderer<T>> = use_context();
 
     let editing = RwSignal::new(Option::<T>::None);
     let drawer_tab = RwSignal::new(0usize);
@@ -1038,6 +1041,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             Signal::derive(move || aggregations.get()),
                             Signal::derive(move || hidden_columns.get()),
                             Signal::derive(move || density.get()),
+                            detail_renderer,
                         )}
                     </div>
                 }

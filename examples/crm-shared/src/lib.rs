@@ -7,13 +7,12 @@
 //! columns, validation rules and Kanban metadata all derive from these structs.
 
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, DataProvider, GetListParams,
-    GetListResult, RecordId, SharedProvider, SortOrder,
+    apply_list_query, AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError,
+    DataProvider, GetListParams, GetListResult, RecordId, RestListQuery, SharedProvider,
 };
 use admin_leptos::AdminResource;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 
@@ -254,77 +253,27 @@ pub fn seed_categories() -> Vec<Category> {
 // In-memory provider
 // ---------------------------------------------------------------------------
 
-fn smart_cmp(a: &str, b: &str) -> Ordering {
-    let clean = |value: &str| {
-        value
-            .trim()
-            .trim_start_matches(['$', '#', '€', '£'])
-            .replace(',', "")
-    };
-    match (clean(a).parse::<f64>(), clean(b).parse::<f64>()) {
-        (Ok(left), Ok(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
-        _ => a.cmp(b),
-    }
-}
-
 fn paginate<T>(rows: &[T], params: &GetListParams) -> GetListResult<serde_json::Value>
 where
     T: AdminResource + Serialize,
 {
-    let searchable: Vec<&'static str> = T::columns()
-        .iter()
-        .filter(|column| column.searchable)
-        .map(|column| column.key)
-        .collect();
-
-    let term = params
-        .filter
-        .search
-        .as_ref()
-        .map(|value| value.trim().to_lowercase())
-        .filter(|value| !value.is_empty());
-
-    let mut filtered: Vec<&T> = match &term {
-        Some(term) => rows
+    // One list semantics for every backend: delegating to
+    // `admin_core::querying::apply_list_query` gives the in-memory store the
+    // same trash view, free-text search, structured `QueryFilter.fields`
+    // predicates and sort as the Axum/SQLx routers — with the predicates
+    // applied **before** pagination, which is what makes
+    // `get_many_reference` report a true total instead of post-filtering one
+    // page on the client.
+    let query = RestListQuery::from(params);
+    let page = apply_list_query(rows, &query);
+    GetListResult {
+        data: page
+            .data
             .iter()
-            .filter(|row| {
-                searchable
-                    .iter()
-                    .any(|key| row.field_value(key).to_lowercase().contains(term))
-            })
+            .filter_map(|row| serde_json::to_value(row).ok())
             .collect(),
-        None => rows.iter().collect(),
-    };
-
-    if let Some(sort) = params.sort.as_ref() {
-        filtered.sort_by(|left, right| {
-            let ordering = smart_cmp(
-                &left.field_value(&sort.field),
-                &right.field_value(&sort.field),
-            );
-            match sort.order {
-                SortOrder::Asc => ordering,
-                SortOrder::Desc => ordering.reverse(),
-            }
-        });
+        total: page.total,
     }
-
-    let total = filtered.len() as u64;
-    let offset = params.pagination.offset() as usize;
-    let end = offset
-        .saturating_add(params.pagination.per_page as usize)
-        .min(filtered.len());
-
-    let data = if offset < filtered.len() {
-        filtered[offset..end]
-            .iter()
-            .filter_map(|row| serde_json::to_value(*row).ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    GetListResult { data, total }
 }
 
 trait ResourceStore: Send + Sync {
@@ -767,5 +716,61 @@ mod tests {
             provider.get_list::<Customer>("unknown", admin_core::GetListParams::default()),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn get_many_reference_filters_before_pagination() {
+        use admin_core::{DataProviderExt, GetListParams, RecordId};
+
+        // demo_light seeds 5_000 orders whose customer cycles through
+        // `Customer 000001..001000`, so customer 000001 owns exactly five
+        // (order indices 1000, 2000, 3000, 4000 and 5000).
+        let provider = MemoryDataProvider::demo_light();
+
+        let page = futures::executor::block_on(provider.get_many_reference::<Order>(
+            "orders",
+            "customer_name",
+            &RecordId::String("Customer 000001".into()),
+            GetListParams::new(1, 2),
+        ))
+        .expect("reference page");
+
+        // The filter ran before pagination: the total counts every matching
+        // child (5), while only the requested page size comes back (2).
+        assert_eq!(
+            page.total, 5,
+            "total must be the pre-pagination match count"
+        );
+        assert_eq!(page.data.len(), 2);
+        assert!(page
+            .data
+            .iter()
+            .all(|order| order.customer_name == "Customer 000001"));
+
+        // Page 2 still belongs to the same parent — no post-filtered leftovers.
+        let second = futures::executor::block_on(provider.get_many_reference::<Order>(
+            "orders",
+            "customer_name",
+            &RecordId::String("Customer 000001".into()),
+            GetListParams::new(2, 2),
+        ))
+        .expect("second reference page");
+        assert_eq!(second.total, 5);
+        assert_eq!(second.data.len(), 2);
+        assert!(second
+            .data
+            .iter()
+            .all(|order| order.customer_name == "Customer 000001"));
+
+        // A parent with no children reports an honest empty total.
+        let none = futures::executor::block_on(provider.get_many_reference::<Order>(
+            "orders",
+            "customer_name",
+            &RecordId::String("Nobody".into()),
+            GetListParams::new(1, 10),
+        ))
+        .expect("empty reference page");
+        assert_eq!(none.total, 0);
+        assert!(none.data.is_empty());
     }
 }

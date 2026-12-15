@@ -132,6 +132,33 @@ The grid asks `EnterprisePolicy::<T>::field_permission(role, key)` for every cel
 Row-level predicates run before an edit starts, so an Editor cannot modify a
 `Locked` row or an amount above the approval threshold.
 
+## Row detail expansion
+
+The `▸` toggle on every row expands one inline detail row (one at a time, so
+the window stays predictable). By default it renders an RBAC-safe field
+summary — hidden fields become `—`, masked fields go through
+`mask_sensitive_value`.
+
+A host app can replace the body with its own renderer — for example a
+master-detail child sub-table fetched through `get_many_reference`:
+
+```rust
+provide_context(DetailRenderer::<Customer> {
+    render: Callback::new(|(customer, _role)| customer_orders_detail(customer)),
+    height_px: 340.0,   // estimated body height, see below
+});
+```
+
+`resource_page` picks the renderer up from context and passes it to
+`virtual_data_grid`; without one, the default `<dl>` summary is used.
+
+**Scroll accuracy.** The expanded row adds real height to the content, so the
+virtualizer's windowing math takes the detail as `Some((row_index, height))`
+and keeps the invariant `top spacer + mounted rows + mounted detail + bottom
+spacer = content height`. `height_px` is an estimate on purpose — the
+virtualizer is pure math and never measures the DOM (the default `<dl>`
+estimates `44 + ceil(columns / 4) * 34` px).
+
 ## Tree grid
 
 ```rust

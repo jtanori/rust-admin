@@ -1,0 +1,238 @@
+//! `<ReferenceManyField>` — master-detail child sub-tables.
+//!
+//! The expanded row of a master grid (see `admin_grid::DetailRenderer`)
+//! renders one of these: a compact table of the parent's children, fetched
+//! through [`DataProviderExt::get_many_reference`](admin_core::DataProviderExt)
+//! so the **server** filters on the foreign field *before* pagination — the
+//! count in the header is the true number of children, never a post-filtered
+//! page.
+
+use admin_core::{
+    AdminResource, DataProviderExt, EnterprisePolicy, FieldPermission, GetListParams, RecordId,
+    SharedProvider,
+};
+use admin_leptos::AuthController;
+use crm_shared::{Customer, Order};
+use leptos::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Fetch state of one reference page, keyed by `target=parent_value`.
+#[derive(Clone)]
+pub enum ReferenceState<T> {
+    Loading,
+    /// The children plus the pre-pagination `total` reported by the provider.
+    Ready {
+        rows: Arc<Vec<T>>,
+        total: u64,
+    },
+    Failed(String),
+}
+
+/// `target=parent_value` → state.
+///
+/// The map lives in a signal owned by the host app, so the virtual grid
+/// rebuilding its row views on every scroll frame hits `Loading`/`Ready`
+/// instead of firing the request again.
+pub type ReferenceCache<T> = RwSignal<HashMap<String, ReferenceState<T>>>;
+
+/// The `<ReferenceManyField>` child sub-table: one page of `reference` whose
+/// `target` field equals `parent_value`, rendered as a compact table.
+///
+/// RBAC field permissions from the current role are honoured the same way the
+/// grid's default detail summary does (hidden → "—", masked → masked).
+pub fn reference_many_field<T>(
+    reference: &'static str,
+    target: &'static str,
+    parent_value: String,
+    per_page: u64,
+) -> AnyView
+where
+    T: AdminResource + serde::de::DeserializeOwned + 'static,
+{
+    let cache: ReferenceCache<T> = expect_context();
+    let provider = expect_context::<SharedProvider>();
+    let auth = expect_context::<AuthController>();
+    let columns = T::columns();
+    let cache_key = format!("{target}={parent_value}");
+    let (retry, set_retry) = signal(0u64);
+
+    // One fetch per key. The effect re-runs whenever this view instance is
+    // rebuilt, but the early return on an existing key keeps requests at one.
+    let key_for_effect = cache_key.clone();
+    Effect::new(move |_| {
+        let _attempt = retry.get();
+        if cache.with(|map| map.contains_key(&key_for_effect)) {
+            return;
+        }
+        cache.update(|map| {
+            map.insert(key_for_effect.clone(), ReferenceState::Loading);
+        });
+
+        let provider = provider.clone();
+        let key = key_for_effect.clone();
+        let parent = parent_value.clone();
+        leptos::task::spawn_local(async move {
+            let params = GetListParams::new(1, per_page);
+            let outcome = provider
+                .get_many_reference::<T>(reference, target, &RecordId::String(parent), params)
+                .await;
+            let state = match outcome {
+                Ok(page) => ReferenceState::Ready {
+                    rows: Arc::new(page.data),
+                    total: page.total,
+                },
+                Err(error) => ReferenceState::Failed(error.to_string()),
+            };
+            cache.update(|map| {
+                map.insert(key, state);
+            });
+        });
+    });
+
+    let key_for_header = cache_key.clone();
+    let key_for_body = cache_key;
+    view! {
+        <div class="space-y-1.5">
+            <div class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                <span>{T::RESOURCE_LABEL}</span>
+                <span class="font-normal normal-case text-zinc-400">
+                    {move || match cache.with(|map| map.get(&key_for_header).cloned()) {
+                        Some(ReferenceState::Ready { rows, total }) => format!(
+                            "· {total} matching · showing {}",
+                            rows.len(),
+                        ),
+                        _ => String::new(),
+                    }}
+                </span>
+            </div>
+
+            {move || {
+                let state = cache.with(|map| map.get(&key_for_body).cloned());
+                match state {
+                    None | Some(ReferenceState::Loading) => view! {
+                        <div class="rounded-md border border-dashed border-zinc-300 px-3 py-4 text-center text-xs text-zinc-400 dark:border-zinc-700">
+                            <span class="animate-pulse">
+                                {"Loading ".to_string() + reference + "…"}
+                            </span>
+                        </div>
+                    }
+                    .into_any(),
+                    Some(ReferenceState::Failed(message)) => {
+                        let key_for_click = key_for_body.clone();
+                        view! {
+                            <div class="flex items-center gap-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+                                <span>
+                                    "Could not load "
+                                    {reference}
+                                    <span class="font-mono">" (" {message} ")"</span>
+                                </span>
+                                <button
+                                    type="button"
+                                    class="ml-auto cursor-pointer font-medium underline"
+                                    on:click=move |_| {
+                                        cache.update(|map| {
+                                            let _ = map.remove(&key_for_click);
+                                        });
+                                        set_retry.update(|attempt| *attempt += 1);
+                                    }
+                                >
+                                    "Retry"
+                                </button>
+                            </div>
+                        }
+                        .into_any()
+                    }
+                    Some(ReferenceState::Ready { rows, total }) => {
+                        if rows.is_empty() {
+                            view! {
+                                <p class="px-1 text-xs italic text-zinc-400">
+                                    "No "
+                                    {reference}
+                                    " recorded for this row yet."
+                                </p>
+                            }
+                            .into_any()
+                        } else {
+                            let role = auth.role.get();
+                            // The target column is the parent's own value —
+                            // repeating it in every child row adds noise.
+                            let visible_columns: Vec<_> = columns
+                                .iter()
+                                .filter(|column| column.key != target)
+                                .collect();
+                            let header = visible_columns
+                                .iter()
+                                .map(|column| {
+                                    view! {
+                                        <th class="px-2 py-1.5 font-semibold">
+                                            {column.label}
+                                        </th>
+                                    }
+                                })
+                                .collect_view();
+                            let body = rows
+                                .iter()
+                                .map(|row| {
+                                    let cells = visible_columns.iter().map(|column| {
+                                        let raw = row.field_value(column.key);
+                                        let permission = <T as EnterprisePolicy<T>>::field_permission(
+                                            &role,
+                                            column.key,
+                                        );
+                                        let display = match permission {
+                                            FieldPermission::Hidden => "—".to_string(),
+                                            FieldPermission::Masked => {
+                                                admin_core::rbac::mask_sensitive_value(&raw)
+                                            }
+                                            FieldPermission::ReadOnly | FieldPermission::ReadWrite => {
+                                                if raw.is_empty() {
+                                                    "—".to_string()
+                                                } else {
+                                                    raw
+                                                }
+                                            }
+                                        };
+                                        view! {
+                                            <td class="truncate px-2 py-1.5 font-mono text-zinc-700 dark:text-zinc-300">
+                                                {display}
+                                            </td>
+                                        }
+                                    })
+                                    .collect_view();
+                                    view! { <tr>{cells}</tr> }
+                                })
+                                .collect_view();
+                            view! {
+                                <div class="overflow-hidden rounded-md border border-zinc-200 dark:border-zinc-800">
+                                    <table class="w-full text-left text-xs">
+                                        <thead class="bg-zinc-50 text-[10px] uppercase tracking-wider text-zinc-500 dark:bg-zinc-900">
+                                            <tr>{header}</tr>
+                                        </thead>
+                                        <tbody class="divide-y divide-zinc-100 dark:divide-zinc-900">
+                                            {body}
+                                        </tbody>
+                                    </table>
+                                    <p class="border-t border-zinc-100 px-2 py-1 text-[10px] text-zinc-400 dark:border-zinc-800">
+                                        {format!(
+                                            "page 1 of {total} matching records · server-filtered before pagination",
+                                        )}
+                                    </p>
+                                </div>
+                            }
+                            .into_any()
+                        }
+                    }
+                }
+            }}
+        </div>
+    }
+    .into_any()
+}
+
+/// The customer → orders child sub-table mounted under an expanded Customer
+/// row: matches `Order::customer_name` against the customer's name through
+/// `get_many_reference`.
+pub fn customer_orders_detail(customer: Customer) -> AnyView {
+    reference_many_field::<Order>("orders", "customer_name", customer.name.clone(), 8)
+}

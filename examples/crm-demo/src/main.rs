@@ -4,6 +4,7 @@ use admin_core::{
     AdminResource, AuditAction, AuditStatus, ResourceMeta, Role, SharedProvider, UserIdentity,
 };
 use admin_dashboard::DashboardOverview;
+use admin_grid::DetailRenderer;
 use admin_leptos::{
     install_global_shortcuts, AuditController, AuthController, LiveFeed, ShortcutController,
 };
@@ -18,8 +19,13 @@ use admin_ui::{
 // patching the import list.
 use crm_shared::*;
 use leptos::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+mod reference;
+
+use reference::{customer_orders_detail, ReferenceCache};
 
 const API_BASE: &str = "http://127.0.0.1:3000/api";
 
@@ -161,6 +167,18 @@ pub fn App() -> impl IntoView {
     provide_context(shortcuts);
     provide_context(live_feed);
     provide_context(resilient.clone());
+
+    // Master-detail: the Customers grid's expanded row renders an Orders
+    // child sub-table through `get_many_reference` (server-side filter, true
+    // pre-pagination total). The cache lives at app scope so scroll-driven
+    // grid rebuilds do not refetch.
+    let customer_orders: ReferenceCache<Order> = RwSignal::new(HashMap::new());
+    provide_context(customer_orders);
+    provide_context(DetailRenderer::<Customer> {
+        render: Callback::new(|(customer, _role)| customer_orders_detail(customer)),
+        // Header + table header + 8 child rows + footer, estimated.
+        height_px: 340.0,
+    });
 
     let hits = query_client.hits;
     let misses = query_client.misses;
