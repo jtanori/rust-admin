@@ -3,6 +3,11 @@
 `admin-ui::setup_wizard` is a four-step first-run wizard. Every button calls a
 server endpoint; nothing is simulated locally.
 
+For day-to-day operation there is also `admin-ui::settings_panel` — a
+two-tab settings view (database connections + workspace preferences) meant to
+live on a `/settings` route beyond first-run setup. See
+[Settings panel](#settings-panel) below.
+
 ```rust,ignore
 use admin_ui::{setup_wizard, AdminClient};
 
@@ -48,10 +53,12 @@ an `Admin` (and the server enforces the same guard with `401`/`403`).
 `Test` calls `StorageBackend::probe`: it opens a pool, executes a trivial query,
 measures wall-clock latency, and counts rows with a real `SELECT COUNT(*)`.
 `Activate` swaps the backend used by every CRUD handler while the process keeps
-running, serialized against setup seeding. If a swap fails mid-way, every
-resource is currently rolled back to a fresh in-memory backend and the
-registry's active-profile flag is reset to the in-memory profile (restoring the
-prior backend is tracked in issue #3).
+running, serialized against setup seeding. Before touching any resource the
+handler snapshots each one's live backend (`ErasedSwitch::snapshot`); if any
+resource fails to switch, each snapshot is restored (`ErasedSwitch::restore`)
+and the registry's active-profile flag returns to the profile that was active
+before the attempt. A failed switch therefore never leaves a resource on a fresh
+in-memory store or drops rows written while the prior backend was live.
 
 A driver without an adapter (`MongoDB`, `Firestore`) reports a `400` with the
 reason. The translator crates build query documents; they do not pretend to be
@@ -97,3 +104,27 @@ TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5435/rust_admin \
 
 The round-trip test creates the table, writes, filters, sorts, pages, soft-deletes
 and restores through the real backend. Two tests pass against the container.
+
+## Settings panel
+
+`admin_ui::settings_panel(AdminClient::new("http://127.0.0.1:3000/api"))`
+renders a full-page settings view, intended for a `/settings` route (the CRM
+demo serves it at `/settings`, reachable from the sidebar and the command
+palette):
+
+| Tab | What it does |
+| :--- | :--- |
+| **Database connections** | Lists profiles with status badges, runs `Test` (`POST …/test`) and `Activate` (`POST …/activate` with prior-backend rollback), and registers a new profile (`POST /api/_admin/connections`) with driver, URI, database name and pool size. |
+| **Workspace preferences** | Accent, dark mode, grid density, locale, mutation mode, realtime SSE and sound effects. Each change persists to `localStorage` (`rust-admin:preferences:v1`) and applies live through the `--ra-*` tokens. |
+
+The panel is styled entirely with semantic Tailwind tokens mapped to CSS
+custom properties (`surface`, `panel`, `line`, `ink`, `subtle`, `accent`,
+`positive`, `warning`, `danger`, `--ra-radius`) rather than literal `zinc-*`
+utilities. The demo defines them in `examples/crm-demo/input.css` (`:root` and
+`.dark` blocks) and maps them in `tailwind.config.js`; `admin-ui::theme` writes
+`--ra-accent*`, `--ra-radius` and `--ra-font-scale` onto the document root at
+runtime (`apply_theme` / `apply_preferences`).
+
+In session mode the panel shows the server's auth mode and the signed-in role,
+and disables `Test` / `Activate` / `Save` until an administrator is signed in
+(the server enforces the same guard with `401`/`403`).

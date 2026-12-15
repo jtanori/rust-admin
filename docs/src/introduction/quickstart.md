@@ -45,6 +45,19 @@ Sanity check:
 curl -s 'localhost:3000/api/customers?page=1&per_page=3&search=Wayne&sort_field=id&sort_order=Desc'
 ```
 
+> **🔐 Session mode:** start the backend with a 32+ byte secret to require real
+> sign-in instead of trusting `x-admin-role`:
+>
+> ```bash
+> ADMIN_SESSION_SECRET='correct horse battery staple 42 bytes!!' cargo run --release -p crm-server
+> ```
+>
+> The frontend discovers the mode from `GET /api/_admin/auth/status`, shows a
+> real bootstrap/login form, sends `credentials: include`, hides the RBAC
+> switcher and opens SSE only after sign-in. `ADMIN_CORS_ORIGINS` overrides the
+> allowed demo origins (`http://127.0.0.1:8080`, `http://localhost:8080`). See
+> [Authentication & sessions](../enterprise/authentication.md).
+
 ## 3. Start the frontend
 
 ```bash

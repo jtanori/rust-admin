@@ -218,6 +218,15 @@ async fn activate_connection(
         return Err((StatusCode::BAD_REQUEST, message));
     }
 
+    // Capture every resource's live backend before touching anything so a
+    // failure part-way through the loop restores the exact prior backend
+    // instance (same rows, same pool) instead of a fresh in-memory reset.
+    let mut snapshots = Vec::with_capacity(state.switches.len());
+    for switch in state.switches.iter() {
+        snapshots.push(switch.snapshot().await);
+    }
+    let previous_active = state.registry.active().await.map(|profile| profile.id);
+
     let mut total_rows = 0u64;
     let mut max_latency = 0u64;
     let mut failure: Option<String> = None;
@@ -247,21 +256,15 @@ async fn activate_connection(
     }
 
     if let Some(error) = failure {
-        // Roll every resource back to the in-memory driver so the server is
-        // never left half-switched, and keep the active-profile flag aligned.
-        for switch in state.switches.iter() {
-            let _ = switch
-                .switch(DatabaseDriver::InMemory, "memory://rollback", 1)
-                .await;
+        // Put each resource's previous backend back, then re-align the
+        // active-profile flag with whatever was active before this attempt.
+        for (switch, snapshot) in state.switches.iter().zip(snapshots) {
+            if let Err(restore_error) = switch.restore(snapshot).await {
+                eprintln!("rollback: could not restore previous backend: {restore_error}");
+            }
         }
-        if let Some(memory) = state
-            .registry
-            .list_redacted()
-            .await
-            .into_iter()
-            .find(|candidate| candidate.driver == DatabaseDriver::InMemory)
-        {
-            let _ = state.registry.set_active(&memory.id).await;
+        if let Some(previous) = previous_active {
+            let _ = state.registry.set_active(&previous).await;
         }
         state
             .registry

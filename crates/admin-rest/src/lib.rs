@@ -2,14 +2,20 @@
 
 use admin_core::*;
 use async_trait::async_trait;
-use gloo_net::http::Request;
+use gloo_net::http::{Request, RequestBuilder};
 use leptos::prelude::*;
+use web_sys::RequestCredentials;
 
 #[derive(Clone)]
 pub struct RestDataProvider {
     base_url: String,
     simulate_error: Option<ReadSignal<bool>>,
     role_signal: Option<ReadSignal<Role>>,
+    /// Always send `credentials: include` on every request.
+    credentials: bool,
+    /// Reactive credential switch, for servers that pick their auth mode at
+    /// runtime (e.g. `GET /api/_admin/auth/status` reporting `"session"`).
+    credentials_signal: Option<ReadSignal<bool>>,
 }
 
 impl RestDataProvider {
@@ -18,6 +24,8 @@ impl RestDataProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             simulate_error: None,
             role_signal: None,
+            credentials: false,
+            credentials_signal: None,
         }
     }
 
@@ -29,6 +37,40 @@ impl RestDataProvider {
     pub fn with_role_signal(mut self, signal: ReadSignal<Role>) -> Self {
         self.role_signal = Some(signal);
         self
+    }
+
+    /// Sends every request with `credentials: include` so the browser attaches
+    /// the `HttpOnly` session cookie. Required when the server runs in
+    /// `AuthMode::Session` behind a split origin (e.g. the demo on `:8080`
+    /// talking to the API on `:3000`).
+    pub fn with_credentials(mut self, include: bool) -> Self {
+        self.credentials = include;
+        self
+    }
+
+    /// Like [`Self::with_credentials`], but reads the flag reactively on every
+    /// request. Wire a signal that flips to `true` when session auth is
+    /// discovered (or after login/bootstrap) so a single provider instance
+    /// serves both development-header and session mode.
+    pub fn with_credentials_signal(mut self, signal: ReadSignal<bool>) -> Self {
+        self.credentials_signal = Some(signal);
+        self
+    }
+
+    fn include_credentials(&self) -> bool {
+        self.credentials
+            || self
+                .credentials_signal
+                .map(|signal| signal.get_untracked())
+                .unwrap_or(false)
+    }
+
+    fn with_credentials_applied(&self, request: RequestBuilder) -> RequestBuilder {
+        if self.include_credentials() {
+            request.credentials(RequestCredentials::Include)
+        } else {
+            request
+        }
     }
 
     pub fn base_url(&self) -> &str {
@@ -101,7 +143,8 @@ impl DataProvider for RestDataProvider {
             .map(|(key, value)| (key.as_str(), value.clone()))
             .collect();
 
-        let response = Request::get(&self.url(resource))
+        let response = self
+            .with_credentials_applied(Request::get(&self.url(resource)))
             .query(pairs)
             .send()
             .await
@@ -118,7 +161,8 @@ impl DataProvider for RestDataProvider {
         resource: &str,
         id: &RecordId,
     ) -> Result<serde_json::Value, DataError> {
-        let response = Request::get(&self.url_item(resource, id))
+        let response = self
+            .with_credentials_applied(Request::get(&self.url_item(resource, id)))
             .send()
             .await
             .map_err(|error| DataError::Network(error.to_string()))?;
@@ -130,7 +174,8 @@ impl DataProvider for RestDataProvider {
         resource: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, DataError> {
-        let request = Request::post(&self.url(resource))
+        let request = self
+            .with_credentials_applied(Request::post(&self.url(resource)))
             .header("x-admin-role", self.current_role())
             .json(&payload)
             .map_err(|error| DataError::Serialization(error.to_string()))?;
@@ -148,8 +193,9 @@ impl DataProvider for RestDataProvider {
         id: &RecordId,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, DataError> {
-        let mut request =
-            Request::put(&self.url_item(resource, id)).header("x-admin-role", self.current_role());
+        let mut request = self
+            .with_credentials_applied(Request::put(&self.url_item(resource, id)))
+            .header("x-admin-role", self.current_role());
 
         if self.is_chaos_enabled() {
             request = request.header("x-simulate-error", "true");
@@ -167,7 +213,8 @@ impl DataProvider for RestDataProvider {
     }
 
     async fn delete(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
-        let mut request = Request::delete(&self.url_item(resource, id))
+        let mut request = self
+            .with_credentials_applied(Request::delete(&self.url_item(resource, id)))
             .header("x-admin-role", self.current_role());
 
         if self.is_chaos_enabled() {
@@ -204,7 +251,8 @@ impl DataProvider for RestDataProvider {
             .collect::<Vec<_>>()
             .join(",");
 
-        let response = Request::get(&format!("{}/many", self.url(resource)))
+        let response = self
+            .with_credentials_applied(Request::get(&format!("{}/many", self.url(resource))))
             .header("x-admin-role", self.current_role())
             .query([("ids", joined)])
             .send()
@@ -219,7 +267,11 @@ impl DataProvider for RestDataProvider {
         resource: &str,
         req: &BatchDeleteRequest,
     ) -> Result<usize, DataError> {
-        let mut request = Request::post(&format!("{}/batch-delete", self.url(resource)))
+        let mut request = self
+            .with_credentials_applied(Request::post(&format!(
+                "{}/batch-delete",
+                self.url(resource)
+            )))
             .header("x-admin-role", self.current_role());
 
         if self.is_chaos_enabled() {
@@ -241,7 +293,11 @@ impl DataProvider for RestDataProvider {
         resource: &str,
         req: &BatchUpdateRequest,
     ) -> Result<usize, DataError> {
-        let mut request = Request::post(&format!("{}/batch-update", self.url(resource)))
+        let mut request = self
+            .with_credentials_applied(Request::post(&format!(
+                "{}/batch-update",
+                self.url(resource)
+            )))
             .header("x-admin-role", self.current_role());
 
         if self.is_chaos_enabled() {

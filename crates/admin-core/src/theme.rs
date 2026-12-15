@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 /// Accent presets. Each carries a foreground colour that keeps text readable on
 /// the accent, chosen for contrast rather than guessed per component.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Accent {
+    #[default]
     Indigo,
     Emerald,
     Violet,
@@ -105,16 +106,25 @@ impl Theme {
     /// CSS declarations for a root element. Deterministic ordering makes the
     /// output easy to diff and to test.
     pub fn css_variables(&self) -> String {
+        self.variable_pairs()
+            .iter()
+            .map(|(name, value)| format!("{name}: {value};\n"))
+            .collect()
+    }
+
+    /// The same declarations as `(property, value)` pairs, for callers that
+    /// set each custom property on a DOM element style (`set_property`) instead
+    /// of injecting a stylesheet.
+    pub fn variable_pairs(&self) -> Vec<(&'static str, String)> {
         let sanitised = self.sanitised();
         let (accent, accent_hover, accent_fg) = sanitised.accent.palette();
-        format!(
-            "--ra-accent: {accent};\n\
-             --ra-accent-hover: {accent_hover};\n\
-             --ra-accent-fg: {accent_fg};\n\
-             --ra-radius: {}px;\n\
-             --ra-font-scale: {}%;\n",
-            sanitised.radius_px, sanitised.font_scale_pct
-        )
+        vec![
+            ("--ra-accent", accent.to_string()),
+            ("--ra-accent-hover", accent_hover.to_string()),
+            ("--ra-accent-fg", accent_fg.to_string()),
+            ("--ra-radius", format!("{}px", sanitised.radius_px)),
+            ("--ra-font-scale", format!("{}%", sanitised.font_scale_pct)),
+        ]
     }
 }
 

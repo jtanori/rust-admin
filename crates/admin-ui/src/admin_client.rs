@@ -6,8 +6,9 @@
 //! GET  /api/_admin/auth/status      GET  /api/_admin/setup
 //! POST /api/_admin/auth/bootstrap   POST /api/_admin/setup/seed
 //! POST /api/_admin/auth/login       GET  /api/_admin/connections
-//! POST /api/_admin/auth/logout      POST /api/_admin/connections/{id}/test
-//! GET  /api/_admin/auth/me          POST /api/_admin/connections/{id}/activate
+//! POST /api/_admin/auth/logout      POST /api/_admin/connections
+//! GET  /api/_admin/auth/me          POST /api/_admin/connections/{id}/test
+//!                                   POST /api/_admin/connections/{id}/activate
 //! ```
 //!
 //! Requests send cookies (`credentials: include`), which is what makes the
@@ -90,6 +91,21 @@ pub struct SetupStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeedResult {
     pub seeded: Vec<ResourceSeed>,
+}
+
+/// Body of `POST /api/_admin/connections`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddConnectionRequest {
+    pub name: String,
+    /// Driver key: `memory | postgres | sqlite | mongodb | firestore | supabase`.
+    pub driver: String,
+    pub connection_uri: String,
+    #[serde(default)]
+    pub database_name: String,
+    #[serde(default)]
+    pub max_pool_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +239,15 @@ impl AdminClient {
         self.get("/_admin/connections").await
     }
 
+    /// Registers a new (inactive) connection profile. The server validates the
+    /// name and URI scheme and answers `201 Created` with the redacted profile.
+    pub async fn add_connection(
+        &self,
+        request: &AddConnectionRequest,
+    ) -> Result<DatabaseConnectionProfile, AdminClientError> {
+        self.post("/_admin/connections", request).await
+    }
+
     pub async fn test_connection(
         &self,
         id: &str,
@@ -301,6 +326,31 @@ mod tests {
         assert!(email_problem("ada").is_some());
         assert!(email_problem("ada@localhost").is_some());
         assert!(email_problem("ada @example.com").is_some());
+    }
+
+    #[test]
+    fn add_connection_request_serialises_optional_fields() {
+        let request = AddConnectionRequest {
+            name: "Reporting".into(),
+            driver: "sqlite".into(),
+            connection_uri: "sqlite://./data/reporting.db".into(),
+            database_name: String::new(),
+            max_pool_size: Some(8),
+            auth_token: None,
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["driver"], "sqlite");
+        assert_eq!(json["max_pool_size"], 8);
+        assert!(json.get("auth_token").is_none());
+
+        let parsed: AddConnectionRequest = serde_json::from_value(serde_json::json!({
+            "name": "Minimal",
+            "driver": "memory",
+            "connection_uri": "memory://local"
+        }))
+        .unwrap();
+        assert_eq!(parsed.database_name, "");
+        assert_eq!(parsed.max_pool_size, None);
     }
 
     #[test]
