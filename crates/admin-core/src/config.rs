@@ -199,19 +199,21 @@ impl GridDensity {
         GridDensity::Comfortable,
     ];
 
+    /// Pixel height used by the virtual grid for this density. The grid renders
+    /// its live value, so these are the single source of truth.
     pub fn row_height_px(&self) -> f64 {
         match self {
-            Self::Compact => 28.0,
-            Self::Standard => 36.0,
-            Self::Comfortable => 48.0,
+            Self::Compact => 34.0,
+            Self::Standard => 48.0,
+            Self::Comfortable => 64.0,
         }
     }
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Compact => "Compact (28px)",
-            Self::Standard => "Standard (36px)",
-            Self::Comfortable => "Comfortable (48px)",
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Comfortable => "Comfortable",
         }
     }
 }
@@ -300,6 +302,19 @@ impl WorkspacePreferences {
             .hidden_columns = columns;
     }
 
+    /// The view the resource last used (`"grid"`, `"kanban"`, `"tree"`).
+    pub fn view_for(&self, resource: &str) -> &str {
+        self.resource_configs
+            .get(resource)
+            .map(|config| config.default_view.as_str())
+            .unwrap_or("grid")
+    }
+
+    /// Alias with a clearer name for the UI call site.
+    pub fn set_view(&mut self, resource: &str, view: &str) {
+        self.set_default_view(resource, view);
+    }
+
     pub fn set_default_view(&mut self, resource: &str, view: &str) {
         self.resource_configs
             .entry(resource.to_string())
@@ -359,9 +374,9 @@ mod tests {
 
     #[test]
     fn density_maps_to_row_heights() {
-        assert_eq!(GridDensity::Compact.row_height_px(), 28.0);
-        assert_eq!(GridDensity::Standard.row_height_px(), 36.0);
-        assert_eq!(GridDensity::Comfortable.row_height_px(), 48.0);
+        assert_eq!(GridDensity::Compact.row_height_px(), 34.0);
+        assert_eq!(GridDensity::Standard.row_height_px(), 48.0);
+        assert_eq!(GridDensity::Comfortable.row_height_px(), 64.0);
     }
 
     #[test]

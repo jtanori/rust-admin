@@ -17,11 +17,14 @@
 //! assert_eq!(params.filter.search.as_deref(), Some("acme"));
 //! ```
 
+pub mod aggregation;
 pub mod auth;
+pub mod calendar;
 pub mod config;
 pub mod data_provider;
 pub mod export;
 pub mod history;
+pub mod import;
 pub mod locks;
 pub mod query_dsl;
 pub mod querying;
@@ -32,11 +35,14 @@ pub mod trash;
 pub mod tree;
 pub mod types;
 
+pub use aggregation::*;
 pub use auth::*;
+pub use calendar::*;
 pub use config::*;
 pub use data_provider::*;
 pub use export::*;
 pub use history::*;
+pub use import::*;
 pub use locks::*;
 pub use query_dsl::*;
 pub use querying::*;
