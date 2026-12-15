@@ -118,21 +118,27 @@ pub fn virtual_data_grid<T: AdminResource>(
     let active_cell = RwSignal::new(Option::<ActiveCell>::None);
     let draft = RwSignal::new(String::new());
 
+    // The expanded row's position and height: a Memo on its own so scroll
+    // updates reuse the cached result instead of re-running the uncached
+    // derived `data` signal (a full vector reconstruction) on every frame.
+    let detail = Memo::new(move |_| {
+        expanded
+            .get()
+            .and_then(|id| data.with(|rows| rows.iter().position(|row| row.record_id() == id)))
+            .map(|index| (index, detail_row_height::<T>(&detail_renderer)))
+    });
+
     let metrics = Memo::new(move |_| {
         // The expanded row's detail adds real height to the content: feed its
         // position and estimated height to the windowing math so spacers and
         // scroll offsets stay correct while it is open.
-        let detail = expanded
-            .get()
-            .and_then(|id| data.with(|rows| rows.iter().position(|row| row.record_id() == id)))
-            .map(|index| (index, detail_row_height::<T>(&detail_renderer)));
         calculate_virtual_window(
             data.with(Vec::len),
             scroll_top.get(),
             viewport_height,
             effective_row_height.get(),
             overscan,
-            detail,
+            detail.get(),
         )
     });
 
