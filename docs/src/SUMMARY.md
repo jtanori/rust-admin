@@ -41,3 +41,4 @@
 
 - [Custom cell renderers](recipes/custom-cell-renderers.md)
 - [Production deployment](recipes/production-deployment.md)
+- [Rust in the agent sandbox](recipes/agent-sandbox-toolchain.md)
