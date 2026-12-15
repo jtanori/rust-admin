@@ -46,14 +46,27 @@ where
     let (is_revalidating, set_is_revalidating) = signal(false);
     let (search, set_search) = signal(String::new());
     let (sort, set_sort) = signal(Option::<Sort>::None);
+    let fetch_seq = Arc::new(AtomicU64::new(0));
+    let fetch_seq_for_action = fetch_seq.clone();
 
     let fetch_data = Action::new_local(move |_: &()| {
+        let request_token = fetch_seq_for_action.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_revision = invalidation_revision.get_untracked();
+        let fetch_seq = fetch_seq_for_action.clone();
         let provider = data_provider.clone();
         let query_client = query_client.clone();
         let current_search = search.get_untracked();
         let current_sort = sort.get_untracked();
 
         async move {
+            let is_current = || {
+                fetch_seq.load(Ordering::SeqCst) == request_token
+                    && invalidation_revision.try_get_untracked() == Some(request_revision)
+            };
+            if !is_current() {
+                return;
+            }
+
             let params = GetListParams {
                 pagination: Pagination::new(1, max_records),
                 sort: current_sort,
@@ -80,7 +93,12 @@ where
                 set_loading.set(true);
             }
 
-            match provider.get_list::<T>(resource, params).await {
+            let result = provider.get_list::<T>(resource, params).await;
+            if !is_current() {
+                return;
+            }
+
+            match result {
                 Ok(result) => {
                     query_client.set_cached_list(key, &result.data, result.total);
                     set_total.set(result.total);
@@ -118,11 +136,12 @@ where
     });
 
     // Refetch immediately in place when `QueryClient::invalidate_all` fires,
-    // cancelling any pending debounced fetch.
+    // cancelling any pending debounced fetch and invalidating in-flight ones.
     Effect::new(move |prev: Option<u64>| {
         let current = invalidation_revision.get();
         if prev.is_some_and(|prior| prior != current) {
             generation.fetch_add(1, Ordering::SeqCst);
+            fetch_seq.fetch_add(1, Ordering::SeqCst);
             fetch_data.dispatch(());
         }
         current

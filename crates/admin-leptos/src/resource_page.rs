@@ -114,7 +114,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let aggregations = RwSignal::new(HashMap::<String, AggregationKind>::new());
     let import_open = RwSignal::new(false);
     let dropped_import = RwSignal::new(Option::<(String, String)>::None);
-    let pending_delete_ids = RwSignal::new(Option::<Vec<RecordId>>::None);
+    let pending_delete = RwSignal::new(Option::<(u64, Vec<RecordId>)>::None);
+    let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
     let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
         "kanban" => ViewMode::Kanban,
@@ -735,25 +736,40 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let on_request_bulk_delete = Callback::new(move |_| {
         let ids = selection.ids();
         if !ids.is_empty() {
-            pending_delete_ids.set(Some(ids));
+            pending_delete.set(Some((invalidation_revision.get_untracked(), ids)));
         }
     });
     let on_confirm_bulk_delete = Callback::new(move |_| {
-        if let Some(ids) = pending_delete_ids.get_untracked() {
-            pending_delete_ids.set(None);
-            on_bulk_delete.run(ids);
+        if let Some((revision, ids)) = pending_delete.get_untracked() {
+            pending_delete.set(None);
+            if revision == invalidation_revision.get_untracked() {
+                on_bulk_delete.run(ids);
+            } else {
+                toaster.warning(
+                    "Delete cancelled",
+                    "The data source refreshed — please review your selection and try again.",
+                );
+            }
         }
     });
-    let on_cancel_bulk_delete = Callback::new(move |_| pending_delete_ids.set(None));
+    let on_cancel_bulk_delete = Callback::new(move |_| pending_delete.set(None));
 
     // Invalidate an open bulk-delete confirmation if the live selection changes
-    // behind the dialog (even to the same count of different IDs).
+    // behind the dialog (even to the same count of different IDs) or if the
+    // backing query cache was globally invalidated (e.g. backend reconnect).
     Effect::new(move |_| {
-        let current: HashSet<RecordId> = selection.ids().into_iter().collect();
-        if let Some(pending) = pending_delete_ids.get_untracked() {
-            let pending_set: HashSet<RecordId> = pending.into_iter().collect();
-            if current != pending_set {
-                pending_delete_ids.set(None);
+        let current_rev = invalidation_revision.get();
+        let current_ids: HashSet<RecordId> = selection.ids().into_iter().collect();
+        if let Some((pending_rev, pending_ids)) = pending_delete.get_untracked() {
+            let pending_set: HashSet<RecordId> = pending_ids.into_iter().collect();
+            if current_rev != pending_rev || current_ids != pending_set {
+                pending_delete.set(None);
+                if current_rev != pending_rev {
+                    toaster.warning(
+                        "Delete cancelled",
+                        "The data source refreshed — please review your selection and try again.",
+                    );
+                }
             }
         }
     });
@@ -1218,10 +1234,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             />
 
             <ConfirmDialog
-                is_open=Signal::derive(move || pending_delete_ids.with(Option::is_some))
+                is_open=Signal::derive(move || pending_delete.with(Option::is_some))
                 title=format!("Delete selected {}?", T::RESOURCE_LABEL.to_ascii_lowercase())
                 description=Signal::derive(move || {
-                    let count = pending_delete_ids.with(|ids| ids.as_ref().map_or(0, Vec::len));
+                    let count = pending_delete
+                        .with(|entry| entry.as_ref().map_or(0, |(_, ids)| ids.len()));
                     let noun = if count == 1 { "record" } else { "records" };
                     let label = T::RESOURCE_LABEL.to_ascii_lowercase();
                     format!(

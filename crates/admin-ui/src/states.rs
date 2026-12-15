@@ -665,9 +665,7 @@ pub fn ConfirmDialog(
                     *slot = active_html_element();
                 }
                 let listener = WindowKeyListener::new(move |event: web_sys::KeyboardEvent| {
-                    if event.default_prevented()
-                        || !is_open.get_untracked()
-                        || has_higher_overlay()
+                    if event.default_prevented() || !is_open.get_untracked() || has_higher_overlay()
                     {
                         return;
                     }

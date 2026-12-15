@@ -35,7 +35,10 @@ impl CommandItem {
 fn has_open_alert_dialog() -> bool {
     web_sys::window()
         .and_then(|win| win.document())
-        .and_then(|doc| doc.query_selector(r#"[role="alertdialog"][aria-modal="true"]"#).ok())
+        .and_then(|doc| {
+            doc.query_selector(r#"[role="alertdialog"][aria-modal="true"]"#)
+                .ok()
+        })
         .flatten()
         .is_some()
 }
