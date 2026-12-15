@@ -220,12 +220,12 @@ impl QueryClient {
         resource: &str,
         updated: &T,
     ) -> CacheSnapshot {
+        self.bump_resource(resource);
         let snapshot = self.snapshot(resource);
         let target_id = updated.record_id();
         let mut entries = lock(&self.entries);
 
         for (key, stored) in entries.iter_mut() {
-            self.bump_resource(resource);
             if key.resource != resource {
                 continue;
             }
