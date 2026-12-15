@@ -70,7 +70,9 @@ pub mod prelude {
     pub use crate::locks::RecordLock;
     pub use crate::query_dsl::{ComparisonOp, FieldPredicate, ParsedSmartQuery, SavedViewPreset};
     pub use crate::rbac::{mask_sensitive_value, EnterprisePolicy, FieldPermission};
-    pub use crate::resource::{AdminResource, ColumnDef, ResourceMeta, SelectFieldMeta};
+    pub use crate::resource::{
+        AdminResource, ColumnDef, ReferenceFieldMeta, ResourceMeta, SelectFieldMeta,
+    };
     pub use crate::tree::{flatten_visible_tree, FlattenedTreeNode, HierarchicalResource};
     pub use crate::types::{
         BatchDeleteRequest, BatchUpdateRequest, GetListParams, GetListResult, Pagination,

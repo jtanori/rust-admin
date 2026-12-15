@@ -35,8 +35,20 @@ enum FieldKind {
     Email,
     Number,
     Bool,
+    NullableBool,
+    StringList,
     Select,
     Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReferenceType {
+    U64,
+    OptionU64,
+    String,
+    OptionString,
+    RecordId,
+    OptionRecordId,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +60,8 @@ struct FieldSpec {
     min_length: Option<usize>,
     input_type: Option<String>,
     select_options: Option<Vec<(String, String)>>,
+    reference: Option<String>,
+    reference_label: Option<String>,
     sortable: bool,
     searchable: bool,
     hidden: bool,
@@ -138,9 +152,43 @@ fn parse_field(attrs: &[Attribute]) -> syn::Result<FieldSpec> {
             } else if meta.path.is_ident("select") {
                 let raw = meta.value()?.parse::<LitStr>()?.value();
                 spec.select_options = Some(parse_options(&raw));
+            } else if meta.path.is_ident("reference") {
+                let lit: LitStr = meta.value()?.parse()?;
+                let trimmed = lit.value().trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        "`#[admin(reference = \"...\")]` requires a non-empty resource name",
+                    ));
+                }
+                spec.reference = Some(trimmed);
+            } else if meta.path.is_ident("reference_label") {
+                let lit: LitStr = meta.value()?.parse()?;
+                let trimmed = lit.value().trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        "`#[admin(reference_label = \"...\")]` requires a non-empty field name",
+                    ));
+                }
+                spec.reference_label = Some(trimmed);
             }
             Ok(())
         })?;
+    }
+
+    if spec.reference_label.is_some() && spec.reference.is_none() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "`#[admin(reference_label = \"...\")]` requires `#[admin(reference = \"...\")]`",
+        ));
+    }
+
+    if spec.reference.is_some() && spec.select_options.is_some() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "`#[admin(reference = \"...\")]` cannot be combined with `#[admin(select = \"...\")]`",
+        ));
     }
 
     Ok(spec)
@@ -157,7 +205,60 @@ fn type_ident(ty: &Type) -> Option<String> {
     }
 }
 
+fn single_generic_arg<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != wrapper {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        syn::GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn reference_type(ty: &Type) -> Option<ReferenceType> {
+    if let Some(inner) = single_generic_arg(ty, "Option") {
+        return match type_ident(inner).as_deref() {
+            Some("u64") => Some(ReferenceType::OptionU64),
+            Some("String") => Some(ReferenceType::OptionString),
+            Some("RecordId") => Some(ReferenceType::OptionRecordId),
+            _ => None,
+        };
+    }
+    match type_ident(ty).as_deref() {
+        Some("u64") => Some(ReferenceType::U64),
+        Some("String") => Some(ReferenceType::String),
+        Some("RecordId") => Some(ReferenceType::RecordId),
+        _ => None,
+    }
+}
+
 fn field_kind(ty: &Type, spec: &FieldSpec) -> FieldKind {
+    if single_generic_arg(ty, "Vec")
+        .and_then(type_ident)
+        .as_deref()
+        == Some("String")
+    {
+        return FieldKind::StringList;
+    }
+
+    if single_generic_arg(ty, "Option")
+        .and_then(type_ident)
+        .as_deref()
+        == Some("bool")
+    {
+        return FieldKind::NullableBool;
+    }
+
     if spec.select_options.is_some() {
         return FieldKind::Select;
     }
@@ -245,6 +346,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut field_value_arms: Vec<TokenStream2> = Vec::new();
     let mut set_field_arms: Vec<TokenStream2> = Vec::new();
     let mut select_meta_items: Vec<TokenStream2> = Vec::new();
+    let mut reference_meta_items: Vec<TokenStream2> = Vec::new();
     let mut validation_checks: Vec<TokenStream2> = Vec::new();
     let mut form_fields: Vec<TokenStream2> = Vec::new();
 
@@ -254,6 +356,19 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         };
         let name = ident.to_string();
         let spec = parse_field(&field.attrs)?;
+        let ref_type = if spec.reference.is_some() {
+            match reference_type(&field.ty) {
+                Some(rt) => Some(rt),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        &field.ty,
+                        "`#[admin(reference = \"...\")]` only supports `u64`, `Option<u64>`, `String`, `Option<String>`, `RecordId`, and `Option<RecordId>`",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let kind = field_kind(&field.ty, &spec);
         let label = spec.label.clone().unwrap_or_else(|| humanize(&name));
         let field_id = format!("field-{name}");
@@ -288,7 +403,9 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         }
 
         // ---- field_value() -------------------------------------------------
-        let value_expr = if type_ident(&field.ty).as_deref() == Some("Option") {
+        let value_expr = if kind == FieldKind::StringList {
+            quote! { self.#ident.join(", ") }
+        } else if type_ident(&field.ty).as_deref() == Some("Option") {
             quote! {
                 self.#ident
                     .as_ref()
@@ -304,7 +421,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
         // ---- columns() -----------------------------------------------------
         if !spec.hidden {
-            let is_badge = spec.select_options.is_some();
+            let is_badge = spec.select_options.is_some() && kind != FieldKind::StringList;
             let sortable = spec.sortable;
             let searchable = spec.searchable;
             let readonly = spec.readonly || spec.id;
@@ -321,81 +438,232 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         }
 
         // ---- editable_select_fields() -------------------------------------
-        if let Some(options) = &spec.select_options {
-            let values: Vec<&str> = options.iter().map(|(value, _)| value.as_str()).collect();
-            select_meta_items.push(quote! {
-                ::admin_core::SelectFieldMeta {
+        if kind != FieldKind::StringList {
+            if let Some(options) = &spec.select_options {
+                let values: Vec<&str> = options.iter().map(|(value, _)| value.as_str()).collect();
+                select_meta_items.push(quote! {
+                    ::admin_core::SelectFieldMeta {
+                        key: #name,
+                        label: #label,
+                        options: ::std::vec![#(#values),*],
+                    }
+                });
+            }
+        }
+
+        // ---- reference_fields() -------------------------------------------
+        if let Some(target_resource) = &spec.reference {
+            let label_field_tokens = match &spec.reference_label {
+                Some(lf) => quote! { ::std::option::Option::Some(#lf) },
+                None => quote! { ::std::option::Option::None },
+            };
+            reference_meta_items.push(quote! {
+                ::admin_core::ReferenceFieldMeta {
                     key: #name,
                     label: #label,
-                    options: ::std::vec![#(#values),*],
+                    target_resource: #target_resource,
+                    label_field: #label_field_tokens,
                 }
             });
         }
 
         // ---- set_field_value() --------------------------------------------
         if !spec.readonly && !spec.hidden && !spec.id {
-            let arm = match kind {
-                FieldKind::Text | FieldKind::Email | FieldKind::Select => quote! {
-                    #name => {
-                        self.#ident = value.to_string();
-                        true
-                    }
-                },
-                FieldKind::Number => {
-                    let ty = &field.ty;
-                    quote! {
-                        #name => match value.trim().parse::<#ty>() {
+            let arm = if let Some(rt) = ref_type {
+                match rt {
+                    ReferenceType::U64 => quote! {
+                        #name => match value.trim().parse::<u64>() {
                             Ok(parsed) => {
                                 self.#ident = parsed;
                                 true
                             }
                             Err(_) => false,
                         }
-                    }
+                    },
+                    ReferenceType::OptionU64 => quote! {
+                        #name => {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty() {
+                                self.#ident = ::std::option::Option::None;
+                                true
+                            } else {
+                                match trimmed.parse::<u64>() {
+                                    Ok(parsed) => {
+                                        self.#ident = ::std::option::Option::Some(parsed);
+                                        true
+                                    }
+                                    Err(_) => false,
+                                }
+                            }
+                        }
+                    },
+                    ReferenceType::String => quote! {
+                        #name => {
+                            self.#ident = value.to_string();
+                            true
+                        }
+                    },
+                    ReferenceType::OptionString => quote! {
+                        #name => {
+                            if value.trim().is_empty() {
+                                self.#ident = ::std::option::Option::None;
+                            } else {
+                                self.#ident = ::std::option::Option::Some(value.to_string());
+                            }
+                            true
+                        }
+                    },
+                    ReferenceType::RecordId => quote! {
+                        #name => {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty() {
+                                false
+                            } else {
+                                self.#ident = trimmed
+                                    .parse::<u64>()
+                                    .map(::admin_core::RecordId::Number)
+                                    .unwrap_or_else(|_| ::admin_core::RecordId::String(trimmed.to_string()));
+                                true
+                            }
+                        }
+                    },
+                    ReferenceType::OptionRecordId => quote! {
+                        #name => {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty() {
+                                self.#ident = ::std::option::Option::None;
+                            } else {
+                                self.#ident = ::std::option::Option::Some(
+                                    trimmed
+                                        .parse::<u64>()
+                                        .map(::admin_core::RecordId::Number)
+                                        .unwrap_or_else(|_| ::admin_core::RecordId::String(trimmed.to_string())),
+                                );
+                            }
+                            true
+                        }
+                    },
                 }
-                FieldKind::Bool => quote! {
-                    #name => match value.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" | "yes" | "on" => {
-                            self.#ident = true;
+            } else {
+                match kind {
+                    FieldKind::Text | FieldKind::Email | FieldKind::Select => quote! {
+                        #name => {
+                            self.#ident = value.to_string();
                             true
                         }
-                        "false" | "0" | "no" | "off" => {
-                            self.#ident = false;
-                            true
+                    },
+                    FieldKind::Number => {
+                        let ty = &field.ty;
+                        quote! {
+                            #name => match value.trim().parse::<#ty>() {
+                                Ok(parsed) => {
+                                    self.#ident = parsed;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
                         }
-                        _ => false,
                     }
-                },
-                FieldKind::Unsupported => quote! {},
+                    FieldKind::Bool => quote! {
+                        #name => match value.trim().to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" | "on" => {
+                                self.#ident = true;
+                                true
+                            }
+                            "false" | "0" | "no" | "off" => {
+                                self.#ident = false;
+                                true
+                            }
+                            _ => false,
+                        }
+                    },
+                    FieldKind::NullableBool => quote! {
+                        #name => match value.trim().to_ascii_lowercase().as_str() {
+                            "" | "none" | "null" | "unset" => {
+                                self.#ident = ::std::option::Option::None;
+                                true
+                            }
+                            "true" | "1" | "yes" | "on" => {
+                                self.#ident = ::std::option::Option::Some(true);
+                                true
+                            }
+                            "false" | "0" | "no" | "off" => {
+                                self.#ident = ::std::option::Option::Some(false);
+                                true
+                            }
+                            _ => false,
+                        }
+                    },
+                    FieldKind::StringList => quote! {
+                        #name => {
+                            self.#ident = value
+                                .split(',')
+                                .map(::std::primitive::str::trim)
+                                .filter(|part| !part.is_empty())
+                                .map(::std::string::ToString::to_string)
+                                .collect();
+                            true
+                        }
+                    },
+                    FieldKind::Unsupported => quote! {},
+                }
             };
 
-            if !matches!(kind, FieldKind::Unsupported) {
+            if ref_type.is_some() || !matches!(kind, FieldKind::Unsupported) {
                 set_field_arms.push(arm);
             }
         }
 
         // ---- validate_resource() ------------------------------------------
         if spec.required {
-            match kind {
-                FieldKind::Text | FieldKind::Email | FieldKind::Select => {
-                    validation_checks.push(quote! {
-                        v.check(
-                            #name,
-                            !c.#ident.trim().is_empty(),
-                            format!("{} is required", #label),
-                        );
-                    });
+            if let Some(rt) = ref_type {
+                let cond = match rt {
+                    ReferenceType::U64 => quote! { c.#ident != 0 },
+                    ReferenceType::OptionU64 | ReferenceType::OptionRecordId => {
+                        quote! { c.#ident.is_some() }
+                    }
+                    ReferenceType::String => quote! { !c.#ident.trim().is_empty() },
+                    ReferenceType::OptionString => {
+                        quote! { c.#ident.as_deref().is_some_and(|s| !s.trim().is_empty()) }
+                    }
+                    ReferenceType::RecordId => quote! {
+                        !::std::string::ToString::to_string(&c.#ident).trim().is_empty()
+                    },
+                };
+                validation_checks.push(quote! {
+                    v.check(#name, #cond, format!("{} is required", #label));
+                });
+            } else {
+                match kind {
+                    FieldKind::Text | FieldKind::Email | FieldKind::Select => {
+                        validation_checks.push(quote! {
+                            v.check(
+                                #name,
+                                !c.#ident.trim().is_empty(),
+                                format!("{} is required", #label),
+                            );
+                        });
+                    }
+                    FieldKind::Number => {
+                        validation_checks.push(quote! {
+                            v.check(
+                                #name,
+                                c.#ident.to_string().trim() != "0" && !c.#ident.to_string().is_empty(),
+                                format!("{} must be greater than 0", #label),
+                            );
+                        });
+                    }
+                    FieldKind::StringList => {
+                        validation_checks.push(quote! {
+                            v.check(
+                                #name,
+                                !c.#ident.is_empty(),
+                                format!("{} requires at least one item", #label),
+                            );
+                        });
+                    }
+                    _ => {}
                 }
-                FieldKind::Number => {
-                    validation_checks.push(quote! {
-                        v.check(
-                            #name,
-                            c.#ident.to_string().trim() != "0" && !c.#ident.to_string().is_empty(),
-                            format!("{} must be greater than 0", #label),
-                        );
-                    });
-                }
-                _ => {}
             }
         }
 
@@ -406,6 +674,14 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         #name,
                         c.#ident.trim().chars().count() >= #min_length,
                         format!("{} must be at least {} characters", #label, #min_length),
+                    );
+                });
+            } else if kind == FieldKind::StringList {
+                validation_checks.push(quote! {
+                    v.check(
+                        #name,
+                        c.#ident.len() >= #min_length,
+                        format!("{} must contain at least {} items", #label, #min_length),
                     );
                 });
             }
@@ -428,40 +704,33 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         if let Some(options) = &spec.select_options {
             let values: Vec<&str> = options.iter().map(|(value, _)| value.as_str()).collect();
             let joined = values.join(", ");
-            validation_checks.push(quote! {
-                v.check(
-                    #name,
-                    ::std::matches!(c.#ident.as_str(), #(#values)|*),
-                    format!("{} must be one of: {}", #label, #joined),
-                );
-            });
+            if kind == FieldKind::StringList {
+                validation_checks.push(quote! {
+                    v.check(
+                        #name,
+                        c.#ident.iter().all(|item| ::std::matches!(item.as_str(), #(#values)|*)),
+                        format!("{} items must be among: {}", #label, #joined),
+                    );
+                });
+            } else {
+                validation_checks.push(quote! {
+                    v.check(
+                        #name,
+                        ::std::matches!(c.#ident.as_str(), #(#values)|*),
+                        format!("{} must be one of: {}", #label, #joined),
+                    );
+                });
+            }
         }
 
         // ---- generated form field -----------------------------------------
-        if spec.readonly || spec.hidden || spec.id || matches!(kind, FieldKind::Unsupported) {
+        if spec.readonly
+            || spec.hidden
+            || spec.id
+            || (ref_type.is_none() && matches!(kind, FieldKind::Unsupported))
+        {
             continue;
         }
-
-        let value_signal = match kind {
-            FieldKind::Text | FieldKind::Email | FieldKind::Select => quote! {
-                ::leptos::prelude::Signal::derive({
-                    let form = form.get_value();
-                    move || form.values.get().#ident.clone()
-                })
-            },
-            FieldKind::Number | FieldKind::Bool => quote! {
-                ::leptos::prelude::Signal::derive({
-                    let form = form.get_value();
-                    move || ::std::string::ToString::to_string(&form.values.get().#ident)
-                })
-            },
-            FieldKind::Unsupported => quote! {
-                ::leptos::prelude::Signal::derive({
-                    let form = form.get_value();
-                    move || ::std::string::ToString::to_string(&form.values.get().#ident)
-                })
-            },
-        };
 
         let error_signal = quote! {
             ::leptos::prelude::Signal::derive({
@@ -482,6 +751,291 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 let form = form.get_value();
                 move |_| form.set_field_touched(#name)
             })
+        };
+
+        if let (Some(target_resource), Some(rt)) = (&spec.reference, ref_type) {
+            let ref_value_signal = match rt {
+                ReferenceType::U64 => quote! {
+                    ::leptos::prelude::Signal::derive({
+                        let form = form.get_value();
+                        move || {
+                            let id = form.values.get().#ident;
+                            (id != 0).then_some(::admin_core::RecordId::Number(id))
+                        }
+                    })
+                },
+                ReferenceType::OptionU64 => quote! {
+                    ::leptos::prelude::Signal::derive({
+                        let form = form.get_value();
+                        move || form.values.get().#ident.map(::admin_core::RecordId::Number)
+                    })
+                },
+                ReferenceType::String => quote! {
+                    ::leptos::prelude::Signal::derive({
+                        let form = form.get_value();
+                        move || {
+                            let id = form.values.get().#ident;
+                            (!id.is_empty()).then_some(::admin_core::RecordId::String(id))
+                        }
+                    })
+                },
+                ReferenceType::OptionString => quote! {
+                    ::leptos::prelude::Signal::derive({
+                        let form = form.get_value();
+                        move || {
+                            form.values
+                                .get()
+                                .#ident
+                                .filter(|id| !id.is_empty())
+                                .map(::admin_core::RecordId::String)
+                        }
+                    })
+                },
+                ReferenceType::RecordId => quote! {
+                    ::leptos::prelude::Signal::derive({
+                        let form = form.get_value();
+                        move || {
+                            let id = form.values.get().#ident;
+                            (!::std::string::ToString::to_string(&id).is_empty()).then_some(id)
+                        }
+                    })
+                },
+                ReferenceType::OptionRecordId => quote! {
+                    ::leptos::prelude::Signal::derive({
+                        let form = form.get_value();
+                        move || form.values.get().#ident
+                    })
+                },
+            };
+
+            let ref_change_body = match rt {
+                ReferenceType::U64 => quote! {
+                    let parsed = match val {
+                        ::std::option::Option::Some(::admin_core::RecordId::Number(n)) => n,
+                        ::std::option::Option::Some(::admin_core::RecordId::String(s)) => {
+                            s.parse::<u64>().unwrap_or(0)
+                        }
+                        ::std::option::Option::None => 0,
+                    };
+                    form.set_values.update(|c| c.#ident = parsed);
+                },
+                ReferenceType::OptionU64 => quote! {
+                    let parsed = match val {
+                        ::std::option::Option::Some(::admin_core::RecordId::Number(n)) => {
+                            ::std::option::Option::Some(n)
+                        }
+                        ::std::option::Option::Some(::admin_core::RecordId::String(s)) => {
+                            s.parse::<u64>().ok()
+                        }
+                        ::std::option::Option::None => ::std::option::Option::None,
+                    };
+                    form.set_values.update(|c| c.#ident = parsed);
+                },
+                ReferenceType::String => quote! {
+                    let next = val
+                        .map(|id| ::std::string::ToString::to_string(&id))
+                        .unwrap_or_default();
+                    form.set_values.update(|c| c.#ident = next);
+                },
+                ReferenceType::OptionString => quote! {
+                    let next = val.map(|id| ::std::string::ToString::to_string(&id));
+                    form.set_values.update(|c| c.#ident = next);
+                },
+                ReferenceType::RecordId => quote! {
+                    if let ::std::option::Option::Some(id) = val {
+                        form.set_values.update(|c| c.#ident = id);
+                    }
+                },
+                ReferenceType::OptionRecordId => quote! {
+                    form.set_values.update(|c| c.#ident = val);
+                },
+            };
+
+            let clearable = !spec.required && rt != ReferenceType::RecordId;
+            let widget = if let Some(lf) = &spec.reference_label {
+                quote! {
+                    <admin_ui::ReferenceAutocompleteInput
+                        id=#field_id.to_string()
+                        resource=#target_resource.to_string()
+                        label_field=#lf.to_string()
+                        value=#ref_value_signal
+                        on_change=::leptos::prelude::Callback::new({
+                            let form = form.get_value();
+                            move |val: ::std::option::Option<::admin_core::RecordId>| {
+                                #ref_change_body
+                                form.validate_field(#name);
+                            }
+                        })
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                        clearable=#clearable
+                    />
+                }
+            } else {
+                quote! {
+                    <admin_ui::ReferenceAutocompleteInput
+                        id=#field_id.to_string()
+                        resource=#target_resource.to_string()
+                        value=#ref_value_signal
+                        on_change=::leptos::prelude::Callback::new({
+                            let form = form.get_value();
+                            move |val: ::std::option::Option<::admin_core::RecordId>| {
+                                #ref_change_body
+                                form.validate_field(#name);
+                            }
+                        })
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                        clearable=#clearable
+                    />
+                }
+            };
+
+            form_fields.push(quote! {
+                <admin_ui::FormItem>
+                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    #widget
+                    <admin_ui::FormMessage error=#message_signal />
+                </admin_ui::FormItem>
+            });
+            continue;
+        }
+
+        if kind == FieldKind::StringList {
+            let list_signal = quote! {
+                ::leptos::prelude::Signal::derive({
+                    let form = form.get_value();
+                    move || form.values.get().#ident.clone()
+                })
+            };
+            let list_change = quote! {
+                ::leptos::prelude::Callback::new({
+                    let form = form.get_value();
+                    move |val: ::std::vec::Vec<::std::string::String>| {
+                        form.set_values.update(|c| c.#ident = val);
+                        form.validate_field(#name);
+                    }
+                })
+            };
+
+            let widget = if spec.input_type.as_deref() == Some("array") {
+                quote! {
+                    <admin_ui::ArrayStringInput
+                        items=#list_signal
+                        on_change=#list_change
+                        has_error=#error_signal
+                    />
+                }
+            } else if let Some(options) = &spec.select_options {
+                let option_tokens: Vec<TokenStream2> = options
+                    .iter()
+                    .map(|(value, option_label)| {
+                        quote! {
+                            ::admin_ui::SelectOption {
+                                value: #value.to_string(),
+                                label: #option_label.to_string(),
+                            }
+                        }
+                    })
+                    .collect();
+                quote! {
+                    <admin_ui::MultiTagSelectInput
+                        id=#field_id.to_string()
+                        values=#list_signal
+                        on_change=#list_change
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                        suggestions=::std::vec![#(#option_tokens),*]
+                        allow_custom=false
+                    />
+                }
+            } else {
+                quote! {
+                    <admin_ui::MultiTagSelectInput
+                        id=#field_id.to_string()
+                        values=#list_signal
+                        on_change=#list_change
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                    />
+                }
+            };
+
+            form_fields.push(quote! {
+                <admin_ui::FormItem>
+                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    #widget
+                    <admin_ui::FormMessage error=#message_signal />
+                </admin_ui::FormItem>
+            });
+            continue;
+        }
+
+        if kind == FieldKind::Bool {
+            form_fields.push(quote! {
+                <admin_ui::FormItem>
+                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Switch
+                        id=#field_id.to_string()
+                        checked=::leptos::prelude::Signal::derive({
+                            let form = form.get_value();
+                            move || form.values.get().#ident
+                        })
+                        on_change=::leptos::prelude::Callback::new({
+                            let form = form.get_value();
+                            move |val: bool| {
+                                form.set_values.update(|c| c.#ident = val);
+                                form.set_field_touched(#name);
+                                form.validate_field(#name);
+                            }
+                        })
+                    />
+                    <admin_ui::FormMessage error=#message_signal />
+                </admin_ui::FormItem>
+            });
+            continue;
+        }
+
+        if kind == FieldKind::NullableBool {
+            form_fields.push(quote! {
+                <admin_ui::FormItem>
+                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::NullableBooleanInput
+                        id=#field_id.to_string()
+                        value=::leptos::prelude::Signal::derive({
+                            let form = form.get_value();
+                            move || form.values.get().#ident
+                        })
+                        on_change=::leptos::prelude::Callback::new({
+                            let form = form.get_value();
+                            move |val: ::std::option::Option<bool>| {
+                                form.set_values.update(|c| c.#ident = val);
+                                form.validate_field(#name);
+                            }
+                        })
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                    />
+                    <admin_ui::FormMessage error=#message_signal />
+                </admin_ui::FormItem>
+            });
+            continue;
+        }
+
+        let value_signal = match kind {
+            FieldKind::Text | FieldKind::Email | FieldKind::Select => quote! {
+                ::leptos::prelude::Signal::derive({
+                    let form = form.get_value();
+                    move || form.values.get().#ident.clone()
+                })
+            },
+            FieldKind::Number => quote! {
+                ::leptos::prelude::Signal::derive({
+                    let form = form.get_value();
+                    move || ::std::string::ToString::to_string(&form.values.get().#ident)
+                })
+            },
+            _ => unreachable!(),
         };
 
         if let Some(options) = &spec.select_options {
@@ -517,6 +1071,67 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     <admin_ui::FormMessage error=#message_signal />
                 </admin_ui::FormItem>
             });
+        } else if kind == FieldKind::Text
+            && matches!(
+                spec.input_type.as_deref(),
+                Some("date" | "time" | "datetime" | "datetime-local" | "color")
+            )
+        {
+            let string_change = quote! {
+                ::leptos::prelude::Callback::new({
+                    let form = form.get_value();
+                    move |val: ::std::string::String| {
+                        form.set_values.update(|c| c.#ident = val);
+                        form.validate_field(#name);
+                    }
+                })
+            };
+            let picker = match spec.input_type.as_deref() {
+                Some("date") => quote! {
+                    <admin_ui::DatePicker
+                        id=#field_id.to_string()
+                        value=#value_signal
+                        on_change=#string_change
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                    />
+                },
+                Some("time") => quote! {
+                    <admin_ui::TimePicker
+                        id=#field_id.to_string()
+                        value=#value_signal
+                        on_change=#string_change
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                    />
+                },
+                Some("datetime" | "datetime-local") => quote! {
+                    <admin_ui::DateTimePicker
+                        id=#field_id.to_string()
+                        value=#value_signal
+                        on_change=#string_change
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                    />
+                },
+                Some("color") => quote! {
+                    <admin_ui::ColorPicker
+                        id=#field_id.to_string()
+                        value=#value_signal
+                        on_change=#string_change
+                        on_blur=#blur_handler
+                        has_error=#error_signal
+                    />
+                },
+                _ => unreachable!(),
+            };
+            form_fields.push(quote! {
+                <admin_ui::FormItem>
+                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    #picker
+                    <admin_ui::FormMessage error=#message_signal />
+                </admin_ui::FormItem>
+            });
         } else {
             let input_type = match kind {
                 FieldKind::Email => "email".to_string(),
@@ -542,19 +1157,6 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         })
                     }
                 }
-                FieldKind::Bool => quote! {
-                    ::leptos::prelude::Callback::new({
-                        let form = form.get_value();
-                        move |val: ::std::string::String| {
-                            let parsed = matches!(
-                                val.trim().to_ascii_lowercase().as_str(),
-                                "true" | "1" | "yes" | "on"
-                            );
-                            form.set_values.update(|c| c.#ident = parsed);
-                            form.validate_field(#name);
-                        }
-                    })
-                },
                 _ => quote! {
                     ::leptos::prelude::Callback::new({
                         let form = form.get_value();
@@ -658,6 +1260,10 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
                 fn editable_select_fields() -> ::std::vec::Vec<::admin_core::SelectFieldMeta> {
                     ::std::vec![#(#select_meta_items),*]
+                }
+
+                fn reference_fields() -> ::std::vec::Vec<::admin_core::ReferenceFieldMeta> {
+                    ::std::vec![#(#reference_meta_items),*]
                 }
 
                 #parent_impl
@@ -776,5 +1382,76 @@ mod tests {
         assert!(tokens.contains("WidgetPage"));
         assert!(tokens.contains("fn parent_id"));
         assert!(tokens.contains("fn kanban_group_field"));
+        assert!(tokens.contains("fn reference_fields"));
+    }
+
+    #[test]
+    fn generates_relational_and_specialized_inputs() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[admin(resource = "tickets", label = "Tickets")]
+            pub struct Ticket {
+                #[admin(id, readonly)]
+                pub id: u64,
+                #[admin(reference = "customers", reference_label = "name", required)]
+                pub customer_id: u64,
+                #[admin(reference = "users")]
+                pub assignee_id: Option<u64>,
+                pub active: bool,
+                pub verified: Option<bool>,
+                pub tags: Vec<String>,
+                #[admin(select = "a:A,b:B")]
+                pub labels: Vec<String>,
+                #[admin(input = "array")]
+                pub steps: Vec<String>,
+                #[admin(input = "date")]
+                pub due: String,
+                #[admin(input = "time")]
+                pub at_time: String,
+                #[admin(input = "datetime")]
+                pub scheduled: String,
+                #[admin(input = "color")]
+                pub color: String,
+            }
+        };
+        let tokens = expand(&input).expect("expansion failed");
+        syn::parse2::<syn::File>(tokens.clone()).expect("valid rust");
+        let text = tokens.to_string();
+        assert!(text.contains("ReferenceAutocompleteInput"));
+        assert!(text.contains("Switch"));
+        assert!(text.contains("NullableBooleanInput"));
+        assert!(text.contains("MultiTagSelectInput"));
+        assert!(text.contains("ArrayStringInput"));
+        assert!(text.contains("DatePicker"));
+        assert!(text.contains("TimePicker"));
+        assert!(text.contains("DateTimePicker"));
+        assert!(text.contains("ColorPicker"));
+        assert!(text.contains("ReferenceFieldMeta"));
+    }
+
+    #[test]
+    fn rejects_invalid_reference_annotations() {
+        let bad_type: DeriveInput = syn::parse_quote! {
+            pub struct Bad {
+                #[admin(reference = "customers")]
+                pub flag: bool,
+            }
+        };
+        assert!(expand(&bad_type).is_err());
+
+        let empty_ref: DeriveInput = syn::parse_quote! {
+            pub struct EmptyRef {
+                #[admin(reference = "   ")]
+                pub customer_id: u64,
+            }
+        };
+        assert!(expand(&empty_ref).is_err());
+
+        let orphan_label: DeriveInput = syn::parse_quote! {
+            pub struct OrphanLabel {
+                #[admin(reference_label = "name")]
+                pub customer_id: u64,
+            }
+        };
+        assert!(expand(&orphan_label).is_err());
     }
 }

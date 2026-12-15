@@ -29,6 +29,18 @@ impl SelectFieldMeta {
     }
 }
 
+/// Metadata for a `#[admin(reference = "...")]` foreign-key field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceFieldMeta {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub target_resource: &'static str,
+    /// Optional explicit display field on the target record (for example
+    /// `"name"`). When `None`, pickers inspect common label keys and fall back
+    /// to the record ID.
+    pub label_field: Option<&'static str>,
+}
+
 /// Navigation metadata used by the app shell and command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceMeta {
@@ -83,6 +95,12 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
 
     /// Every `#[admin(select = "...")]` field, for kanban grouping and bulk menus.
     fn editable_select_fields() -> Vec<SelectFieldMeta> {
+        Vec::new()
+    }
+
+    /// Every `#[admin(reference = "...")]` foreign-key field, for relational
+    /// pickers and schema inspection.
+    fn reference_fields() -> Vec<ReferenceFieldMeta> {
         Vec::new()
     }
 

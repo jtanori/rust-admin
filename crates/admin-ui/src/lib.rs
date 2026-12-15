@@ -7,6 +7,7 @@
 
 pub mod admin_client;
 pub mod app_shell;
+pub mod array_input;
 pub mod auth_views;
 pub mod badge;
 pub mod bulk_toolbar;
@@ -38,6 +39,7 @@ pub mod visual_filter;
 
 pub use admin_client::*;
 pub use app_shell::*;
+pub use array_input::*;
 pub use auth_views::*;
 pub use badge::*;
 pub use bulk_toolbar::*;
