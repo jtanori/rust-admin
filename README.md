@@ -8,20 +8,22 @@
 
 ## What's in the box
 
-12 crates, 2 example applications, one workspace:
+14 crates, 2 example applications, one workspace:
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `admin-core` | `DataProvider` contract, resource metadata, RBAC/ABAC policies, RFC 4180 + BOM CSV export, revision diffs, smart query DSL, DFS tree flattening, SSE wire types |
+| `admin-core` | `DataProvider` contract, resource metadata, RBAC/ABAC policies, RFC 4180 CSV import **and** export, aggregation, exact calendar math, revision diffs, smart query DSL, DFS tree flattening, SSE wire types |
 | `admin-macros` | `#[derive(AdminResource)]` — columns, validation, reflection, in-place mutation, Kanban metadata, generated Leptos forms and page components |
 | `admin-forms` | Headless reactive form state, dirty/touched tracking, field-level validation |
 | `admin-query` | Stale-while-revalidate cache, 0 ms optimistic mutations with atomic rollback, foreign-key `DataLoader` batching |
-| `admin-ui` | shadcn-style primitives: button, badge, input, select, sheet, dialog, toast, command palette, app shell, login, audit drawer, bulk toolbar, Kanban, saved views, revision timeline, presence, wizard, upload zone, reference field |
-| `admin-grid` | Virtual windowing math, bulk selection, 100k-row data grid, spreadsheet inline editing, virtualized tree grid |
+| `admin-ui` | shadcn-style primitives: button, badge, input, select, sheet, dialog, toast, command palette, app shell, login, audit drawer, bulk toolbar, Kanban, saved views, revision timeline, presence, wizard, upload zone, reference field, CSV import dialog, first-run setup wizard, typed `_admin` client |
+| `admin-grid` | Virtual windowing math, bulk selection, 100k-row data grid, spreadsheet inline editing, virtualized tree grid, real footer aggregates, density and column visibility |
 | `admin-leptos` | `use_list`, `AuthController`, `AuditController`, `UndoRedoController`, live SSE feed, global shortcuts, `resource_page::<T>()` |
 | `admin-rest` | `RestDataProvider` (gloo-net) with RBAC + chaos headers, plus `ResilientDataProvider` (REST with in-memory fallback) |
-| `admin-axum` | Drop-in CRUD + batch + `/many` endpoints for any `AdminResource`, RBAC guards, SSE broadcast |
-| `admin-sqlx` | SQL-injection-proof `QueryBuilder` statements for PostgreSQL and SQLite (column whitelisting) |
+| `admin-axum` | Drop-in CRUD + batch + `/many` endpoints for any `AdminResource`, server-side session auth, `/api/_admin` setup + connection control plane, SSE broadcast |
+| `admin-auth` | Argon2id password hashing, HMAC-SHA256 session tokens, first-run bootstrap, user + auth-event stores |
+| `admin-db` | `StorageBackend<T>` over in-memory, SQLite and PostgreSQL, connection registry with real probes and live backend switching |
+| `admin-sqlx` | SQL-injection-proof `QueryBuilder` statements for PostgreSQL and SQLite (column whitelisting), plus MongoDB/Firestore query translators |
 | `admin-dashboard` | Pure-Rust SVG area charts, sparklines, KPI cards, distribution bars |
 | `admin-cli` | `cargo admin new resource <Name>` scaffolding in milliseconds |
 
@@ -57,6 +59,10 @@ The frontend talks to `http://127.0.0.1:3000/api`. If the backend is not running
 **automatically falls back** to an in-memory dataset and the telemetry bar shows
 `In-memory fallback` instead of `Axum REST · :3000`.
 
+The demo runs with `AuthMode::DevelopmentHeader`, so the RBAC switcher in the
+command palette works without accounts. Session auth (`secure_auth`) is what
+production uses; see [Authentication & sessions](docs/src/enterprise/authentication.md).
+
 ### What to try
 
 1. **⌘K / Ctrl+K** — command palette: jump between resources, switch RBAC role, toggle chaos mode.
@@ -67,6 +73,9 @@ The frontend talks to `http://127.0.0.1:3000/api`. If the backend is not running
 6. **Quick Edit** — slide-over form with live validation, revision history and audit logging.
 7. **⌘Z / ⌘⇧Z** — time-travel undo/redo with compensating backend updates.
 8. **Tick "Simulate HTTP 500"** — watch the optimistic row and the 5,000-row batch snap back atomically.
+9. **⚙ View** — switch density (the grid re-measures), hide columns, and add real footer aggregates.
+10. **⬆ Import** — paste CSV, map headers to columns, watch read-only columns get refused, then create rows for real.
+11. **Setup** — test/activate a database, create the first admin (session mode), review the RBAC matrix, reseed rows.
 
 ---
 

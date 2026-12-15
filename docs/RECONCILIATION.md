@@ -77,3 +77,22 @@ complete. Each is rebuilt for real or reported as missing.
 | M4 | Theme tokens/configurator, i18n, grouped navigation + breadcrumbs, federated search, tour, measured telemetry |
 | M5 | JSON-Schema forms (documented subset), inference + OpenAPI + `cargo admin infer`, Markdown/JSON editors, AI provider contract, relationship helpers |
 | M6 | `rust-admin` facade with feature flags, docs, 18-file audit with measured-only performance |
+
+## 6. Status
+
+| Gate | State | Evidence |
+| :--- | :--- | :--- |
+| M0 | **done** | workspace committed, baseline logs from `scripts/prep_phase0_audit.sh`, `sqlx` 0.8 |
+| M1 | **done** | `admin-db` (InMemory/SQLite/Postgres) + registry + real probes; `StorageBackend` router; Postgres round trip passes against the 5435 container (2 tests); Mongo/Firestore translated to query builders, drivers reported `MISSING` |
+| M2 | **done** | `admin-auth` (Argon2id, HMAC sessions, user store), `/api/_admin/auth/*`, `/api/_admin/setup`, session-mode tests (401/409/403/demotion/disabled), first-run wizard + typed client |
+| M3 | **in progress** | aggregation, calendar math, RFC 4180 import, density, column visibility, footer aggregates, preferences persistence, import dialog, `Order.placed_on` + `calendar` attribute. Remaining: calendar view mode, master-detail split view, visual filter builder |
+
+### Honest gaps to carry into the audit
+
+* The demo runs in development-header mode; session auth is implemented and
+  tested but the demo does not use it.
+* `admin-dashboard` charts still plot hardcoded illustrative series; row counts
+  are props, the trends are not measured.
+* Mongo and Firestore are query translators only; no driver is implemented.
+* Calendar, master-detail, filter builder, theme tokens, i18n, global search,
+  tour, telemetry, AI providers and JSON-Schema forms are pending their gates.

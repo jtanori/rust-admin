@@ -19,12 +19,14 @@
 - [Virtual data grid](views-and-components/virtual-datagrid.md)
 - [Kanban & trees](views-and-components/kanban-and-trees.md)
 - [Bulk actions & export](views-and-components/bulk-actions-and-export.md)
+- [Grid presentation, aggregates & CSV import](views-and-components/grid-presentation-and-import.md)
 - [Command palette & keyboard UX](views-and-components/command-palette-and-ux.md)
 - [Analytics dashboard](views-and-components/analytics-dashboard.md)
 
 # Enterprise
 
 - [RBAC & ABAC policies](enterprise/rbac-and-abac-policies.md)
+- [Authentication & sessions](enterprise/authentication.md)
 - [Revision history & diffs](enterprise/revision-history-and-diffs.md)
 - [Realtime SSE & locking](enterprise/realtime-sse-and-locking.md)
 
@@ -32,6 +34,7 @@
 
 - [The cargo-admin CLI](backend-and-cli/cargo-admin-cli.md)
 - [The Axum CRUD router](backend-and-cli/axum-crud-router.md)
+- [Setup wizard & database connections](backend-and-cli/setup-and-connections.md)
 - [The SQLx adapter](backend-and-cli/sqlx-database-adapter.md)
 
 # Recipes
