@@ -181,15 +181,14 @@ async fn seed(
             }
         }
         let keep = body.keep.min(stats.seed_capacity as usize);
-        switch
+        let rows = switch
             .seed_limit(keep)
             .await
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-        let after = switch.stats().await;
         seeded.push(ResourceSeed {
-            name: after.name,
-            rows: after.rows,
-            seed_capacity: after.seed_capacity,
+            name: stats.name,
+            rows,
+            seed_capacity: stats.seed_capacity,
         });
     }
 

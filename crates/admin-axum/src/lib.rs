@@ -51,9 +51,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
     convert::Infallible,
+    ops::Deref,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, RwLockReadGuard};
 use tower_http::cors::CorsLayer;
 
 pub use admin_core::{DeltaKind, EntityDelta};
@@ -133,14 +134,43 @@ fn parse_record_id(raw: &str) -> RecordId {
     }
 }
 
+enum ActiveBackend<'a, T: AdminResource> {
+    Static(&'a Arc<dyn StorageBackend<T>>),
+    Guarded(RwLockReadGuard<'a, Arc<dyn StorageBackend<T>>>),
+}
+
+impl<T: AdminResource> Deref for ActiveBackend<'_, T> {
+    type Target = dyn StorageBackend<T>;
+
+    fn deref(&self) -> &Self::Target {
+        let arc: &Arc<dyn StorageBackend<T>> = match self {
+            Self::Static(backend) => backend,
+            Self::Guarded(guard) => guard,
+        };
+        arc.as_ref()
+    }
+}
+
 /// State shared by every handler: the live backend plus the auth policy.
 #[derive(Clone)]
 pub struct ResourceState<T: AdminResource> {
     pub backend: Arc<dyn StorageBackend<T>>,
     pub auth: Arc<auth::AuthGuard>,
+    switchable: Option<Arc<switch::SwitchableBackend<T>>>,
 }
 
 impl<T: AdminResource> ResourceState<T> {
+    fn from_switchable(backend: Arc<switch::SwitchableBackend<T>>, auth: auth::AuthGuard) -> Self
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        Self {
+            backend: backend.clone(),
+            auth: Arc::new(auth),
+            switchable: Some(backend),
+        }
+    }
+
     /// Reads are allowed for any authenticated user; in session mode an
     /// anonymous request is rejected instead of silently downgraded.
     fn ensure_read(&self, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
@@ -150,11 +180,32 @@ impl<T: AdminResource> ResourceState<T> {
             Ok(())
         }
     }
+
+    /// Acquires the active inner backend, holding `SwitchableBackend`'s read
+    /// guard when present so a concurrent swap waits until the handler finishes
+    /// writing, reading back rows, and emitting SSE deltas.
+    async fn acquire_backend(&self) -> ActiveBackend<'_, T> {
+        match &self.switchable {
+            Some(switchable) => ActiveBackend::Guarded(switchable.read().await),
+            None => ActiveBackend::Static(&self.backend),
+        }
+    }
 }
 
 /// Builds the per-resource router with every CRUD and batch endpoint, backed by
 /// any [`StorageBackend`].
 pub fn create_admin_router<T>(backend: Arc<dyn StorageBackend<T>>, auth: auth::AuthGuard) -> Router
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    router_with_state(ResourceState {
+        backend,
+        auth: Arc::new(auth),
+        switchable: None,
+    })
+}
+
+fn router_with_state<T>(state: ResourceState<T>) -> Router
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
@@ -169,10 +220,7 @@ where
                 .put(update_record::<T>)
                 .delete(delete_record::<T>),
         )
-        .with_state(ResourceState {
-            backend,
-            auth: Arc::new(auth),
-        })
+        .with_state(state)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -249,7 +297,8 @@ where
         return Err(deny(role, "create records"));
     }
 
-    let created = state.backend.create(payload).await.map_err(to_http)?;
+    let backend = state.acquire_backend().await;
+    let created = backend.create(payload).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -257,6 +306,7 @@ where
         id: Some(created.record_id().to_string()),
         payload: serde_json::to_value(&created).ok(),
     });
+    drop(backend);
 
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -281,7 +331,8 @@ where
     }
 
     let id = parse_record_id(&id);
-    let updated = state.backend.update(&id, payload).await.map_err(to_http)?;
+    let backend = state.acquire_backend().await;
+    let updated = backend.update(&id, payload).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -289,6 +340,7 @@ where
         id: Some(id.to_string()),
         payload: serde_json::to_value(&updated).ok(),
     });
+    drop(backend);
 
     Ok(Json(updated))
 }
@@ -312,7 +364,8 @@ where
     }
 
     let id = parse_record_id(&id);
-    state.backend.delete(&id).await.map_err(to_http)?;
+    let backend = state.acquire_backend().await;
+    backend.delete(&id).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -320,6 +373,7 @@ where
         id: Some(id.to_string()),
         payload: None,
     });
+    drop(backend);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -342,13 +396,10 @@ where
         return Err(conflict());
     }
 
-    let updated = state
-        .backend
-        .batch_update(&request)
-        .await
-        .map_err(to_http)?;
+    let backend = state.acquire_backend().await;
+    let updated = backend.batch_update(&request).await.map_err(to_http)?;
 
-    if let Ok(rows) = state.backend.get_many(&request.ids).await {
+    if let Ok(rows) = backend.get_many(&request.ids).await {
         for row in rows.iter().take(64) {
             live_hub().emit(EntityDelta {
                 resource: T::RESOURCE_NAME.to_string(),
@@ -358,6 +409,7 @@ where
             });
         }
     }
+    drop(backend);
 
     Ok(Json(updated))
 }
@@ -380,11 +432,8 @@ where
         return Err(conflict());
     }
 
-    let removed = state
-        .backend
-        .batch_delete(&request)
-        .await
-        .map_err(to_http)?;
+    let backend = state.acquire_backend().await;
+    let removed = backend.batch_delete(&request).await.map_err(to_http)?;
 
     for id in &request.ids {
         live_hub().emit(EntityDelta {
@@ -394,6 +443,7 @@ where
             payload: None,
         });
     }
+    drop(backend);
 
     Ok(Json(removed))
 }
@@ -521,13 +571,11 @@ impl AdminAxumRouter {
         let switchable = Arc::new(switch::SwitchableBackend::<T>::new(Arc::new(
             InMemoryBackend::new(seed.clone()),
         )));
-        let backend: Arc<dyn StorageBackend<T>> = switchable.clone();
+        let state = ResourceState::from_switchable(switchable.clone(), self.auth.clone());
 
         self.switches
             .push(Arc::new(switch::SwitchTarget::<T>::new(switchable, seed)));
-        self.router = self
-            .router
-            .nest(&path, create_admin_router::<T>(backend, self.auth.clone()));
+        self.router = self.router.nest(&path, router_with_state::<T>(state));
         self
     }
 
@@ -598,9 +646,13 @@ impl AdminAxumRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use admin_core::ColumnDef;
+    use admin_core::config::{ConnectionStatus, DatabaseDriver};
+    use admin_core::{ColumnDef, RestListQuery};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
     use tower::ServiceExt;
 
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1432,5 +1484,237 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_json(admin).await["role"], "Admin");
+    }
+
+    struct Barrier {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl Barrier {
+        fn new() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            (
+                Self {
+                    entered: Mutex::new(Some(entered_tx)),
+                    release: Mutex::new(Some(release_rx)),
+                },
+                entered_rx,
+                release_tx,
+            )
+        }
+
+        async fn pause(&self) {
+            if let Some(tx) = self.entered.lock().await.take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().await.take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+        }
+    }
+
+    struct BlockingBackend {
+        inner: InMemoryBackend<Widget>,
+        on_create: Option<Barrier>,
+        on_get_many: Option<Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend<Widget> for BlockingBackend {
+        fn driver_kind(&self) -> DatabaseDriver {
+            self.inner.driver_kind()
+        }
+
+        async fn health_check(&self) -> ConnectionStatus {
+            self.inner.health_check().await
+        }
+
+        async fn list(&self, query: &RestListQuery) -> Result<GetListResult<Widget>, DataError> {
+            self.inner.list(query).await
+        }
+
+        async fn get_one(&self, id: &RecordId) -> Result<Widget, DataError> {
+            self.inner.get_one(id).await
+        }
+
+        async fn get_many(&self, ids: &[RecordId]) -> Result<Vec<Widget>, DataError> {
+            if let Some(barrier) = &self.on_get_many {
+                barrier.pause().await;
+            }
+            self.inner.get_many(ids).await
+        }
+
+        async fn create(&self, record: Widget) -> Result<Widget, DataError> {
+            if let Some(barrier) = &self.on_create {
+                barrier.pause().await;
+            }
+            self.inner.create(record).await
+        }
+
+        async fn update(&self, id: &RecordId, record: Widget) -> Result<Widget, DataError> {
+            self.inner.update(id, record).await
+        }
+
+        async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
+            self.inner.delete(id).await
+        }
+
+        async fn batch_delete(&self, req: &BatchDeleteRequest) -> Result<usize, DataError> {
+            self.inner.batch_delete(req).await
+        }
+
+        async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+            self.inner.batch_update(req).await
+        }
+    }
+
+    fn post_json(uri: &str, body: &'static str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-admin-role", "Editor")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn collect_deltas_for(
+        receiver: &mut broadcast::Receiver<EntityDelta>,
+        target_ids: &[&str],
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(delta) => {
+                    if let Some(id) = delta.id {
+                        if target_ids.contains(&id.as_str()) {
+                            seen.push(id);
+                        }
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty)
+                | Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn swap_waits_for_in_flight_create_and_delta() {
+        let mut deltas = live_hub().subscribe();
+        let (barrier, entered_rx, release_tx) = Barrier::new();
+        let blocking = BlockingBackend {
+            inner: InMemoryBackend::new(Vec::new()),
+            on_create: Some(barrier),
+            on_get_many: None,
+        };
+        let switchable = Arc::new(switch::SwitchableBackend::new(Arc::new(blocking)));
+        let state = ResourceState::from_switchable(switchable.clone(), AuthGuard::development());
+        let router = router_with_state(state);
+
+        let first = router.clone();
+        let first_req = post_json("/", r#"{"id":99421,"name":"InFlight","status":"Active"}"#);
+        let in_flight = tokio::spawn(async move { first.oneshot(first_req).await.unwrap() });
+
+        timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (swapped_tx, mut swapped_rx) = oneshot::channel();
+        let switch_for_swap = switchable.clone();
+        let swap_task = tokio::spawn(async move {
+            let replacement = Arc::new(InMemoryBackend::new(Vec::new()));
+            switch_for_swap.swap(replacement).await;
+            let _ = swapped_tx.send(());
+        });
+
+        let pending = timeout(Duration::from_millis(50), &mut swapped_rx).await;
+        assert!(pending.is_err(), "swap must wait for in-flight create");
+
+        let second_req = post_json("/", r#"{"id":99422,"name":"AfterSwap","status":"Active"}"#);
+        let after_swap = tokio::spawn(async move { router.oneshot(second_req).await.unwrap() });
+
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(2), swapped_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut seen = collect_deltas_for(&mut deltas, &["99421", "99422"]);
+        assert_eq!(seen.first().map(String::as_str), Some("99421"));
+
+        let first_response = in_flight.await.unwrap();
+        assert_eq!(first_response.status(), StatusCode::CREATED);
+        let second_response = after_swap.await.unwrap();
+        assert_eq!(second_response.status(), StatusCode::CREATED);
+        swap_task.await.unwrap();
+
+        seen.extend(collect_deltas_for(&mut deltas, &["99421", "99422"]));
+        assert_eq!(seen, vec!["99421", "99422"]);
+
+        let rows = switchable.list(&RestListQuery::default()).await.unwrap();
+        let ids: Vec<u64> = rows.data.into_iter().map(|widget| widget.id).collect();
+        assert_eq!(ids, vec![99_422]);
+    }
+
+    #[tokio::test]
+    async fn swap_waits_for_batch_update_get_many_and_emit() {
+        let mut deltas = live_hub().subscribe();
+        let (barrier, entered_rx, release_tx) = Barrier::new();
+        let seed = vec![Widget {
+            id: 99_423,
+            name: "Batch".into(),
+            status: "Active".into(),
+        }];
+        let blocking = BlockingBackend {
+            inner: InMemoryBackend::new(seed),
+            on_create: None,
+            on_get_many: Some(barrier),
+        };
+        let switchable = Arc::new(switch::SwitchableBackend::new(Arc::new(blocking)));
+        let state = ResourceState::from_switchable(switchable.clone(), AuthGuard::development());
+        let router = router_with_state(state);
+
+        let body = r#"{"ids":[99423],"field":"status","value":"Archived"}"#;
+        let req = post_json("/batch-update", body);
+        let batch = tokio::spawn(async move { router.oneshot(req).await.unwrap() });
+
+        timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (swapped_tx, mut swapped_rx) = oneshot::channel();
+        let switch_for_swap = switchable.clone();
+        let swap_task = tokio::spawn(async move {
+            let replacement = Arc::new(InMemoryBackend::new(Vec::new()));
+            switch_for_swap.swap(replacement).await;
+            let _ = swapped_tx.send(());
+        });
+
+        let pending = timeout(Duration::from_millis(50), &mut swapped_rx).await;
+        assert!(pending.is_err(), "swap must wait for batch_update");
+
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(2), swapped_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let seen = collect_deltas_for(&mut deltas, &["99423"]);
+        assert_eq!(seen, vec!["99423"]);
+
+        let response = batch.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, 1);
+        swap_task.await.unwrap();
+
+        let rows = switchable.list(&RestListQuery::default()).await.unwrap();
+        assert!(rows.data.is_empty());
     }
 }

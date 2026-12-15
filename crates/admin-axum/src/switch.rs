@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::sync::{Arc, RwLock as StdRwLock};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockReadGuard};
 
 /// Holds whichever [`StorageBackend`] is currently active for one resource.
 ///
@@ -32,13 +32,25 @@ impl<T: AdminResource> SwitchableBackend<T> {
         }
     }
 
+    /// Clones the currently active backend handle.
+    ///
+    /// Prefer [`Self::read`] when a concurrent [`Self::swap`] must wait until
+    /// an operation (and any follow-up work such as emitting SSE deltas) has
+    /// completed.
     pub async fn current(&self) -> Arc<dyn StorageBackend<T>> {
         self.current.read().await.clone()
     }
 
+    /// Holds the read lock on the active backend until the guard is dropped,
+    /// so a concurrent [`Self::swap`] waits for the caller to finish.
+    pub async fn read(&self) -> RwLockReadGuard<'_, Arc<dyn StorageBackend<T>>> {
+        self.current.read().await
+    }
+
     pub async fn swap(&self, backend: Arc<dyn StorageBackend<T>>) {
         let driver = backend.driver_kind();
-        *self.current.write().await = backend;
+        let mut current = self.current.write().await;
+        *current = backend;
         if let Ok(mut current_driver) = self.driver.write() {
             *current_driver = driver;
         }
@@ -58,39 +70,39 @@ where
     }
 
     async fn health_check(&self) -> ConnectionStatus {
-        self.current().await.health_check().await
+        self.current.read().await.health_check().await
     }
 
     async fn list(&self, query: &RestListQuery) -> Result<GetListResult<T>, DataError> {
-        self.current().await.list(query).await
+        self.current.read().await.list(query).await
     }
 
     async fn get_one(&self, id: &RecordId) -> Result<T, DataError> {
-        self.current().await.get_one(id).await
+        self.current.read().await.get_one(id).await
     }
 
     async fn get_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError> {
-        self.current().await.get_many(ids).await
+        self.current.read().await.get_many(ids).await
     }
 
     async fn create(&self, record: T) -> Result<T, DataError> {
-        self.current().await.create(record).await
+        self.current.read().await.create(record).await
     }
 
     async fn update(&self, id: &RecordId, record: T) -> Result<T, DataError> {
-        self.current().await.update(id, record).await
+        self.current.read().await.update(id, record).await
     }
 
     async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
-        self.current().await.delete(id).await
+        self.current.read().await.delete(id).await
     }
 
     async fn batch_delete(&self, req: &BatchDeleteRequest) -> Result<usize, DataError> {
-        self.current().await.batch_delete(req).await
+        self.current.read().await.batch_delete(req).await
     }
 
     async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
-        self.current().await.batch_update(req).await
+        self.current.read().await.batch_update(req).await
     }
 }
 
