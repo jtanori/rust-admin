@@ -207,9 +207,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     }
                 }
             }
-            // Derived caches (reference sub-tables) key off this counter so a
-            // live-feed change reaches them without waiting for a remount.
-            query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
+            // Note: bumps for live deltas are app-level (see the LiveFeed
+            // revision effect in the host app) — a page handler only ever
+            // sees deltas for its own resource, while derived caches of
+            // other resources (reference sub-tables) need them too.
         });
     }
 
@@ -240,15 +241,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             undo_generation.set(None);
             return None;
         }
-        let outcome = if redo {
-            controller.redo(set_data, provider.get_value())
-        } else {
-            controller.undo(set_data, provider.get_value())
-        };
-        if outcome.is_some() {
+        // Bump after each compensating write commits: the local rows change
+        // immediately, but revision-keyed caches read the provider and must
+        // not settle on pre-write rows fetched during the window.
+        let on_committed = move || {
             query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
+        };
+        if redo {
+            controller.redo(set_data, provider.get_value(), on_committed)
+        } else {
+            controller.undo(set_data, provider.get_value(), on_committed)
         }
-        outcome
     };
 
     if let Some(shortcuts) = shortcuts {
@@ -599,21 +602,34 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
         leptos::task::spawn_local(async move {
             let mut created: Vec<T> = Vec::new();
+            let mut committed = 0usize;
             let mut failed = 0usize;
             for payload in payloads {
                 match provider.create_raw(T::RESOURCE_NAME, payload).await {
-                    Ok(value) => match serde_json::from_value::<T>(value) {
-                        Ok(record) => created.push(record),
-                        Err(error) => {
-                            failed += 1;
-                            toaster.error("Imported row could not be parsed", error.to_string());
+                    Ok(value) => {
+                        // The create committed even if its response cannot be
+                        // deserialized into `T` — count it for invalidation.
+                        committed += 1;
+                        match serde_json::from_value::<T>(value) {
+                            Ok(record) => created.push(record),
+                            Err(error) => {
+                                failed += 1;
+                                toaster
+                                    .error("Imported row could not be parsed", error.to_string());
+                            }
                         }
-                    },
+                    }
                     Err(error) => {
                         failed += 1;
                         toaster.error("Import row rejected", error.to_string());
                     }
                 }
+            }
+
+            // A committed create changes the store whether or not the row
+            // made it into the grid — invalidate on commit, not on parse.
+            if committed > 0 {
+                query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
             }
 
             let imported = created.len();
@@ -631,7 +647,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     format!("CSV import of {total} rows"),
                     AuditStatus::Committed,
                 );
-                query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
                 toaster.success(
                     format!("Imported {imported} rows"),
                     if failed > 0 {
