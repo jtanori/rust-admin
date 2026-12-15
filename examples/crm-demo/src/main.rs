@@ -44,7 +44,12 @@ pub fn App() -> impl IntoView {
         .with_chaos_signal(simulate_error)
         .with_role_signal(auth.role);
 
-    let resilient = Arc::new(ResilientDataProvider::new(remote, local));
+    let cache_for_state_change = query_client.clone();
+    let resilient = Arc::new(
+        ResilientDataProvider::new(remote, local).with_on_state_change(move |_| {
+            cache_for_state_change.invalidate_all();
+        }),
+    );
     let live = resilient.live();
     let provider: SharedProvider = resilient.clone();
 
@@ -203,8 +208,11 @@ pub fn App() -> impl IntoView {
             set_probe_generation.set(token.wrapping_add(1));
             match result {
                 Ok(_) => {
+                    let was_live = resilient.live().get_untracked();
                     resilient.retry_remote();
-                    cache.invalidate_all();
+                    if was_live {
+                        cache.invalidate_all();
+                    }
                     toaster.success(
                         "Reconnected to Axum",
                         "Live REST queries resumed and open views are refreshing.",

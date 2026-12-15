@@ -28,10 +28,17 @@ pub struct CacheEntry {
     pub total: u64,
 }
 
+#[derive(Clone, Debug)]
+struct StoredEntry {
+    entry: CacheEntry,
+    source_epoch: u64,
+}
+
 /// Opaque pre-mutation snapshot that can be restored verbatim.
 #[derive(Clone, Debug, Default)]
 pub struct CacheSnapshot {
-    entries: Vec<(QueryKey, CacheEntry)>,
+    entries: Vec<(QueryKey, StoredEntry)>,
+    revision: u64,
 }
 
 impl CacheSnapshot {
@@ -46,7 +53,7 @@ impl CacheSnapshot {
 
 #[derive(Clone)]
 pub struct QueryClient {
-    entries: Arc<Mutex<HashMap<QueryKey, CacheEntry>>>,
+    entries: Arc<Mutex<HashMap<QueryKey, StoredEntry>>>,
     pub hits: ReadSignal<u64>,
     set_hits: WriteSignal<u64>,
     pub misses: ReadSignal<u64>,
@@ -91,17 +98,30 @@ impl QueryClient {
         }
     }
 
-    /// Serves a cached page in 0ms when present.
+    /// Serves a cached page in 0ms when present for epoch `0`.
     pub fn get_cached_list<T: DeserializeOwned>(&self, key: &QueryKey) -> Option<GetListResult<T>> {
+        self.get_cached_list_in_epoch(key, 0)
+    }
+
+    /// Serves a cached page in 0ms when present and recorded under
+    /// `source_epoch`. Entries from other provider epochs are treated as misses.
+    pub fn get_cached_list_in_epoch<T: DeserializeOwned>(
+        &self,
+        key: &QueryKey,
+        source_epoch: u64,
+    ) -> Option<GetListResult<T>> {
         let entries = lock(&self.entries);
-        let Some(entry) = entries.get(key) else {
+        let Some(stored) = entries
+            .get(key)
+            .filter(|stored| stored.source_epoch == source_epoch)
+        else {
             drop(entries);
             self.set_misses.update(|count| *count += 1);
             return None;
         };
 
-        let payload = entry.payload.clone();
-        let total = entry.total;
+        let payload = stored.entry.payload.clone();
+        let total = stored.entry.total;
         drop(entries);
 
         match serde_json::from_value::<Vec<T>>(payload) {
@@ -117,33 +137,58 @@ impl QueryClient {
     }
 
     pub fn set_cached_list<T: Serialize>(&self, key: QueryKey, data: &[T], total: u64) {
+        self.set_cached_list_in_epoch(key, data, total, 0);
+    }
+
+    /// Stores a cached page tagged with `source_epoch`.
+    pub fn set_cached_list_in_epoch<T: Serialize>(
+        &self,
+        key: QueryKey,
+        data: &[T],
+        total: u64,
+        source_epoch: u64,
+    ) {
         if let Ok(payload) = serde_json::to_value(data) {
-            lock(&self.entries).insert(key, CacheEntry { payload, total });
+            lock(&self.entries).insert(
+                key,
+                StoredEntry {
+                    entry: CacheEntry { payload, total },
+                    source_epoch,
+                },
+            );
         }
     }
 
     /// Snapshots every cached page for a resource before mutating it.
     pub fn snapshot(&self, resource: &str) -> CacheSnapshot {
+        let revision = self.invalidation_revision.try_get_untracked().unwrap_or(0);
         let entries = lock(&self.entries);
         CacheSnapshot {
             entries: entries
                 .iter()
                 .filter(|(key, _)| key.resource == resource)
-                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .map(|(key, stored)| (key.clone(), stored.clone()))
                 .collect(),
+            revision,
         }
     }
 
     /// Restores a snapshot after a failed mutation and bumps the rollback gauge.
+    ///
+    /// Snapshots captured before the most recent [`Self::invalidate_all`] are
+    /// ignored so a late mutation failure cannot repopulate a cleared cache.
     pub fn rollback(&self, snapshot: CacheSnapshot) {
         if snapshot.is_empty() {
+            return;
+        }
+        if self.invalidation_revision.try_get_untracked() != Some(snapshot.revision) {
             return;
         }
 
         self.set_rollbacks.update(|count| *count += 1);
         let mut entries = lock(&self.entries);
-        for (key, entry) in snapshot.entries {
-            entries.insert(key, entry);
+        for (key, stored) in snapshot.entries {
+            entries.insert(key, stored);
         }
     }
 
@@ -157,10 +202,11 @@ impl QueryClient {
         let target_id = updated.record_id();
         let mut entries = lock(&self.entries);
 
-        for (key, entry) in entries.iter_mut() {
+        for (key, stored) in entries.iter_mut() {
             if key.resource != resource {
                 continue;
             }
+            let entry = &mut stored.entry;
 
             let Ok(mut rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
                 continue;
@@ -195,10 +241,11 @@ impl QueryClient {
     ) {
         let mut entries = lock(&self.entries);
 
-        for (key, entry) in entries.iter_mut() {
+        for (key, stored) in entries.iter_mut() {
             if key.resource != resource {
                 continue;
             }
+            let entry = &mut stored.entry;
 
             let Ok(rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
                 continue;
@@ -228,10 +275,11 @@ impl QueryClient {
     ) {
         let mut entries = lock(&self.entries);
 
-        for (key, entry) in entries.iter_mut() {
+        for (key, stored) in entries.iter_mut() {
             if key.resource != resource {
                 continue;
             }
+            let entry = &mut stored.entry;
 
             let Ok(rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
                 continue;
@@ -266,7 +314,7 @@ impl QueryClient {
     pub fn invalidate_all(&self) {
         lock(&self.entries).clear();
         let revision = self.set_invalidation_revision;
-        revision.update(|rev| *rev = rev.wrapping_add(1));
+        let _ = revision.try_update(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub fn cached_page_count(&self, resource: &str) -> usize {
@@ -402,5 +450,41 @@ mod tests {
         client.invalidate_all();
         assert_eq!(client.cached_page_count("items"), 0);
         assert_eq!(client.invalidation_revision.get_untracked(), 1);
+    }
+
+    #[test]
+    fn rollback_ignores_snapshot_after_invalidate_all() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let key = QueryKey::new("items", &GetListParams::default());
+        client.set_cached_list(
+            key.clone(),
+            &[Item {
+                id: 1,
+                name: "Ada".into(),
+            }],
+            1,
+        );
+        let snapshot = client.snapshot("items");
+        assert!(!snapshot.is_empty());
+
+        client.invalidate_all();
+        client.rollback(snapshot);
+
+        assert_eq!(client.cached_page_count("items"), 0);
+        assert!(client.get_cached_list::<Item>(&key).is_none());
+        assert_eq!(client.rollbacks.get_untracked(), 0);
+    }
+
+    #[test]
+    fn cache_entries_are_isolated_by_source_epoch() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let key = QueryKey::new("items", &GetListParams::default());
+        client.set_cached_list_in_epoch(key.clone(), &Vec::<Item>::new(), 0, 1);
+
+        assert!(client.get_cached_list_in_epoch::<Item>(&key, 0).is_none());
+        assert!(client.get_cached_list_in_epoch::<Item>(&key, 1).is_some());
+        assert!(client.get_cached_list_in_epoch::<Item>(&key, 2).is_none());
     }
 }

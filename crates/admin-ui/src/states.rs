@@ -129,12 +129,23 @@ pub fn EmptyResourceState(
     #[prop(default = 1_000usize)] seed_count: usize,
     #[prop(into, optional)] on_import_click: Option<Callback<()>>,
     #[prop(into, optional)] on_file_dropped: Option<Callback<(String, String)>>,
+    #[prop(into, optional)] drop_generation: Option<Signal<u64>>,
     #[prop(default = DEFAULT_IMPORT_EXTENSIONS)] accepted_extensions: &'static [&'static str],
     #[prop(default = MAX_IMPORT_BYTES)] max_file_bytes: usize,
 ) -> impl IntoView {
     let (dragging, set_dragging) = signal(false);
     let drop_error = RwSignal::new(Option::<String>::None);
     let read_generation = RwSignal::new(0u64);
+
+    if let Some(external) = drop_generation {
+        Effect::new(move |prev: Option<u64>| {
+            let current = external.get();
+            if prev.is_some_and(|prior| prior != current) {
+                read_generation.update(|rev| *rev = rev.wrapping_add(1));
+            }
+            current
+        });
+    }
 
     let singular = resource_singular.unwrap_or_else(|| resource_label.clone());
     let singular_lower = singular.to_ascii_lowercase();
@@ -221,7 +232,14 @@ pub fn EmptyResourceState(
                         {on_create.map(|cb| {
                             let text = create_label.clone();
                             view! {
-                                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
+                                <Button
+                                    variant=ButtonVariant::Primary
+                                    size=ButtonSize::Sm
+                                    on_click=Callback::new(move |_| {
+                                        read_generation.update(|rev| *rev = rev.wrapping_add(1));
+                                        cb.run(());
+                                    })
+                                >
                                     {text}
                                 </Button>
                             }
@@ -232,7 +250,10 @@ pub fn EmptyResourceState(
                                 <Button
                                     variant=ButtonVariant::Secondary
                                     size=ButtonSize::Sm
-                                    on_click=Callback::new(move |_| cb.run(seed_count))
+                                    on_click=Callback::new(move |_| {
+                                        read_generation.update(|rev| *rev = rev.wrapping_add(1));
+                                        cb.run(seed_count);
+                                    })
                                 >
                                     {text}
                                 </Button>
@@ -240,7 +261,14 @@ pub fn EmptyResourceState(
                         })}
                         {on_import_click.map(|cb| {
                             view! {
-                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
+                                <Button
+                                    variant=ButtonVariant::Outline
+                                    size=ButtonSize::Sm
+                                    on_click=Callback::new(move |_| {
+                                        read_generation.update(|rev| *rev = rev.wrapping_add(1));
+                                        cb.run(());
+                                    })
+                                >
                                     "⬆ Import file"
                                 </Button>
                             }

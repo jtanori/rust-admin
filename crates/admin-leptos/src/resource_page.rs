@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::auth_context::{AuditController, AuthController};
 use crate::undo_stack::{UndoCommand, UndoRedoController};
-use crate::use_list::use_list;
+use crate::use_list::{use_list, ListGeneration};
 
 pub trait AdminResourceView: AdminResource + PartialEq + Serialize + DeserializeOwned {
     fn validate(record: &Self) -> Result<(), FieldErrors>;
@@ -85,6 +85,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let set_search = controller.set_search;
     let is_revalidating = controller.is_revalidating;
     let loading = controller.loading;
+    let data_generation = controller.data_generation;
     let list_error = controller.error;
     let error_kind = controller.error_kind;
     let refetch = controller.refetch;
@@ -113,8 +114,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let density = RwSignal::new(preferences.get_value().density);
     let aggregations = RwSignal::new(HashMap::<String, AggregationKind>::new());
     let import_open = RwSignal::new(false);
+    let import_session = RwSignal::new(0u64);
     let dropped_import = RwSignal::new(Option::<(String, String)>::None);
-    let pending_delete = RwSignal::new(Option::<(u64, Vec<RecordId>)>::None);
+    let pending_delete = RwSignal::new(Option::<(ListGeneration, Vec<RecordId>)>::None);
     let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
     let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
@@ -568,82 +570,130 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     });
 
     // ---- Bulk delete -----------------------------------------------------
-    let on_bulk_delete = Callback::new(move |ids: Vec<RecordId>| {
-        if ids.is_empty() {
-            return;
-        }
-        let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
-        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
-        let captured = RwSignal::new(Vec::<T>::new());
-
-        set_data.update(|rows| {
-            let removed: Vec<T> = rows
-                .iter()
-                .filter(|row| id_set.contains(&row.record_id()))
-                .cloned()
-                .collect();
-            captured.set(removed);
-            rows.retain(|row| !id_set.contains(&row.record_id()));
-        });
-
-        let deleted = captured.get_untracked();
-        let count = deleted.len();
-        query_client.with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
-        let remaining: HashSet<RecordId> = selection
-            .snapshot()
-            .into_iter()
-            .filter(|id| !id_set.contains(id))
-            .collect();
-        selection.restore(remaining);
-
-        undo.get_value().push(UndoCommand {
-            label: format!("Delete {count} rows"),
-            before_rows: deleted.clone(),
-            after_rows: Vec::new(),
-            affected_ids: ids.clone(),
-        });
-
-        toaster.info(
-            format!("Optimistic delete ({count} rows)"),
-            "Removed from the grid in 0ms. Committing…",
-        );
-
-        let provider = provider.get_value();
-        let query_client = query_client.get_value();
-        let actor = auth.current_or_viewer();
-        let request = BatchDeleteRequest::new(ids);
-
-        leptos::task::spawn_local(async move {
-            match provider.delete_many(T::RESOURCE_NAME, &request).await {
-                Ok(_) => {
-                    audit.log(
-                        &actor,
-                        AuditAction::BulkDelete,
-                        T::RESOURCE_NAME,
-                        format!("{count} rows"),
-                        "Bulk delete committed",
-                        AuditStatus::Committed,
-                    );
-                    toaster.success(
-                        format!("Deleted {count} rows"),
-                        "Committed to the data provider.",
-                    );
-                }
-                Err(error) => {
-                    set_data.update(|rows| {
-                        for row in &deleted {
-                            rows.push(row.clone());
-                        }
-                    });
-                    query_client.rollback(cache_snapshot);
-                    toaster.error(
-                        format!("Bulk delete rolled back ({count} rows restored)"),
-                        error.to_string(),
-                    );
-                }
+    let on_bulk_delete = Callback::new(
+        move |(expected_gen, ids): (ListGeneration, Vec<RecordId>)| {
+            if ids.is_empty() {
+                return;
             }
-        });
-    });
+            let current_rev = invalidation_revision.get_untracked();
+            let current_epoch = provider.with_value(|client| client.source_epoch());
+            if expected_gen.revision != current_rev || expected_gen.source_epoch != current_epoch {
+                toaster.warning(
+                    "Delete cancelled",
+                    "The data source changed — please review your selection and try again.",
+                );
+                return;
+            }
+            let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
+            let cache_snapshot =
+                query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+            let captured = RwSignal::new(Vec::<T>::new());
+
+            set_data.update(|rows| {
+                let removed: Vec<T> = rows
+                    .iter()
+                    .filter(|row| id_set.contains(&row.record_id()))
+                    .cloned()
+                    .collect();
+                captured.set(removed);
+                rows.retain(|row| !id_set.contains(&row.record_id()));
+            });
+
+            let deleted = captured.get_untracked();
+            let count = deleted.len();
+            query_client
+                .with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
+            let remaining: HashSet<RecordId> = selection
+                .snapshot()
+                .into_iter()
+                .filter(|id| !id_set.contains(id))
+                .collect();
+            selection.restore(remaining);
+
+            undo.get_value().push(UndoCommand {
+                label: format!("Delete {count} rows"),
+                before_rows: deleted.clone(),
+                after_rows: Vec::new(),
+                affected_ids: ids.clone(),
+            });
+
+            toaster.info(
+                format!("Optimistic delete ({count} rows)"),
+                "Removed from the grid in 0ms. Committing…",
+            );
+
+            let provider = provider.get_value();
+            let query_client = query_client.get_value();
+            let actor = auth.current_or_viewer();
+            let request = BatchDeleteRequest::new(ids);
+            let refetch_list = refetch;
+
+            leptos::task::spawn_local(async move {
+                match provider
+                    .delete_many_in_epoch(T::RESOURCE_NAME, &request, expected_gen.source_epoch)
+                    .await
+                {
+                    Ok(_) => {
+                        let same_source = invalidation_revision.try_get_untracked()
+                            == Some(expected_gen.revision)
+                            && provider.source_epoch() == expected_gen.source_epoch;
+                        audit.log(
+                            &actor,
+                            AuditAction::BulkDelete,
+                            T::RESOURCE_NAME,
+                            format!("{count} rows"),
+                            "Bulk delete committed",
+                            AuditStatus::Committed,
+                        );
+                        let detail = if same_source {
+                            "Committed to the data provider."
+                        } else {
+                            "Committed to the previous data source."
+                        };
+                        toaster.success(format!("Deleted {count} rows"), detail);
+                    }
+                    Err(error) => {
+                        let Some(live_rev) = invalidation_revision.try_get_untracked() else {
+                            return;
+                        };
+                        let live_epoch = provider.source_epoch();
+                        if live_rev == expected_gen.revision
+                            && live_epoch == expected_gen.source_epoch
+                        {
+                            let _ = set_data.try_update(|rows| {
+                                let existing: HashSet<RecordId> =
+                                    rows.iter().map(AdminResource::record_id).collect();
+                                for row in &deleted {
+                                    if !existing.contains(&row.record_id()) {
+                                        rows.push(row.clone());
+                                    }
+                                }
+                            });
+                            query_client.rollback(cache_snapshot);
+                            toaster.error(
+                                format!("Bulk delete rolled back ({count} rows restored)"),
+                                error.to_string(),
+                            );
+                        } else {
+                            // Never re-insert pre-invalidation rows or restore
+                            // a stale cache snapshot across a refresh/switch.
+                            if live_rev == expected_gen.revision {
+                                query_client.invalidate_all();
+                            } else if live_epoch == expected_gen.source_epoch
+                                && data_generation.try_get_untracked().flatten().is_some()
+                            {
+                                refetch_list.dispatch(());
+                            }
+                            toaster.error(
+                                "Bulk delete failed",
+                                format!("{error} — view synced with the current data source."),
+                            );
+                        }
+                    }
+                }
+            });
+        },
+    );
 
     // ---- Streaming export ------------------------------------------------
     let on_export = Callback::new(move |format: ExportFormat| {
@@ -726,52 +776,102 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         set_query_text.set(String::new());
         set_search.set(String::new());
     });
+    let open_import = Callback::new(move |_| {
+        import_session.update(|rev| *rev = rev.wrapping_add(1));
+        import_open.set(true);
+    });
     let on_drop_import = Callback::new(move |(name, text): (String, String)| {
         if import_open.get_untracked() {
             return;
         }
+        import_session.update(|rev| *rev = rev.wrapping_add(1));
         dropped_import.set(Some((name, text)));
         import_open.set(true);
     });
+
+    let rows_match_current_source = Signal::derive(move || {
+        let Some(loaded) = data_generation.get() else {
+            return false;
+        };
+        let current_rev = invalidation_revision.get();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        loaded.revision == current_rev && loaded.source_epoch == current_epoch
+    });
+
     let on_request_bulk_delete = Callback::new(move |_| {
         let ids = selection.ids();
-        if !ids.is_empty() {
-            pending_delete.set(Some((invalidation_revision.get_untracked(), ids)));
+        if ids.is_empty() {
+            return;
         }
+        let current_rev = invalidation_revision.get_untracked();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        let Some(loaded) = data_generation.get_untracked() else {
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before deleting.",
+            );
+            return;
+        };
+        if loaded.revision != current_rev || loaded.source_epoch != current_epoch {
+            if loaded.source_epoch != current_epoch && loaded.revision == current_rev {
+                query_client.with_value(QueryClient::invalidate_all);
+            }
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before deleting.",
+            );
+            return;
+        }
+        pending_delete.set(Some((loaded, ids)));
     });
     let on_confirm_bulk_delete = Callback::new(move |_| {
-        if let Some((revision, ids)) = pending_delete.get_untracked() {
+        if let Some((expected_gen, ids)) = pending_delete.get_untracked() {
             pending_delete.set(None);
-            if revision == invalidation_revision.get_untracked() {
-                on_bulk_delete.run(ids);
+            let current_rev = invalidation_revision.get_untracked();
+            let current_epoch = provider.with_value(|client| client.source_epoch());
+            if expected_gen.revision == current_rev && expected_gen.source_epoch == current_epoch {
+                on_bulk_delete.run((expected_gen, ids));
             } else {
+                if expected_gen.source_epoch != current_epoch
+                    && expected_gen.revision == current_rev
+                {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
                 toaster.warning(
                     "Delete cancelled",
-                    "The data source refreshed — please review your selection and try again.",
+                    "The data source changed — please review your selection and try again.",
                 );
             }
         }
     });
     let on_cancel_bulk_delete = Callback::new(move |_| pending_delete.set(None));
 
-    // Invalidate an open bulk-delete confirmation if the live selection changes
-    // behind the dialog (even to the same count of different IDs) or if the
-    // backing query cache was globally invalidated (e.g. backend reconnect).
-    Effect::new(move |_| {
+    // Invalidate an open bulk-delete confirmation (and clear stale selection)
+    // if the live selection changes behind the dialog or if the backing query
+    // cache was globally invalidated / switched provider epochs.
+    Effect::new(move |prev_rev: Option<u64>| {
         let current_rev = invalidation_revision.get();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
         let current_ids: HashSet<RecordId> = selection.ids().into_iter().collect();
-        if let Some((pending_rev, pending_ids)) = pending_delete.get_untracked() {
+        let source_invalidated = prev_rev.is_some_and(|prior| prior != current_rev);
+        if let Some((pending_gen, pending_ids)) = pending_delete.get_untracked() {
             let pending_set: HashSet<RecordId> = pending_ids.into_iter().collect();
-            if current_rev != pending_rev || current_ids != pending_set {
+            let stale_source =
+                current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch;
+            if stale_source || current_ids != pending_set {
                 pending_delete.set(None);
-                if current_rev != pending_rev {
+                if stale_source {
                     toaster.warning(
                         "Delete cancelled",
-                        "The data source refreshed — please review your selection and try again.",
+                        "The data source changed — please review your selection and try again.",
                     );
                 }
             }
         }
+        if source_invalidated && !current_ids.is_empty() {
+            selection.clear();
+        }
+        current_rev
     });
 
     // Memoise the body view decision so row updates (SSE, inline edits, filters
@@ -1102,7 +1202,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         variant=ButtonVariant::Outline
                         size=ButtonSize::Sm
                         title="Bulk import from CSV".to_string()
-                        on_click=Callback::new(move |_| import_open.set(true))
+                        on_click=open_import
                     >
                         "⬆ Import"
                     </Button>
@@ -1149,8 +1249,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 BodyState::Empty => view! {
                     <EmptyResourceState
                         resource_label=T::RESOURCE_LABEL
-                        on_import_click=Callback::new(move |_| import_open.set(true))
+                        on_import_click=open_import
                         on_file_dropped=on_drop_import
+                        drop_generation=Signal::derive(move || import_session.get())
                         accepted_extensions=&["csv"]
                     />
                 }
@@ -1226,6 +1327,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 select_fields=kanban_fields
                 can_edit=can_edit
                 can_delete=can_delete
+                delete_blocked=Signal::derive(move || {
+                    if rows_match_current_source.get() {
+                        None
+                    } else if loading.get() || is_revalidating.get() {
+                        Some("Refreshing…")
+                    } else {
+                        Some("Reload required")
+                    }
+                })
                 on_select_all_filtered=on_select_all
                 on_clear_selection=on_clear_selection
                 on_bulk_update_field=on_bulk_update

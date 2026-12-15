@@ -15,9 +15,9 @@ use admin_core::import::{
 use admin_core::AdminResource;
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
-use web_sys::{FileReader, HtmlInputElement};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::HtmlInputElement;
 
 use crate::button::{Button, ButtonSize, ButtonVariant};
 
@@ -63,10 +63,26 @@ pub fn import_dialog_with_file<T: AdminResource>(
     // Headers the user explicitly chose to skip.
     let skipped = RwSignal::new(HashSet::<String>::new());
     let show_all = RwSignal::new(false);
+    // Monotonic token incremented whenever the dialog closes, resets, receives
+    // a dropped file, accepts pasted text, or starts another file pick, so an
+    // earlier async file-picker read cannot overwrite a newer import session.
+    let session_gen = RwSignal::new(0u64);
+    let bump_session = move || {
+        let next = session_gen.get_untracked().wrapping_add(1);
+        session_gen.set(next);
+        next
+    };
+
+    Effect::new(move |_| {
+        if !is_open.get() {
+            bump_session();
+        }
+    });
 
     if let Some(incoming) = dropped_file {
         Effect::new(move |_| {
             if let Some((name, text)) = incoming.get() {
+                bump_session();
                 raw.set(text);
                 file_name.set(Some(name));
                 overrides.set(HashMap::new());
@@ -112,11 +128,17 @@ pub fn import_dialog_with_file<T: AdminResource>(
     });
 
     let reset = move || {
+        bump_session();
         raw.set(String::new());
         file_name.set(None);
         overrides.set(HashMap::new());
         skipped.set(HashSet::new());
         show_all.set(false);
+    };
+
+    let close = move || {
+        bump_session();
+        on_close.run(());
     };
 
     let run_import = move || {
@@ -134,7 +156,7 @@ pub fn import_dialog_with_file<T: AdminResource>(
         }
         on_import.run(payloads);
         reset();
-        on_close.run(());
+        close();
     };
 
     view! {
@@ -146,7 +168,7 @@ pub fn import_dialog_with_file<T: AdminResource>(
                     "hidden"
                 }
             }
-            on:click=move |_| on_close.run(())
+            on:click=move |_| close()
         >
             <div
                 class="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xl dark:border-zinc-800 dark:bg-zinc-950"
@@ -164,7 +186,7 @@ pub fn import_dialog_with_file<T: AdminResource>(
                     <button
                         type="button"
                         class="cursor-pointer rounded-md px-2 py-1 text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
-                        on:click=move |_| on_close.run(())
+                        on:click=move |_| close()
                     >
                         "✕"
                     </button>
@@ -188,31 +210,36 @@ pub fn import_dialog_with_file<T: AdminResource>(
                                     let Some(file) = input.files().and_then(|files| files.get(0)) else {
                                         return;
                                     };
+                                    let token = bump_session();
                                     let name = file.name();
-                                    if file.size() as usize > MAX_IMPORT_BYTES {
+                                    let size = file.size();
+                                    if !size.is_finite() || size < 0.0 || size > MAX_IMPORT_BYTES as f64 {
                                         raw.set(String::new());
                                         file_name.set(Some(name));
                                         overrides.set(HashMap::new());
                                         skipped.set(HashSet::new());
+                                        show_all.set(false);
                                         return;
                                     }
-                                    let Ok(reader) = FileReader::new() else {
-                                        return;
-                                    };
-                                    let reader_for_load = reader.clone();
-                                    let onload = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                                        if let Ok(result) = reader_for_load.result() {
-                                            if let Some(text) = result.as_string() {
-                                                raw.set(text);
-                                                file_name.set(Some(name.clone()));
-                                                overrides.set(HashMap::new());
-                                                skipped.set(HashSet::new());
-                                            }
+                                    leptos::task::spawn_local(async move {
+                                        let result = JsFuture::from(file.text()).await;
+                                        if !is_active_picker_read(
+                                            token,
+                                            session_gen.try_get_untracked(),
+                                            is_open.try_get_untracked(),
+                                        ) {
+                                            return;
+                                        }
+                                        if let Some(text) =
+                                            result.ok().and_then(|value| value.as_string())
+                                        {
+                                            let _ = raw.try_set(text);
+                                            let _ = file_name.try_set(Some(name));
+                                            let _ = overrides.try_set(HashMap::new());
+                                            let _ = skipped.try_set(HashSet::new());
+                                            let _ = show_all.try_set(false);
                                         }
                                     });
-                                    reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-                                    onload.forget();
-                                    let _ = reader.read_as_text(&file);
                                 }
                             />
                         </label>
@@ -241,9 +268,11 @@ pub fn import_dialog_with_file<T: AdminResource>(
                             placeholder="name,email\nAda,ada@example.com"
                             prop:value=move || raw.get()
                             on:input=move |event| {
+                                bump_session();
                                 raw.set(event_target_value(&event));
                                 overrides.set(HashMap::new());
                                 skipped.set(HashSet::new());
+                                show_all.set(false);
                             }
                         ></textarea>
                     </details>
@@ -472,7 +501,7 @@ pub fn import_dialog_with_file<T: AdminResource>(
                         <Button
                             variant=ButtonVariant::Ghost
                             size=ButtonSize::Sm
-                            on_click=Callback::new(move |_| on_close.run(()))
+                            on_click=Callback::new(move |_| close())
                         >
                             "Cancel"
                         </Button>
@@ -496,6 +525,10 @@ pub fn import_dialog_with_file<T: AdminResource>(
     }
 }
 
+fn is_active_picker_read(token: u64, current_session: Option<u64>, is_open: Option<bool>) -> bool {
+    current_session == Some(token) && is_open == Some(true)
+}
+
 fn describe(error: &CsvError) -> String {
     match error {
         CsvError::Empty => "The file is empty.".to_string(),
@@ -505,5 +538,19 @@ fn describe(error: &CsvError) -> String {
             MAX_IMPORT_BYTES as f64 / 1_048_576.0
         ),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_active_picker_read;
+
+    #[test]
+    fn picker_read_must_match_open_session() {
+        assert!(is_active_picker_read(3, Some(3), Some(true)));
+        assert!(!is_active_picker_read(3, Some(4), Some(true)));
+        assert!(!is_active_picker_read(3, Some(3), Some(false)));
+        assert!(!is_active_picker_read(3, None, Some(true)));
+        assert!(!is_active_picker_read(3, Some(3), None));
     }
 }
