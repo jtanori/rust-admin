@@ -157,6 +157,11 @@ impl AdminClient {
         Self::read(response).await
     }
 
+    /// Probes `GET /api/health` to confirm the backend is reachable.
+    pub async fn health(&self) -> Result<serde_json::Value, AdminClientError> {
+        self.get("/health").await
+    }
+
     pub async fn auth_status(&self) -> Result<AuthStatus, AdminClientError> {
         self.get("/_admin/auth/status").await
     }

@@ -31,6 +31,7 @@ pub fn Button(
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] title: Option<String>,
     #[prop(optional, default = "button")] kind: &'static str,
+    #[prop(optional)] node_ref: NodeRef<leptos::html::Button>,
     children: Children,
 ) -> impl IntoView {
     let base = format!(
@@ -67,6 +68,7 @@ pub fn Button(
 
     view! {
         <button
+            node_ref=node_ref
             type=kind
             class=full_class
             title=title

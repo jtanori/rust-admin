@@ -4,12 +4,14 @@
 use admin_core::import::MAX_IMPORT_BYTES;
 use admin_core::DataError;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{DragEvent, File};
 
 use crate::badge::{Badge, BadgeVariant};
 use crate::button::{Button, ButtonSize, ButtonVariant};
 use crate::sheet::Dialog;
+use crate::utils::WindowKeyListener;
 
 const DEFAULT_IMPORT_EXTENSIONS: &[&str] = &["csv", "json"];
 
@@ -485,10 +487,12 @@ pub fn OfflineBanner(
     #[prop(into)] offline: Signal<bool>,
     #[prop(into, optional)] message: Option<String>,
     #[prop(into, optional)] on_retry: Option<Callback<()>>,
+    #[prop(into, optional)] retrying: Option<Signal<bool>>,
 ) -> impl IntoView {
     let text = StoredValue::new(message.unwrap_or_else(|| {
         "You appear to be offline. Changes may not sync until connectivity returns.".to_string()
     }));
+    let is_retrying = Signal::derive(move || retrying.is_some_and(|signal| signal.get()));
 
     view! {
         {move || {
@@ -504,8 +508,13 @@ pub fn OfflineBanner(
                         </div>
                         {on_retry.map(|cb| {
                             view! {
-                                <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
-                                    "Retry"
+                                <Button
+                                    variant=ButtonVariant::Outline
+                                    size=ButtonSize::Sm
+                                    disabled=is_retrying
+                                    on_click=cb
+                                >
+                                    {move || if is_retrying.get() { "Retrying…" } else { "Retry" }}
                                 </Button>
                             }
                         })}
@@ -565,6 +574,47 @@ pub fn ErrorRetryState(
     .into_any()
 }
 
+fn should_focus_cancel(is_cancel: bool, is_confirm: bool, shift: bool) -> bool {
+    if is_cancel {
+        false
+    } else if is_confirm {
+        true
+    } else {
+        !shift
+    }
+}
+
+fn active_html_element() -> Option<web_sys::HtmlElement> {
+    web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| doc.active_element())
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+}
+
+fn trap_confirm_tab(
+    cancel_ref: NodeRef<leptos::html::Button>,
+    confirm_ref: NodeRef<leptos::html::Button>,
+    shift: bool,
+) {
+    let Some(cancel) = cancel_ref.get_untracked() else {
+        return;
+    };
+    let Some(confirm) = confirm_ref.get_untracked() else {
+        return;
+    };
+    let active = web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| doc.active_element());
+    let active_node: Option<&web_sys::Node> = active.as_ref().map(AsRef::as_ref);
+    let is_cancel = active_node.is_some_and(|node| node.is_same_node(Some(cancel.as_ref())));
+    let is_confirm = active_node.is_some_and(|node| node.is_same_node(Some(confirm.as_ref())));
+    if should_focus_cancel(is_cancel, is_confirm, shift) {
+        let _ = cancel.focus();
+    } else {
+        let _ = confirm.focus();
+    }
+}
+
 /// Modal confirmation dialog for destructive or high-impact actions.
 #[component]
 pub fn ConfirmDialog(
@@ -584,6 +634,69 @@ pub fn ConfirmDialog(
     } else {
         ButtonVariant::Primary
     };
+    let cancel_ref = NodeRef::<leptos::html::Button>::new();
+    let confirm_ref = NodeRef::<leptos::html::Button>::new();
+    let previous_focus = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
+    let key_listener = StoredValue::new_local(Option::<WindowKeyListener>::None);
+
+    // Move focus to Cancel on open, keep Tab/Escape inside the dialog while
+    // open, and restore the previously focused control on close.
+    Effect::new(move |prev: Option<(bool, bool)>| {
+        let (was_open, mut focused) = prev.unwrap_or((false, false));
+        if is_open.get() {
+            if !was_open {
+                focused = false;
+                if let Some(mut slot) = previous_focus.try_write_value() {
+                    *slot = active_html_element();
+                }
+                let listener = WindowKeyListener::new(move |event: web_sys::KeyboardEvent| {
+                    if !is_open.get_untracked() {
+                        return;
+                    }
+                    match event.key().as_str() {
+                        "Escape" => {
+                            event.prevent_default();
+                            on_cancel.run(());
+                        }
+                        "Tab" => {
+                            event.prevent_default();
+                            trap_confirm_tab(cancel_ref, confirm_ref, event.shift_key());
+                        }
+                        _ => {}
+                    }
+                });
+                if let Some(mut slot) = key_listener.try_write_value() {
+                    *slot = listener;
+                }
+            }
+            if !focused {
+                if let Some(button) = cancel_ref.get() {
+                    let _ = button.focus();
+                    focused = true;
+                }
+            }
+            (true, focused)
+        } else {
+            if was_open {
+                if let Some(mut slot) = key_listener.try_write_value() {
+                    *slot = None;
+                }
+                if let Some(mut slot) = cancel_ref.try_write_untracked() {
+                    *slot = None;
+                }
+                if let Some(mut slot) = confirm_ref.try_write_untracked() {
+                    *slot = None;
+                }
+                let prior = previous_focus
+                    .try_write_value()
+                    .and_then(|mut slot| slot.take());
+                if let Some(element) = prior {
+                    let _ = element.focus();
+                }
+            }
+            (false, false)
+        }
+    });
 
     view! {
         <Dialog is_open=is_open on_close=on_cancel title=title>
@@ -592,10 +705,20 @@ pub fn ConfirmDialog(
                     {move || description.get()}
                 </p>
                 <div class="mt-5 flex items-center justify-end gap-2 border-t border-zinc-100 pt-4 dark:border-zinc-900">
-                    <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=on_cancel>
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        node_ref=cancel_ref
+                        on_click=on_cancel
+                    >
                         {cancel_text.get_value()}
                     </Button>
-                    <Button variant=variant size=ButtonSize::Sm on_click=on_confirm>
+                    <Button
+                        variant=variant
+                        size=ButtonSize::Sm
+                        node_ref=confirm_ref
+                        on_click=on_confirm
+                    >
                         {confirm_text.get_value()}
                     </Button>
                 </div>
@@ -655,5 +778,15 @@ mod tests {
         assert_eq!(two, ".csv or .json");
         let three = format_extensions_label(&["csv", "json", "tsv"]);
         assert_eq!(three, ".csv, .json, or .tsv");
+    }
+
+    #[test]
+    fn confirm_dialog_tab_cycles_between_cancel_and_confirm() {
+        assert!(!should_focus_cancel(true, false, false));
+        assert!(!should_focus_cancel(true, false, true));
+        assert!(should_focus_cancel(false, true, false));
+        assert!(should_focus_cancel(false, true, true));
+        assert!(should_focus_cancel(false, false, false));
+        assert!(!should_focus_cancel(false, false, true));
     }
 }

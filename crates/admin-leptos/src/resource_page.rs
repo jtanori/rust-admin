@@ -60,6 +60,16 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyState {
+    Error(ListErrorKind),
+    /// `(visible_columns, row_height_px)`.
+    Loading(usize, u32),
+    Empty,
+    FilteredEmpty,
+    Content(ViewMode),
+}
+
 fn bool_signal(f: impl Fn() -> bool + Send + Sync + 'static) -> Signal<bool> {
     Signal::derive(f)
 }
@@ -104,7 +114,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let aggregations = RwSignal::new(HashMap::<String, AggregationKind>::new());
     let import_open = RwSignal::new(false);
     let dropped_import = RwSignal::new(Option::<(String, String)>::None);
-    let confirm_delete_open = RwSignal::new(false);
+    let pending_delete_ids = RwSignal::new(Option::<Vec<RecordId>>::None);
 
     let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
         "kanban" => ViewMode::Kanban,
@@ -557,8 +567,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     });
 
     // ---- Bulk delete -----------------------------------------------------
-    let on_bulk_delete = Callback::new(move |_| {
-        let ids = selection.ids();
+    let on_bulk_delete = Callback::new(move |ids: Vec<RecordId>| {
         if ids.is_empty() {
             return;
         }
@@ -579,7 +588,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let deleted = captured.get_untracked();
         let count = deleted.len();
         query_client.with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
-        selection.clear();
+        let remaining: HashSet<RecordId> = selection
+            .snapshot()
+            .into_iter()
+            .filter(|id| !id_set.contains(id))
+            .collect();
+        selection.restore(remaining);
 
         undo.get_value().push(UndoCommand {
             label: format!("Delete {count} rows"),
@@ -716,15 +730,63 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         import_open.set(true);
     });
     let on_request_bulk_delete = Callback::new(move |_| {
-        if selection.count() > 0 {
-            confirm_delete_open.set(true);
+        let ids = selection.ids();
+        if !ids.is_empty() {
+            pending_delete_ids.set(Some(ids));
         }
     });
     let on_confirm_bulk_delete = Callback::new(move |_| {
-        confirm_delete_open.set(false);
-        on_bulk_delete.run(());
+        if let Some(ids) = pending_delete_ids.get_untracked() {
+            pending_delete_ids.set(None);
+            on_bulk_delete.run(ids);
+        }
     });
-    let on_cancel_bulk_delete = Callback::new(move |_| confirm_delete_open.set(false));
+    let on_cancel_bulk_delete = Callback::new(move |_| pending_delete_ids.set(None));
+
+    // Invalidate an open bulk-delete confirmation if the live selection changes
+    // behind the dialog (even to the same count of different IDs).
+    Effect::new(move |_| {
+        let current: HashSet<RecordId> = selection.ids().into_iter().collect();
+        if let Some(pending) = pending_delete_ids.get_untracked() {
+            let pending_set: HashSet<RecordId> = pending.into_iter().collect();
+            if current != pending_set {
+                pending_delete_ids.set(None);
+            }
+        }
+    });
+
+    // Memoise the body view decision so row updates (SSE, inline edits, filters
+    // that still match) keep `virtual_data_grid` mounted with its editor state.
+    let body_state = Memo::new(move |_| {
+        let is_empty_data = data.with(Vec::is_empty);
+        let has_query = has_active_query.get();
+        let is_loading = loading.get();
+
+        if is_empty_data {
+            if list_error.with(Option::is_some) {
+                return BodyState::Error(error_kind.get().unwrap_or(ListErrorKind::Other));
+            }
+            if is_loading {
+                let columns = hidden_columns.with(|hidden| {
+                    T::columns()
+                        .iter()
+                        .filter(|column| !hidden.contains(column.key))
+                        .count()
+                });
+                let row_height_px = density.get().row_height_px().round() as u32;
+                return BodyState::Loading(columns, row_height_px);
+            }
+            if !has_query && total.get() == 0 {
+                return BodyState::Empty;
+            }
+        }
+
+        if !is_loading && has_query && filtered_count.get() == 0 {
+            return BodyState::FilteredEmpty;
+        }
+
+        BodyState::Content(view_mode.get())
+    });
 
     view! {
         <div class="mx-auto max-w-7xl space-y-4 p-8">
@@ -1025,139 +1087,115 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 </div>
             </div>
 
-            {move || {
-                let is_empty_data = data.with(Vec::is_empty);
-                let has_query = has_active_query.get();
-
-                if is_empty_data {
-                    if let Some(message) = list_error.get() {
-                        return match error_kind.get().unwrap_or(ListErrorKind::Other) {
-                            ListErrorKind::Unauthorized => view! {
-                                <UnauthorizedState
-                                    detail=Signal::derive(move || message.clone())
-                                    on_retry=on_retry_list
-                                />
-                            }
-                            .into_any(),
-                            ListErrorKind::AccessDenied => view! {
-                                <AccessDeniedState
-                                    detail=Signal::derive(move || message.clone())
-                                    current_role=role.get().to_string()
-                                    on_retry=on_retry_list
-                                />
-                            }
-                            .into_any(),
-                            ListErrorKind::NotFound => view! {
-                                <NotFoundState
-                                    path_or_id=Signal::derive(|| T::RESOURCE_NAME.to_string())
-                                />
-                            }
-                            .into_any(),
-                            ListErrorKind::Network | ListErrorKind::Other => view! {
-                                <ErrorRetryState
-                                    error_message=Signal::derive(move || message.clone())
-                                    on_retry=on_retry_list
-                                />
-                            }
-                            .into_any(),
-                        };
-                    }
-
-                    if loading.get() {
-                        let visible_cols = hidden_columns.with(|hidden| {
-                            T::columns()
-                                .iter()
-                                .filter(|column| !hidden.contains(column.key))
-                                .count()
-                        });
-                        let row_height = density.get().row_height_px();
-                        return view! {
-                            <GridSkeleton columns=visible_cols rows=10 row_height_px=row_height />
-                        }
-                        .into_any();
-                    }
-
-                    if !has_query && total.get() == 0 {
-                        return view! {
-                            <EmptyResourceState
-                                resource_label=T::RESOURCE_LABEL
-                                on_import_click=Callback::new(move |_| import_open.set(true))
-                                on_file_dropped=on_drop_import
-                                accepted_extensions=&["csv"]
-                            />
-                        }
-                        .into_any();
-                    }
+            {move || match body_state.get() {
+                BodyState::Error(ListErrorKind::Unauthorized) => view! {
+                    <UnauthorizedState
+                        detail=Signal::derive(move || list_error.get().unwrap_or_default())
+                        on_retry=on_retry_list
+                    />
                 }
-
-                if !loading.get() && has_query && filtered_count.get() == 0 {
-                    return view! {
-                        <FilteredEmptyState
-                            active_query=Signal::derive(move || query_text.get())
-                            on_clear_filters=on_clear_filters
-                        />
-                    }
-                    .into_any();
+                .into_any(),
+                BodyState::Error(ListErrorKind::AccessDenied) => view! {
+                    <AccessDeniedState
+                        detail=Signal::derive(move || list_error.get().unwrap_or_default())
+                        current_role=role.get().to_string()
+                        on_retry=on_retry_list
+                    />
                 }
-
-                match view_mode.get() {
-                    ViewMode::Kanban => view! {
-                        <div>
-                            {admin_ui::kanban_board::<T>(
-                                filtered,
-                                Signal::derive(move || {
-                                    T::kanban_group_field().unwrap_or_default().to_string()
-                                }),
-                                T::kanban_sum_field(),
-                                can_edit,
-                                Callback::new(move |(id, field, value)| {
-                                    commit_field.run((id, field, value));
-                                }),
-                                Callback::new(move |record: T| editing.set(Some(record))),
-                            )}
-                        </div>
-                    }
-                    .into_any(),
-                    ViewMode::Tree => view! {
-                        <div>
-                            {virtual_tree_grid::<T>(
-                                filtered,
-                                selection,
-                                Callback::new(move |record: T| editing.set(Some(record))),
-                                expanded,
-                                Signal::derive(move || loading.get()),
-                                520.0,
-                                44.0,
-                                6,
-                            )}
-                        </div>
-                    }
-                    .into_any(),
-                    ViewMode::Grid => view! {
-                        <div>
-                            {virtual_data_grid::<T>(
-                                filtered,
-                                Signal::derive(move || sort.get()),
-                                Callback::new(move |next_sort| set_sort.set(next_sort)),
-                                Callback::new(move |record: T| editing.set(Some(record))),
-                                can_edit,
-                                Signal::derive(move || loading.get()),
-                                role,
-                                selection,
-                                Callback::new(move |(id, field, value)| {
-                                    commit_field.run((id, field, value));
-                                }),
-                                540.0,
-                                48.0,
-                                6,
-                                Signal::derive(move || aggregations.get()),
-                                Signal::derive(move || hidden_columns.get()),
-                                Signal::derive(move || density.get()),
-                            )}
-                        </div>
-                    }
-                    .into_any(),
+                .into_any(),
+                BodyState::Error(ListErrorKind::NotFound) => view! {
+                    <NotFoundState
+                        path_or_id=Signal::derive(|| T::RESOURCE_NAME.to_string())
+                    />
                 }
+                .into_any(),
+                BodyState::Error(ListErrorKind::Network | ListErrorKind::Other) => view! {
+                    <ErrorRetryState
+                        error_message=Signal::derive(move || list_error.get().unwrap_or_default())
+                        on_retry=on_retry_list
+                    />
+                }
+                .into_any(),
+                BodyState::Loading(columns, row_height_px) => view! {
+                    <GridSkeleton
+                        columns=columns
+                        rows=10
+                        row_height_px=f64::from(row_height_px)
+                    />
+                }
+                .into_any(),
+                BodyState::Empty => view! {
+                    <EmptyResourceState
+                        resource_label=T::RESOURCE_LABEL
+                        on_import_click=Callback::new(move |_| import_open.set(true))
+                        on_file_dropped=on_drop_import
+                        accepted_extensions=&["csv"]
+                    />
+                }
+                .into_any(),
+                BodyState::FilteredEmpty => view! {
+                    <FilteredEmptyState
+                        active_query=Signal::derive(move || query_text.get())
+                        on_clear_filters=on_clear_filters
+                    />
+                }
+                .into_any(),
+                BodyState::Content(ViewMode::Kanban) => view! {
+                    <div>
+                        {admin_ui::kanban_board::<T>(
+                            filtered,
+                            Signal::derive(move || {
+                                T::kanban_group_field().unwrap_or_default().to_string()
+                            }),
+                            T::kanban_sum_field(),
+                            can_edit,
+                            Callback::new(move |(id, field, value)| {
+                                commit_field.run((id, field, value));
+                            }),
+                            Callback::new(move |record: T| editing.set(Some(record))),
+                        )}
+                    </div>
+                }
+                .into_any(),
+                BodyState::Content(ViewMode::Tree) => view! {
+                    <div>
+                        {virtual_tree_grid::<T>(
+                            filtered,
+                            selection,
+                            Callback::new(move |record: T| editing.set(Some(record))),
+                            expanded,
+                            Signal::derive(move || loading.get()),
+                            520.0,
+                            44.0,
+                            6,
+                        )}
+                    </div>
+                }
+                .into_any(),
+                BodyState::Content(ViewMode::Grid) => view! {
+                    <div>
+                        {virtual_data_grid::<T>(
+                            filtered,
+                            Signal::derive(move || sort.get()),
+                            Callback::new(move |next_sort| set_sort.set(next_sort)),
+                            Callback::new(move |record: T| editing.set(Some(record))),
+                            can_edit,
+                            Signal::derive(move || loading.get()),
+                            role,
+                            selection,
+                            Callback::new(move |(id, field, value)| {
+                                commit_field.run((id, field, value));
+                            }),
+                            540.0,
+                            48.0,
+                            6,
+                            Signal::derive(move || aggregations.get()),
+                            Signal::derive(move || hidden_columns.get()),
+                            Signal::derive(move || density.get()),
+                        )}
+                    </div>
+                }
+                .into_any(),
             }}
 
             <BulkActionToolbar
@@ -1174,14 +1212,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             />
 
             <ConfirmDialog
-                is_open=Signal::derive(move || confirm_delete_open.get())
+                is_open=Signal::derive(move || pending_delete_ids.with(Option::is_some))
                 title=format!("Delete selected {}?", T::RESOURCE_LABEL.to_ascii_lowercase())
                 description=Signal::derive(move || {
-                    let count = selection.count();
+                    let count = pending_delete_ids.with(|ids| ids.as_ref().map_or(0, Vec::len));
                     let noun = if count == 1 { "record" } else { "records" };
                     let label = T::RESOURCE_LABEL.to_ascii_lowercase();
                     format!(
-                        "Remove {count} selected {noun} from {label}? You can undo this from the toolbar."
+                        "This permanently removes {count} selected {noun} from {label} and cannot be undone."
                     )
                 })
                 confirm_label="Delete"
