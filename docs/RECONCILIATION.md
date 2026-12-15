@@ -1,0 +1,79 @@
+# Rust-Admin → React-Admin Community + Enterprise reconciliation
+
+This document maps every proposal in `docs/ADD-01.md … ADD-07.md` onto the actual
+repository, and records the decisions taken for the parity program. It is the
+single source of truth for both the implementation milestones and the final
+`audit/` report.
+
+Legend: **BUILT** = already in the repo and tested · **REAL** = will be built as
+specified but with real mechanics · **FIXED** = ADD text has a flaw that must be
+corrected before building · **DEFERRED** = not in this pass, reported honestly in
+the audit.
+
+## 1. Already built (baseline, 84 tests)
+
+12 crates (`admin-core`, `admin-macros`, `admin-forms`, `admin-query`,
+`admin-ui`, `admin-grid`, `admin-leptos`, `admin-rest`, `admin-axum`,
+`admin-sqlx`, `admin-dashboard`, `admin-cli`) and three example crates
+(`crm-shared`, `crm-server`, `crm-demo`).
+
+Working and tested: virtual grid (100k rows, 18 mounted `<tr>`), inline cell
+editing, tree grid, Kanban board, RBAC field masks + row predicates, SSE hub and
+single-connection `LiveFeed`, SWR cache, optimistic mutations with snapshot
+rollback, undo/redo with compensating updates, session revisions + diffs, smart
+query DSL + saved views, bulk actions, RFC 4180 CSV (BOM) / JSON export, command
+palette, toasts, audit log (session), `DataLoader` + reference display, upload
+zone, wizard/tabbed forms, presence badge, SVG dashboard, CLI scaffolder, Axum
+CRUD/batch/SSE router, SQLx query builders.
+
+## 2. Proposals that must not be built as written
+
+The ADD documents were written before the repository audit. Several snippets
+simulate behaviour that `ADD-06` and `AUDIT.md` explicitly forbid presenting as
+complete. Each is rebuilt for real or reported as missing.
+
+| ADD item | Problem | Decision |
+| :--- | :--- | :--- |
+| `ConnectionRegistry::test_connection` (URI prefix check, `latency = 1ms`, `record_count = 160_000`) | A syntax check is not a connection; hardcoded metrics are `MOCK` | **REAL**: open a pool, run `SELECT 1`, measure wall-clock latency, count rows |
+| `set_active_profile` flipping `is_active` | A flag is not a storage switch | **REAL**: `SwitchableBackend<T>` swaps the live `StorageBackend<T>` used by the router |
+| “MongoDB / Firestore adapters” that only emit JSON | A translator is not an adapter | **FIXED**: translators ship as `admin-sqlx` builders; drivers stay `MISSING` |
+| Calendar bucketing by `id % 28` | Not a calendar | **REAL**: parse actual date fields, correct month grid, write-back on drop |
+| Telemetry HUD hardcoding `60.0 FPS` / `21.4 MB` | Not measured | **REAL**: `requestAnimationFrame` timing, `performance.memory` when available, live cache counters |
+| Setup wizard “Test Connection” setting `ping_ok = true` locally | Fake test | **REAL**: calls `POST /api/_admin/connections/:id/test` |
+| `get_many_reference` filtering after `get_list` | `ADD-06` calls this incorrect | **FIXED**: `filter.fields` applied by the provider before pagination |
+| “AI” = capitalise / punctuate / `pls → please` | `ADD-06`: a string formatter is not an AI implementation | **FIXED**: `AiProvider` trait + local deterministic provider (labelled non-LLM) + server-proxied HTTP contract |
+| CSV import via `split(',')` | Breaks the RFC 4180 output we export | **REAL**: quoted-field parser with tests |
+| `SystemConfigPanel` hardcoding `zinc-900` | Conflicts with the theme engine | **REAL**: semantic tokens |
+| `x-admin-role` header authorises mutations | Client-selected role is not authentication | **REAL**: argon2 password + signed session cookie; role resolved server-side |
+| `ADD-05` tables listing `PageMode::Show`, `RecordFieldRow`, 25 inputs, etc. | Target map, not code | Treated as acceptance criteria; built items are listed per milestone, the rest are `MISSING` |
+
+## 3. Proposals merged
+
+- `ColumnInspectorPopover` (ADD-01) and column visibility (ADD-02 #5) are one component.
+- Aggregation footer appears in ADD-02 #1 and #5 — built once in `admin-grid`.
+- Loading / empty / error states appear in ADD-01, ADD-02 and ADD-03 — one
+  implementation in `admin-ui::skeleton` / `admin-ui::states`.
+- ADD-04's "AI copilot" and ADD-06's `admin-ai` are one module.
+
+## 4. Decisions
+
+| Question | Decision |
+| :--- | :--- |
+| Sequencing | Milestones M0–M6, each ending green (fmt, clippy, tests, wasm, browser smoke) |
+| Storage | Real `InMemory`, `SQLite`, `PostgreSQL` (Docker-verified) backends; Mongo/Firestore stay translators and are reported `MISSING` |
+| Auth | Real local auth: argon2 + signed private cookie + first-run bootstrap; the role header is no longer trusted |
+| AI | `AiProvider` trait, local deterministic provider (non-LLM), server-proxied HTTP contract (unverified without a key) |
+| Theme | Token system + presets + configurator; shell/primitives migrated, older zinc classes reported `PARTIAL` |
+| Audit | 18 files in `audit/` (superset of AUDIT-02's 14) after implementation, statuses from code inspection + tests only |
+
+## 5. Milestone map
+
+| Milestone | Content |
+| :--- | :--- |
+| M0 | Baseline commit, this document, baseline logs, `sqlx` 0.8 |
+| M1 | `admin-core::config`/`trash`/i18n-ready timestamps, `admin-db` (`StorageBackend<T>`, InMemory/SQLite/Postgres, registry), `admin-axum` over backends + `/api/_admin/connections`, `MongoQueryTranslator`/`FirestoreQueryTranslator` |
+| M2 | Lifecycle states, first-run wizard, password auth + sessions + bootstrap, settings route |
+| M3 | Master-detail, aggregation footer, server-side `get_many_reference`, column controls, density, multi-sort, visual filter builder, RFC 4180 import, relational/array inputs, autosave, lifecycle middleware + RPC, calendar |
+| M4 | Theme tokens/configurator, i18n, grouped navigation + breadcrumbs, federated search, tour, measured telemetry |
+| M5 | JSON-Schema forms (documented subset), inference + OpenAPI + `cargo admin infer`, Markdown/JSON editors, AI provider contract, relationship helpers |
+| M6 | `rust-admin` facade with feature flags, docs, 18-file audit with measured-only performance |
