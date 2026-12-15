@@ -109,11 +109,10 @@ pub fn parse_schema(raw: &str) -> Result<JsonSchema, SchemaError> {
         message: "the document must be a JSON object".to_string(),
     })?;
 
-    let mut schema: JsonSchema = serde_json::from_value(value.clone()).map_err(|error| {
-        SchemaError {
+    let mut schema: JsonSchema =
+        serde_json::from_value(value.clone()).map_err(|error| SchemaError {
             message: format!("not a supported object schema: {error}"),
-        }
-    })?;
+        })?;
 
     schema.unsupported = collect_unsupported(object);
     Ok(schema)

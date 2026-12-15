@@ -196,11 +196,12 @@ pub fn calendar_view<T: AdminResource>(
                                             .into_iter()
                                             .map(|record| {
                                                 let title = chip_label(&record, date_field);
+                                                let tooltip = title.clone();
                                                 view! {
                                                     <button
                                                         type="button"
                                                         class="block w-full cursor-pointer truncate rounded border border-indigo-500/20 bg-indigo-500/5 px-1.5 py-0.5 text-left text-[11px] text-zinc-700 hover:border-indigo-500/40 hover:bg-indigo-500/10 dark:text-zinc-200"
-                                                        title=title.clone()
+                                                        title=tooltip
                                                         on:click=move |_| on_open_record.run(record.clone())
                                                     >
                                                         {title}
