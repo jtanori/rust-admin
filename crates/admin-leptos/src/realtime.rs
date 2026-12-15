@@ -283,6 +283,7 @@ impl LiveFeed {
             control.advance();
         }
         let _ = self.connected.try_set(false);
+        let _ = self.latest.try_set(None);
     }
 }
 
