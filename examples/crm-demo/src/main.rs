@@ -16,6 +16,7 @@ use admin_ui::{
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
 use crm_shared::*;
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -166,28 +167,47 @@ pub fn App() -> impl IntoView {
     let on_jump = Callback::new(move |resource: String| set_active_resource.set(resource));
 
     let (reconnecting, set_reconnecting) = signal(false);
-    let (reconnect_epoch, set_reconnect_epoch) = signal(0u64);
+    let (probe_generation, set_probe_generation) = signal(0u64);
     let resilient_for_retry = resilient.clone();
 
     let retry_backend = Callback::new(move |_| {
         if reconnecting.get_untracked() {
             return;
         }
+        let token = probe_generation.get_untracked().wrapping_add(1);
+        set_probe_generation.set(token);
         set_reconnecting.set(true);
+
         let resilient = resilient_for_retry.clone();
         let cache = cache_for_retry.clone();
 
+        // Bound the probe so a stalled `/api/health` request cannot leave the
+        // retry buttons disabled indefinitely.
         leptos::task::spawn_local(async move {
-            match AdminClient::new(API_BASE).health().await {
+            TimeoutFuture::new(5_000).await;
+            if probe_generation.get_untracked() == token && reconnecting.get_untracked() {
+                set_probe_generation.set(token.wrapping_add(1));
+                set_reconnecting.set(false);
+                toaster.error(
+                    "Reconnect timed out",
+                    "The backend did not respond within 5 seconds.",
+                );
+            }
+        });
+
+        leptos::task::spawn_local(async move {
+            let result = AdminClient::new(API_BASE).health().await;
+            if probe_generation.get_untracked() != token {
+                return;
+            }
+            set_probe_generation.set(token.wrapping_add(1));
+            match result {
                 Ok(_) => {
                     resilient.retry_remote();
-                    for resource in ["customers", "products", "orders", "categories"] {
-                        cache.invalidate_resource(resource);
-                    }
-                    set_reconnect_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+                    cache.invalidate_all();
                     toaster.success(
                         "Reconnected to Axum",
-                        "Live REST queries resumed and cached pages were refreshed.",
+                        "Live REST queries resumed and open views are refreshing.",
                     );
                 }
                 Err(error) => {
@@ -330,43 +350,37 @@ pub fn App() -> impl IntoView {
                         retrying=Signal::derive(move || reconnecting.get())
                     />
 
-                    {move || {
-                        let active = active_resource.get();
-                        if !matches!(active.as_str(), "dashboard" | "setup") {
-                            let _ = reconnect_epoch.get();
+                    {move || match active_resource.get().as_str() {
+                        "dashboard" => view! {
+                            <DashboardOverview on_jump_resource=on_jump />
                         }
-                        match active.as_str() {
-                            "dashboard" => view! {
-                                <DashboardOverview on_jump_resource=on_jump />
-                            }
-                            .into_any(),
-                            "customers" => view! { <CustomerPage /> }.into_any(),
-                            "products" => view! { <ProductPage /> }.into_any(),
-                            "orders" => view! { <OrderPage /> }.into_any(),
-                            "categories" => view! { <CategoryPage /> }.into_any(),
-                            "setup" => view! {
-                                <div class="p-6">
-                                    {setup_wizard(
-                                        AdminClient::new(API_BASE),
-                                        Callback::new(move |_| {
-                                            set_active_resource.set("dashboard".into());
-                                        }),
-                                    )}
-                                </div>
-                            }
-                            .into_any(),
-                            // <admin:routes>
-                            _ => view! {
-                                <NotFoundState
-                                    path_or_id=Signal::derive(move || active_resource.get())
-                                    on_go_home=Callback::new(move |_| {
+                        .into_any(),
+                        "customers" => view! { <CustomerPage /> }.into_any(),
+                        "products" => view! { <ProductPage /> }.into_any(),
+                        "orders" => view! { <OrderPage /> }.into_any(),
+                        "categories" => view! { <CategoryPage /> }.into_any(),
+                        "setup" => view! {
+                            <div class="p-6">
+                                {setup_wizard(
+                                    AdminClient::new(API_BASE),
+                                    Callback::new(move |_| {
                                         set_active_resource.set("dashboard".into());
-                                    })
-                                    on_open_commands=Callback::new(move |_| cmd_open.set(true))
-                                />
-                            }
-                            .into_any(),
+                                    }),
+                                )}
+                            </div>
                         }
+                        .into_any(),
+                        // <admin:routes>
+                        _ => view! {
+                            <NotFoundState
+                                path_or_id=Signal::derive(move || active_resource.get())
+                                on_go_home=Callback::new(move |_| {
+                                    set_active_resource.set("dashboard".into());
+                                })
+                                on_open_commands=Callback::new(move |_| cmd_open.set(true))
+                            />
+                        }
+                        .into_any(),
                     }}
                 </AppShell>
 

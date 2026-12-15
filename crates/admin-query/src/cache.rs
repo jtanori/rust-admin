@@ -53,6 +53,10 @@ pub struct QueryClient {
     set_misses: WriteSignal<u64>,
     pub rollbacks: ReadSignal<u64>,
     set_rollbacks: WriteSignal<u64>,
+    /// Incremented by [`Self::invalidate_all`] so active list hooks can refetch
+    /// in place without remounting their enclosing page.
+    pub invalidation_revision: ReadSignal<u64>,
+    set_invalidation_revision: WriteSignal<u64>,
 }
 
 impl Default for QueryClient {
@@ -72,6 +76,7 @@ impl QueryClient {
         let (hits, set_hits) = signal(0u64);
         let (misses, set_misses) = signal(0u64);
         let (rollbacks, set_rollbacks) = signal(0u64);
+        let (invalidation_revision, set_invalidation_revision) = signal(0u64);
 
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
@@ -81,6 +86,8 @@ impl QueryClient {
             set_misses,
             rollbacks,
             set_rollbacks,
+            invalidation_revision,
+            set_invalidation_revision,
         }
     }
 
@@ -254,6 +261,14 @@ impl QueryClient {
         lock(&self.entries).clear();
     }
 
+    /// Clears all cached pages and bumps [`Self::invalidation_revision`] so
+    /// mounted list hooks refetch in place without losing UI state.
+    pub fn invalidate_all(&self) {
+        lock(&self.entries).clear();
+        let revision = self.set_invalidation_revision;
+        revision.update(|rev| *rev = rev.wrapping_add(1));
+    }
+
     pub fn cached_page_count(&self, resource: &str) -> usize {
         lock(&self.entries)
             .keys()
@@ -373,5 +388,19 @@ mod tests {
             .is_some());
         assert_eq!(client.hits.get_untracked(), 1);
         assert_eq!(client.misses.get_untracked(), 1);
+    }
+
+    #[test]
+    fn invalidate_all_clears_entries_and_bumps_revision() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let key = QueryKey::new("items", &GetListParams::default());
+        client.set_cached_list(key, &Vec::<Item>::new(), 0);
+        assert_eq!(client.cached_page_count("items"), 1);
+        assert_eq!(client.invalidation_revision.get_untracked(), 0);
+
+        client.invalidate_all();
+        assert_eq!(client.cached_page_count("items"), 0);
+        assert_eq!(client.invalidation_revision.get_untracked(), 1);
     }
 }

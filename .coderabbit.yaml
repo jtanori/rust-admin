@@ -1,0 +1,81 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+
+# Keep under 250 chars (CodeRabbit enforces a strict schema limit here)
+tone_instructions: "Be concise and technical. Report only concrete bugs, security flaws, auth bypasses, race conditions, DB migration hazards, and performance bottlenecks. Skip style nitpicks."
+
+reviews:
+  # "chill" suppresses low-value nitpicks; path_instructions below enforce strictness on critical code
+  profile: "chill"
+  request_changes_workflow: true
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  # Disabling these two cuts review time by 30-50%
+  sequence_diagrams: false
+  changed_files_summary: false
+  abort_on_close: true
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+
+  # Exclude generated files, lockfiles, and baseline logs to shrink context & speed up reviews
+  path_filters:
+    - "!Cargo.lock"
+    - "!**/package-lock.json"
+    - "!vendor/**"
+    - "!**/*.snap"
+    - "!docs/book/**"
+    - "!examples/crm-demo/dist/**"
+    - "!target/**"
+    - "!audit/**"
+
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        - Security & Safety: Flag any `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()` in non-test code. Require explicit `Result`/`Option` propagation.
+        - Performance: Flag unnecessary `.clone()` or `.to_owned()` allocations in hot paths where borrows (`&str`, `&[T]`) suffice, and check for algorithmic regressions (O(n^2) loops).
+        - Quality & Scope: Flag speculative traits/generics with only one concrete implementation, widened visibility (`pub` instead of `pub(crate)`), and target-incompatible APIs (`std::time::Instant` or OS threads in `wasm32` crates).
+
+  # Disable linters that already run in CI (or aren't used here) to save spin-up time
+  tools:
+    clippy:
+      enabled: false
+    eslint:
+      enabled: false
+    biome:
+      enabled: false
+    markdownlint:
+      enabled: false
+    languagetool:
+      enabled: false
+    yamllint:
+      enabled: false
+    # Keep fast security & secret scanners enabled
+    gitleaks:
+      enabled: true
+    semgrep:
+      enabled: true
+
+knowledge_base:
+  opt_out: false
+  learnings:
+    scope: "auto"
+  issues:
+    scope: "auto"
+  pull_requests:
+    scope: "auto"
+  # Ground reviews in the repository's existing docs & conventions
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "docs/src/introduction/architecture.md"
+      - "docs/RECONCILIATION.md"

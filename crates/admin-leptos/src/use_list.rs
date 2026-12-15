@@ -36,6 +36,7 @@ where
 {
     let data_provider = expect_context::<SharedProvider>();
     let query_client = expect_context::<QueryClient>();
+    let invalidation_revision = query_client.invalidation_revision;
 
     let (data, set_data) = signal(Vec::<T>::new());
     let (total, set_total) = signal(0u64);
@@ -114,6 +115,17 @@ where
                 fetch.dispatch(());
             }
         });
+    });
+
+    // Refetch immediately in place when `QueryClient::invalidate_all` fires,
+    // cancelling any pending debounced fetch.
+    Effect::new(move |prev: Option<u64>| {
+        let current = invalidation_revision.get();
+        if prev.is_some_and(|prior| prior != current) {
+            generation.fetch_add(1, Ordering::SeqCst);
+            fetch_data.dispatch(());
+        }
+        current
     });
 
     ListController {

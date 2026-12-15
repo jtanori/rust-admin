@@ -4,6 +4,7 @@
 use admin_core::import::MAX_IMPORT_BYTES;
 use admin_core::DataError;
 use leptos::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{DragEvent, File};
@@ -14,6 +15,7 @@ use crate::sheet::Dialog;
 use crate::utils::WindowKeyListener;
 
 const DEFAULT_IMPORT_EXTENSIONS: &[&str] = &["csv", "json"];
+static CONFIRM_DIALOG_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 /// Coarse error category derived from [`DataError`] so views can pick the right
 /// lifecycle state without changing `DataError` itself.
@@ -584,6 +586,14 @@ fn should_focus_cancel(is_cancel: bool, is_confirm: bool, shift: bool) -> bool {
     }
 }
 
+fn has_higher_overlay() -> bool {
+    web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| doc.query_selector(r#"[data-command-palette="open"]"#).ok())
+        .flatten()
+        .is_some()
+}
+
 fn active_html_element() -> Option<web_sys::HtmlElement> {
     web_sys::window()
         .and_then(|win| win.document())
@@ -629,6 +639,11 @@ pub fn ConfirmDialog(
 ) -> impl IntoView {
     let confirm_text = StoredValue::new(confirm_label.unwrap_or_else(|| "Confirm".to_string()));
     let cancel_text = StoredValue::new(cancel_label.unwrap_or_else(|| "Cancel".to_string()));
+    let aria_title = StoredValue::new(title.clone());
+    let desc_id = StoredValue::new(format!(
+        "confirm-dialog-desc-{}",
+        CONFIRM_DIALOG_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let variant = if destructive {
         ButtonVariant::Destructive
     } else {
@@ -650,7 +665,10 @@ pub fn ConfirmDialog(
                     *slot = active_html_element();
                 }
                 let listener = WindowKeyListener::new(move |event: web_sys::KeyboardEvent| {
-                    if !is_open.get_untracked() {
+                    if event.default_prevented()
+                        || !is_open.get_untracked()
+                        || has_higher_overlay()
+                    {
                         return;
                     }
                     match event.key().as_str() {
@@ -700,8 +718,16 @@ pub fn ConfirmDialog(
 
     view! {
         <Dialog is_open=is_open on_close=on_cancel title=title>
-            <div role="alertdialog" aria-modal="true">
-                <p class="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+            <div
+                role="alertdialog"
+                aria-modal="true"
+                aria-label=aria_title.get_value()
+                aria-describedby=desc_id.get_value()
+            >
+                <p
+                    id=desc_id.get_value()
+                    class="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400"
+                >
                     {move || description.get()}
                 </p>
                 <div class="mt-5 flex items-center justify-end gap-2 border-t border-zinc-100 pt-4 dark:border-zinc-900">

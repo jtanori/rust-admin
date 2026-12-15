@@ -726,6 +726,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         set_search.set(String::new());
     });
     let on_drop_import = Callback::new(move |(name, text): (String, String)| {
+        if import_open.get_untracked() {
+            return;
+        }
         dropped_import.set(Some((name, text)));
         import_open.set(true);
     });
@@ -776,7 +779,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 let row_height_px = density.get().row_height_px().round() as u32;
                 return BodyState::Loading(columns, row_height_px);
             }
-            if !has_query && total.get() == 0 {
+            // `use_list` always queries page 1 (100k limit), so empty
+            // unfiltered data reflects an empty collection even before `total`
+            // is refreshed after a local or SSE delete.
+            if !has_query {
                 return BodyState::Empty;
             }
         }
