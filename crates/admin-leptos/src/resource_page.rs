@@ -345,6 +345,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
                         AuditStatus::Committed,
                     );
+                    // Authoritative commit: bump so reference caches that
+                    // revalidated during the optimistic window refetch.
+                    query_client.bump_resource(T::RESOURCE_NAME);
                     toaster.success(
                         format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
                         format!(
@@ -628,6 +631,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     format!("CSV import of {total} rows"),
                     AuditStatus::Committed,
                 );
+                query_client.with_value(|client| client.bump_resource(T::RESOURCE_NAME));
                 toaster.success(
                     format!("Imported {imported} rows"),
                     if failed > 0 {
@@ -718,6 +722,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             "Bulk delete committed",
                             AuditStatus::Committed,
                         );
+                        // Authoritative commit: bump so reference caches that
+                        // revalidated during the optimistic window refetch —
+                        // rows the provider no longer holds.
+                        query_client.bump_resource(T::RESOURCE_NAME);
                         if !same_source {
                             // A reconnect refresh may have read the same
                             // physical store under a new epoch before this
