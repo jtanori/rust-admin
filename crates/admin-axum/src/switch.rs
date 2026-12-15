@@ -94,6 +94,14 @@ where
     }
 }
 
+/// One resource's live row count and how many seed rows the host supplied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchStats {
+    pub name: String,
+    pub rows: u64,
+    pub seed_capacity: u64,
+}
+
 /// Type-erased handle the connection registry uses to move every resource to
 /// another driver.
 #[async_trait]
@@ -106,6 +114,13 @@ pub trait ErasedSwitch: Send + Sync {
     ) -> Result<ConnectionStatus, String>;
 
     async fn health(&self) -> ConnectionStatus;
+
+    /// Current resource name, row count and seed capacity.
+    async fn stats(&self) -> SwitchStats;
+
+    /// Rebuilds this resource from the first `keep` seed rows, always on the
+    /// in-memory driver. Returns the new row count.
+    async fn seed_limit(&self, keep: usize) -> Result<u64, String>;
 }
 
 /// One registered resource: its live backend plus the seed used to initialise
@@ -169,5 +184,26 @@ where
 
     async fn health(&self) -> ConnectionStatus {
         self.backend.health_check().await
+    }
+
+    async fn stats(&self) -> SwitchStats {
+        let rows = match self.backend.health_check().await {
+            ConnectionStatus::Connected { record_count, .. } => record_count,
+            _ => 0,
+        };
+        SwitchStats {
+            name: T::RESOURCE_NAME.to_string(),
+            rows,
+            seed_capacity: self.seed.len() as u64,
+        }
+    }
+
+    async fn seed_limit(&self, keep: usize) -> Result<u64, String> {
+        let seed: Vec<T> = self.seed.iter().take(keep).cloned().collect();
+        let rows = seed.len() as u64;
+        self.backend
+            .swap(Arc::new(InMemoryBackend::new(seed)))
+            .await;
+        Ok(rows)
     }
 }

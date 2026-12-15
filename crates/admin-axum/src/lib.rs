@@ -26,9 +26,12 @@
 //! store, SQLite or PostgreSQL, and the connection registry can swap the live
 //! backend without a restart.
 
+pub mod auth;
 pub mod connections;
+pub mod setup;
 pub mod switch;
 
+use admin_auth::{AuthMode, AuthService, SessionSigner};
 use admin_core::querying::list_query_from_pairs;
 use admin_core::{
     AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId, Role,
@@ -51,6 +54,8 @@ use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 
 pub use admin_core::{DeltaKind, EntityDelta};
+
+pub use auth::{AuthGuard, AuthState};
 
 /// Process-wide SSE hub.
 #[derive(Clone)]
@@ -78,20 +83,19 @@ pub fn live_hub() -> &'static LiveHub {
     HUB.get_or_init(|| LiveHub::new(2_048))
 }
 
-fn role_from(headers: &HeaderMap) -> Role {
-    headers
-        .get("x-admin-role")
-        .and_then(|value| value.to_str().ok())
-        .map(Role::from_header)
-        .unwrap_or(Role::Admin)
-}
-
 fn chaos_requested(headers: &HeaderMap) -> bool {
     headers
         .get("x-simulate-error")
         .and_then(|value| value.to_str().ok())
         .map(|value| value.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+fn unauthorized() -> (StatusCode, String) {
+    (
+        StatusCode::UNAUTHORIZED,
+        "authentication required: sign in first".to_string(),
+    )
 }
 
 fn deny(role: Role, capability: &str) -> (StatusCode, String) {
@@ -126,9 +130,28 @@ fn parse_record_id(raw: &str) -> RecordId {
     }
 }
 
+/// State shared by every handler: the live backend plus the auth policy.
+#[derive(Clone)]
+pub struct ResourceState<T: AdminResource> {
+    pub backend: Arc<dyn StorageBackend<T>>,
+    pub auth: Arc<auth::AuthGuard>,
+}
+
+impl<T: AdminResource> ResourceState<T> {
+    /// Reads are allowed for any authenticated user; in session mode an
+    /// anonymous request is rejected instead of silently downgraded.
+    fn ensure_read(&self, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+        if self.auth.is_session_mode() && self.auth.role(headers).is_none() {
+            Err(unauthorized())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Builds the per-resource router with every CRUD and batch endpoint, backed by
 /// any [`StorageBackend`].
-pub fn create_admin_router<T>(backend: Arc<dyn StorageBackend<T>>) -> Router
+pub fn create_admin_router<T>(backend: Arc<dyn StorageBackend<T>>, auth: auth::AuthGuard) -> Router
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
@@ -143,7 +166,10 @@ where
                 .put(update_record::<T>)
                 .delete(delete_record::<T>),
         )
-        .with_state(backend)
+        .with_state(ResourceState {
+            backend,
+            auth: Arc::new(auth),
+        })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -152,23 +178,27 @@ pub struct ManyQuery {
 }
 
 async fn list_records<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<GetListResult<T>>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
+    state.ensure_read(&headers)?;
     let query = list_query_from_pairs(params);
-    backend.list(&query).await.map(Json).map_err(to_http)
+    state.backend.list(&query).await.map(Json).map_err(to_http)
 }
 
 async fn get_many_records<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
+    headers: HeaderMap,
     Query(query): Query<ManyQuery>,
 ) -> Result<Json<Vec<T>>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
+    state.ensure_read(&headers)?;
     let ids: Vec<RecordId> = query
         .ids
         .split(',')
@@ -177,22 +207,29 @@ where
         .map(parse_record_id)
         .collect();
 
-    backend.get_many(&ids).await.map(Json).map_err(to_http)
+    state
+        .backend
+        .get_many(&ids)
+        .await
+        .map(Json)
+        .map_err(to_http)
 }
 
 async fn get_record<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<T>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
+    state.ensure_read(&headers)?;
     let id = parse_record_id(&id);
-    backend.get_one(&id).await.map(Json).map_err(to_http)
+    state.backend.get_one(&id).await.map(Json).map_err(to_http)
 }
 
 async fn create_record<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
     headers: HeaderMap,
     Json(payload): Json<T>,
 ) -> Result<(StatusCode, Json<T>), (StatusCode, String)>
@@ -202,12 +239,14 @@ where
     if chaos_requested(&headers) {
         return Err(conflict());
     }
-    let role = role_from(&headers);
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
     if !role.can_create() {
         return Err(deny(role, "create records"));
     }
 
-    let created = backend.create(payload).await.map_err(to_http)?;
+    let created = state.backend.create(payload).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -220,7 +259,7 @@ where
 }
 
 async fn update_record<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<T>,
@@ -228,7 +267,9 @@ async fn update_record<T>(
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    let role = role_from(&headers);
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
     if !role.can_edit() {
         return Err(deny(role, "update records"));
     }
@@ -237,7 +278,7 @@ where
     }
 
     let id = parse_record_id(&id);
-    let updated = backend.update(&id, payload).await.map_err(to_http)?;
+    let updated = state.backend.update(&id, payload).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -250,14 +291,16 @@ where
 }
 
 async fn delete_record<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    let role = role_from(&headers);
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
     if !role.can_delete() {
         return Err(deny(role, "delete records"));
     }
@@ -266,7 +309,7 @@ where
     }
 
     let id = parse_record_id(&id);
-    backend.delete(&id).await.map_err(to_http)?;
+    state.backend.delete(&id).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -279,14 +322,16 @@ where
 }
 
 async fn batch_update_records<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
     headers: HeaderMap,
     Json(request): Json<BatchUpdateRequest>,
 ) -> Result<Json<usize>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    let role = role_from(&headers);
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
     if !role.can_edit() {
         return Err(deny(role, "perform bulk updates"));
     }
@@ -294,9 +339,13 @@ where
         return Err(conflict());
     }
 
-    let updated = backend.batch_update(&request).await.map_err(to_http)?;
+    let updated = state
+        .backend
+        .batch_update(&request)
+        .await
+        .map_err(to_http)?;
 
-    if let Ok(rows) = backend.get_many(&request.ids).await {
+    if let Ok(rows) = state.backend.get_many(&request.ids).await {
         for row in rows.iter().take(64) {
             live_hub().emit(EntityDelta {
                 resource: T::RESOURCE_NAME.to_string(),
@@ -311,14 +360,16 @@ where
 }
 
 async fn batch_delete_records<T>(
-    State(backend): State<Arc<dyn StorageBackend<T>>>,
+    State(state): State<ResourceState<T>>,
     headers: HeaderMap,
     Json(request): Json<BatchDeleteRequest>,
 ) -> Result<Json<usize>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    let role = role_from(&headers);
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
     if !role.can_delete() {
         return Err(deny(role, "perform bulk deletes"));
     }
@@ -326,7 +377,11 @@ where
         return Err(conflict());
     }
 
-    let removed = backend.batch_delete(&request).await.map_err(to_http)?;
+    let removed = state
+        .backend
+        .batch_delete(&request)
+        .await
+        .map_err(to_http)?;
 
     for id in &request.ids {
         live_hub().emit(EntityDelta {
@@ -372,6 +427,8 @@ pub struct AdminAxumRouter {
     live_stream: bool,
     registry: ConnectionRegistry,
     switches: Vec<Arc<dyn switch::ErasedSwitch>>,
+    auth: auth::AuthGuard,
+    auth_service: Option<AuthService>,
 }
 
 impl Default for AdminAxumRouter {
@@ -382,12 +439,50 @@ impl Default for AdminAxumRouter {
 
 impl AdminAxumRouter {
     pub fn new() -> Self {
+        // Default: development header. Call `secure_auth`/`with_auth_service` to
+        // require signed session cookies instead.
         Self {
             router: Router::new(),
             live_stream: false,
             registry: ConnectionRegistry::new_with_defaults(),
             switches: Vec::new(),
+            auth: auth::AuthGuard::development(),
+            auth_service: None,
         }
+    }
+
+    /// Requires signed session cookies for every request. The `/api/_admin/auth`
+    /// routes are mounted so the client can bootstrap, log in and log out.
+    pub fn secure_auth(mut self, secret: impl AsRef<[u8]>) -> Self {
+        match SessionSigner::new(secret, admin_auth::DEFAULT_TTL_SECS) {
+            Ok(signer) => {
+                let service = AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
+                self.auth = auth::AuthGuard::session(service.clone());
+                self.auth_service = Some(service);
+            }
+            Err(error) => {
+                eprintln!("⚠ secure_auth ignored: {error}");
+            }
+        }
+        self
+    }
+
+    /// Like [`Self::secure_auth`] but generates a random per-process secret.
+    /// Sessions do not survive a restart; fine for a single-node demo.
+    pub fn secure_auth_ephemeral(self) -> Self {
+        let secret = SessionSigner::random_secret();
+        self.secure_auth(secret)
+    }
+
+    /// Uses an existing [`AuthService`] (e.g. one backed by a shared user store).
+    pub fn with_auth_service(mut self, service: AuthService) -> Self {
+        self.auth = auth::AuthGuard::session(service.clone());
+        self.auth_service = Some(service);
+        self
+    }
+
+    pub fn auth_mode(&self) -> AuthMode {
+        self.auth.mode
     }
 
     /// Mounts `/api/{RESOURCE_NAME}` for `T` over the in-memory store.
@@ -403,7 +498,9 @@ impl AdminAxumRouter {
 
         self.switches
             .push(Arc::new(switch::SwitchTarget::<T>::new(switchable, seed)));
-        self.router = self.router.nest(&path, create_admin_router::<T>(backend));
+        self.router = self
+            .router
+            .nest(&path, create_admin_router::<T>(backend, self.auth.clone()));
         self
     }
 
@@ -426,12 +523,25 @@ impl AdminAxumRouter {
             router = router.route("/api/events/live-stream", get(live_event_stream));
         }
 
+        let switches = Arc::new(self.switches);
+
         router = router.merge(connections::connections_router(
             connections::ConnectionsState {
-                registry: self.registry,
-                switches: Arc::new(self.switches),
+                registry: self.registry.clone(),
+                switches: switches.clone(),
             },
         ));
+
+        router = router.merge(setup::setup_router(setup::SetupState {
+            auth: self.auth.clone(),
+            service: self.auth_service.clone(),
+            registry: self.registry,
+            switches,
+        }));
+
+        if let Some(service) = self.auth_service {
+            router = router.merge(auth::auth_router(auth::AuthState { service }));
+        }
 
         router
             .route(
@@ -663,5 +773,239 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let json = body_json(response).await;
         assert_eq!(json, 2);
+    }
+
+    // --- session-mode authentication ------------------------------------
+
+    fn session_app() -> Router {
+        AdminAxumRouter::new()
+            .secure_auth("a-32-byte-secret-for-tests-0123456")
+            .register_resource(vec![Widget {
+                id: 1,
+                name: "Alpha".into(),
+                status: "Active".into(),
+            }])
+            .into_router()
+    }
+
+    fn cookie_from(response: &axum::response::Response) -> String {
+        response
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn bootstrap_admin(app: &Router) -> String {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "ada@example.com",
+                            "name": "Ada",
+                            "password": "super-secret-1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        cookie_from(&response)
+    }
+
+    #[tokio::test]
+    async fn session_mode_rejects_anonymous_reads_and_writes() {
+        let app = session_app();
+
+        let anonymous = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let cookie = bootstrap_admin(&app).await;
+
+        let authorised = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorised.status(), StatusCode::OK);
+
+        let create_without = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/widgets")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 9, "name": "Sneaky", "status": "Active" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            create_without.status(),
+            StatusCode::UNAUTHORIZED,
+            "the role header must be ignored in session mode"
+        );
+
+        let create_with = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/widgets")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie)
+                    .body(Body::from(
+                        serde_json::json!({ "id": 9, "name": "Legit", "status": "Active" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_with.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_runs_once_and_login_issues_a_cookie() {
+        let app = session_app();
+        let _cookie = bootstrap_admin(&app).await;
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "other@example.com",
+                            "name": "Other",
+                            "password": "super-secret-2"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "ada@example.com",
+                            "password": "not-the-password"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "ada@example.com",
+                            "password": "super-secret-1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        assert!(cookie_from(&login).starts_with("ra_session="));
+    }
+
+    #[tokio::test]
+    async fn viewer_sessions_cannot_delete() {
+        let signer =
+            admin_auth::SessionSigner::new("a-32-byte-secret-for-tests-0123456", 3600).unwrap();
+        let service = admin_auth::AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
+        service
+            .bootstrap("admin@example.com", "Admin", "super-secret-1")
+            .unwrap();
+        service
+            .store()
+            .create_user(
+                "viewer@example.com",
+                "Viewer",
+                "super-secret-2",
+                Role::Viewer,
+            )
+            .unwrap();
+        let (_viewer, token) = service
+            .login("viewer@example.com", "super-secret-2")
+            .unwrap();
+
+        let app = AdminAxumRouter::new()
+            .with_auth_service(service)
+            .register_resource(vec![Widget {
+                id: 1,
+                name: "Alpha".into(),
+                status: "Active".into(),
+            }])
+            .into_router();
+
+        let delete = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/widgets/1")
+                    .header("cookie", format!("ra_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete.status(), StatusCode::FORBIDDEN);
     }
 }
