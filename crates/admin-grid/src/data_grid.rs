@@ -1,11 +1,14 @@
 //! The 100k-row virtual data grid with sticky headers, bulk selection and
 //! spreadsheet-grade inline editing.
 
+use admin_core::aggregation::{aggregate, AggregationKind};
+use admin_core::config::GridDensity;
 use admin_core::{
     AdminResource, EnterprisePolicy, FieldPermission, RecordId, Role, Sort, SortOrder,
 };
 use admin_ui::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Checkbox};
 use leptos::prelude::*;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsCast;
 
 use crate::selection::SelectionController;
@@ -35,10 +38,30 @@ pub fn virtual_data_grid<T: AdminResource>(
     viewport_height: f64,
     row_height: f64,
     overscan: usize,
+    // Per-column footer aggregations (`None` kinds are skipped).
+    aggregations: Signal<HashMap<String, AggregationKind>>,
+    // Column keys the user has hidden through the column picker.
+    hidden_columns: Signal<HashSet<String>>,
+    // Row density; `Standard` keeps the `row_height` argument.
+    density: Signal<GridDensity>,
 ) -> impl IntoView {
     let (scroll_top, set_scroll_top) = signal(0.0f64);
     let columns = T::columns();
     let col_span = columns.len() + 2;
+
+    // Density is a real layout change: the virtualizer is re-measured with the
+    // new row height, so row counts per window stay correct.
+    let effective_row_height = Memo::new(move |_| {
+        let selected = density.get().row_height_px();
+        // `Standard` honours the host's preferred height so existing callers
+        // keep their layout; the other densities are fixed by the preset.
+        if density.get() == GridDensity::Standard {
+            selected.max(row_height)
+        } else {
+            selected
+        }
+    });
+    let is_hidden = move |key: &'static str| hidden_columns.with(|hidden| hidden.contains(key));
     let select_fields = T::editable_select_fields();
 
     let active_cell = RwSignal::new(Option::<ActiveCell>::None);
@@ -49,7 +72,7 @@ pub fn virtual_data_grid<T: AdminResource>(
             data.with(Vec::len),
             scroll_top.get(),
             viewport_height,
-            row_height,
+            effective_row_height.get(),
             overscan,
         )
     });
@@ -125,7 +148,13 @@ pub fn virtual_data_grid<T: AdminResource>(
                                 <span class="animate-pulse text-sky-400">"Loading records…"</span>
                             }.into_any()
                         } else {
-                            view! { <span class="text-zinc-500">"60 FPS virtualized engine"</span> }.into_any()
+                            view! {
+                                <span class="text-zinc-500">
+                                    "virtualized scrolling · row height "
+                                    {move || format!("{:.0}px", effective_row_height.get())}
+                                </span>
+                            }
+                            .into_any()
                         }
                     }}
                 </div>
@@ -179,7 +208,13 @@ pub fn virtual_data_grid<T: AdminResource>(
                                     };
                                     view! {
                                         <th
-                                            class=format!("p-3 transition-colors {cursor}")
+                                            class=move || {
+                                                if is_hidden(key) {
+                                                    "hidden".to_string()
+                                                } else {
+                                                    format!("p-3 transition-colors {cursor}")
+                                                }
+                                            }
                                             on:click=move |_| handle_sort(key, sortable)
                                         >
                                             <div class="flex items-center gap-1">
@@ -271,7 +306,7 @@ pub fn virtual_data_grid<T: AdminResource>(
 
                                         view! {
                                             <tr
-                                                style=format!("height: {row_height}px;")
+                                                style=move || format!("height: {:.0}px;", effective_row_height.get())
                                                 class="group transition-colors hover:bg-zinc-50/80 dark:hover:bg-zinc-900/50"
                                             >
                                                 <td class="px-3 text-center">
@@ -303,7 +338,15 @@ pub fn virtual_data_grid<T: AdminResource>(
 
                                                         view! {
                                                             <td
-                                                                class="max-w-[18rem] truncate px-3 text-zinc-700 dark:text-zinc-300"
+                                                                class=move || {
+                                                                    if is_hidden(key) {
+                                                                        "hidden".to_string()
+                                                                    } else if density.get() == GridDensity::Compact {
+                                                                        "max-w-[18rem] truncate px-2 py-0.5 text-xs text-zinc-700 dark:text-zinc-300".to_string()
+                                                                    } else {
+                                                                        "max-w-[18rem] truncate px-3 text-zinc-700 dark:text-zinc-300".to_string()
+                                                                    }
+                                                                }
                                                                 on:dblclick=move |_| {
                                                                     if !editable
                                                                         || permission != FieldPermission::ReadWrite
@@ -433,6 +476,50 @@ pub fn virtual_data_grid<T: AdminResource>(
                             }
                         }}
                     </tbody>
+
+                    <tfoot class="sticky bottom-0 z-20 border-t border-zinc-200 bg-zinc-50/95 text-xs font-medium text-zinc-600 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-300">
+                        <tr>
+                            <td class="px-3 py-2"></td>
+                            {columns
+                                .iter()
+                                .map(|column| {
+                                    let key = column.key;
+                                    view! {
+                                        <td class=move || {
+                                            if is_hidden(key) { "hidden".to_string() } else { "px-3 py-2".to_string() }
+                                        }>
+                                            {move || {
+                                                let kind = aggregations.with(|kinds| {
+                                                    kinds.get(key).copied().unwrap_or(AggregationKind::None)
+                                                });
+                                                if kind == AggregationKind::None {
+                                                    return view! { <span /> }.into_any();
+                                                }
+                                                let values: Vec<String> =
+                                                    data.with(|rows| rows.iter().map(|row| row.field_value(key)).collect());
+                                                match aggregate(kind, &values) {
+                                                    Some(value) => view! {
+                                                        <span class="flex flex-col leading-tight">
+                                                            <span class="text-[10px] uppercase tracking-wide text-zinc-400">{kind.label()}</span>
+                                                            <span class="font-mono text-zinc-900 dark:text-zinc-100">{value.display()}</span>
+                                                        </span>
+                                                    }.into_any(),
+                                                    None => view! {
+                                                        <span class="text-[10px] text-zinc-400" title="No values to aggregate">
+                                                            {kind.label()} " —"
+                                                        </span>
+                                                    }.into_any(),
+                                                }
+                                            }}
+                                        </td>
+                                    }
+                                })
+                                .collect_view()}
+                            <td class="px-3 py-2 text-right text-[10px] uppercase tracking-wide text-zinc-400">
+                                "aggregates"
+                            </td>
+                        </tr>
+                    </tfoot>
                 </table>
             </div>
         </div>

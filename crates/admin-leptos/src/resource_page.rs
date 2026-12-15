@@ -5,6 +5,8 @@
 //! view, bulk actions, streaming CSV/JSON export, an optimistic slide-over
 //! editor with revision history, and audit logging.
 
+use admin_core::aggregation::AggregationKind;
+use admin_core::config::GridDensity;
 use admin_core::{
     compute_record_diff, AdminResource, AuditAction, AuditStatus, BatchDeleteRequest,
     BatchUpdateRequest, DataProviderExt, ExportFormat, ParsedSmartQuery, RecordId, RecordRevision,
@@ -14,13 +16,13 @@ use admin_forms::{use_form, FieldErrors, FormContext};
 use admin_grid::{virtual_data_grid, virtual_tree_grid, SelectionController};
 use admin_query::QueryClient;
 use admin_ui::{
-    load_saved_views, persist_saved_views, trigger_browser_export, Badge, BadgeVariant,
-    BulkActionToolbar, Button, ButtonSize, ButtonVariant, Input, SavedViewsBar, Sheet,
-    ToastController, ToastVariant,
+    load_preferences, load_saved_views, persist_preferences, persist_saved_views,
+    trigger_browser_export, Badge, BadgeVariant, BulkActionToolbar, Button, ButtonSize,
+    ButtonVariant, Input, SavedViewsBar, Sheet, ToastController, ToastVariant,
 };
 use leptos::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::auth_context::{AuditController, AuthController};
 use crate::undo_stack::{UndoCommand, UndoRedoController};
@@ -39,6 +41,14 @@ enum ViewMode {
 }
 
 impl ViewMode {
+    fn storage_key(&self) -> &'static str {
+        match self {
+            ViewMode::Grid => "grid",
+            ViewMode::Kanban => "kanban",
+            ViewMode::Tree => "tree",
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             ViewMode::Grid => "Grid",
@@ -77,7 +87,39 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let drawer_tab = RwSignal::new(0usize);
     let selection = SelectionController::new();
     let expanded = RwSignal::new(HashSet::<RecordId>::new());
-    let view_mode = RwSignal::new(ViewMode::Grid);
+    // Grid presentation state. Hidden columns and aggregation choices are real
+    // state (not CSS tricks): the grid filters and aggregates from these.
+    let preferences = StoredValue::new(load_preferences());
+    let hidden_columns = RwSignal::new(
+        preferences
+            .get_value()
+            .hidden_columns_for(T::RESOURCE_NAME)
+            .into_iter()
+            .collect::<HashSet<String>>(),
+    );
+    let density = RwSignal::new(preferences.get_value().density);
+    let aggregations = RwSignal::new(HashMap::<String, AggregationKind>::new());
+    let import_open = RwSignal::new(false);
+
+    let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
+        "kanban" => ViewMode::Kanban,
+        "tree" => ViewMode::Tree,
+        _ => ViewMode::Grid,
+    };
+    let view_mode = RwSignal::new(initial_view);
+
+    // Persist every presentation change so a reload restores it.
+    Effect::new(move |_| {
+        let mut preferences = preferences.get_value();
+        preferences.density = density.get();
+        preferences
+            .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
+        preferences.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
     let revisions = RwSignal::new(Vec::<RecordRevision<T>>::new());
     let revision_seq = RwSignal::new(1u64);
     let undo = StoredValue::new(UndoRedoController::<T>::new());
@@ -437,6 +479,69 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         });
     });
 
+    // ---- CSV import ------------------------------------------------------
+    // Rows are created one by one through the provider's raw create endpoint so
+    // a partial payload (only the mapped columns) is accepted. Failures are
+    // counted and reported; the successful rows stay.
+    let on_import = Callback::new(move |payloads: Vec<serde_json::Value>| {
+        if payloads.is_empty() {
+            return;
+        }
+        let provider = provider.get_value();
+        let actor = auth.current_or_viewer();
+        let total = payloads.len();
+
+        leptos::task::spawn_local(async move {
+            let mut created: Vec<T> = Vec::new();
+            let mut failed = 0usize;
+            for payload in payloads {
+                match provider.create_raw(T::RESOURCE_NAME, payload).await {
+                    Ok(value) => match serde_json::from_value::<T>(value) {
+                        Ok(record) => created.push(record),
+                        Err(error) => {
+                            failed += 1;
+                            toaster.error("Imported row could not be parsed", error.to_string());
+                        }
+                    },
+                    Err(error) => {
+                        failed += 1;
+                        toaster.error("Import row rejected", error.to_string());
+                    }
+                }
+            }
+
+            let imported = created.len();
+            if imported > 0 {
+                set_data.update(|rows| {
+                    for record in created.iter().rev() {
+                        rows.insert(0, record.clone());
+                    }
+                });
+                audit.log(
+                    &actor,
+                    AuditAction::Create,
+                    T::RESOURCE_NAME,
+                    format!("{imported} rows"),
+                    format!("CSV import of {total} rows"),
+                    AuditStatus::Committed,
+                );
+                toaster.success(
+                    format!("Imported {imported} rows"),
+                    if failed > 0 {
+                        format!("{failed} rows were rejected")
+                    } else {
+                        "Every mapped row was created".to_string()
+                    },
+                );
+            } else if failed > 0 {
+                toaster.error(
+                    "Nothing was imported",
+                    format!("{failed} rows were rejected by the server"),
+                );
+            }
+        });
+    });
+
     // ---- Bulk delete -----------------------------------------------------
     let on_bulk_delete = Callback::new(move |_| {
         let ids = selection.ids();
@@ -670,6 +775,123 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     >
                         "↻"
                     </Button>
+
+                    <details class="relative">
+                        <summary class="list-none cursor-pointer rounded-md border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100">
+                            "⚙ View"
+                        </summary>
+                        <div class="absolute right-0 z-40 mt-1 w-80 space-y-3 rounded-lg border border-zinc-200 bg-white p-3 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+                            <div>
+                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Row density"</p>
+                                <div class="flex gap-1">
+                                    {GridDensity::ALL
+                                        .into_iter()
+                                        .map(|option| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || format!(
+                                                        "cursor-pointer rounded-md border px-2 py-1 font-medium transition-colors {}",
+                                                        if density.get() == option {
+                                                            "border-indigo-500 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
+                                                        } else {
+                                                            "border-zinc-200 text-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:hover:text-zinc-100"
+                                                        },
+                                                    )
+                                                    on:click=move |_| density.set(option)
+                                                >
+                                                    {option.label()}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </div>
+
+                            <div>
+                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Columns"</p>
+                                <div class="grid max-h-40 grid-cols-2 gap-1 overflow-y-auto">
+                                    {T::columns()
+                                        .into_iter()
+                                        .map(|column| {
+                                            let key = column.key.to_string();
+                                            let key_for_toggle = key.clone();
+                                            view! {
+                                                <label class="flex cursor-pointer items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
+                                                    <input
+                                                        type="checkbox"
+                                                        class="accent-indigo-500"
+                                                        prop:checked=move || !hidden_columns.with(|hidden| hidden.contains(&key_for_toggle))
+                                                        on:change=move |event| {
+                                                            let visible = event_target_checked(&event);
+                                                            let key = key.clone();
+                                                            hidden_columns.update(|hidden| {
+                                                                if visible {
+                                                                    hidden.remove(&key);
+                                                                } else {
+                                                                    hidden.insert(key);
+                                                                }
+                                                            });
+                                                        }
+                                                    />
+                                                    {column.label}
+                                                </label>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </div>
+
+                            <div>
+                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Footer totals"</p>
+                                <div class="max-h-40 space-y-1 overflow-y-auto">
+                                    {T::columns()
+                                        .into_iter()
+                                        .map(|column| {
+                                            let key = column.key.to_string();
+                                            let key_for_agg = key.clone();
+                                            view! {
+                                                <div class="flex items-center justify-between gap-2">
+                                                    <span class="truncate text-zinc-500">{column.label}</span>
+                                                    <select
+                                                        class="rounded border border-zinc-200 bg-white px-1 py-0.5 text-[11px] dark:border-zinc-700 dark:bg-zinc-900"
+                                                        prop:value=move || format!(
+                                                            "{:?}",
+                                                            aggregations.with(|kinds| {
+                                                                kinds.get(&key_for_agg).copied().unwrap_or(AggregationKind::None)
+                                                            })
+                                                        )
+                                                        on:change=move |event| {
+                                                            let raw = event_target_value(&event);
+                                                            let kind = AggregationKind::ALL
+                                                                .into_iter()
+                                                                .find(|kind| format!("{kind:?}") == raw)
+                                                                .unwrap_or(AggregationKind::None);
+                                                            let key = key.clone();
+                                                            aggregations.update(|kinds| {
+                                                                if kind == AggregationKind::None {
+                                                                    kinds.remove(&key);
+                                                                } else {
+                                                                    kinds.insert(key, kind);
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        {AggregationKind::ALL
+                                                            .into_iter()
+                                                            .map(|kind| view! {
+                                                                <option value=format!("{kind:?}")>{kind.label()}</option>
+                                                            })
+                                                            .collect_view()}
+                                                    </select>
+                                                </div>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </div>
+                        </div>
+                    </details>
                 </div>
             </div>
 
@@ -743,6 +965,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     >
                         "⬇ Export all"
                     </Button>
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        title="Bulk import from CSV".to_string()
+                        on_click=Callback::new(move |_| import_open.set(true))
+                    >
+                        "⬆ Import"
+                    </Button>
                 </div>
             </div>
 
@@ -796,6 +1026,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             540.0,
                             48.0,
                             6,
+                            Signal::derive(move || aggregations.get()),
+                            Signal::derive(move || hidden_columns.get()),
+                            Signal::derive(move || density.get()),
                         )}
                     </div>
                 }
@@ -814,6 +1047,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 on_export=on_export
                 on_bulk_delete=on_bulk_delete
             />
+
+            {admin_ui::import_modal::import_dialog::<T>(
+                Signal::derive(move || import_open.get()),
+                Callback::new(move |_| import_open.set(false)),
+                on_import,
+            )}
 
             <Sheet
                 is_open=Signal::derive(move || editing.get().is_some())
