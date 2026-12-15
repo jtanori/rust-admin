@@ -212,6 +212,35 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let role = Signal::derive(move || auth.role.get());
 
     // ---- Global undo / redo registration --------------------------------
+    let undo_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let current_source_generation = move || ListGeneration {
+        source_epoch: provider.with_value(|client| client.source_epoch()),
+        revision: invalidation_revision.get_untracked(),
+    };
+    let push_undo = move |command: UndoCommand<T>| {
+        let current = current_source_generation();
+        let controller = undo.get_value();
+        if undo_generation.get_untracked() != Some(current) {
+            controller.clear();
+            undo_generation.set(Some(current));
+        }
+        controller.push(command);
+    };
+    let run_undo = move |redo: bool| -> Option<String> {
+        let current = current_source_generation();
+        let controller = undo.get_value();
+        if undo_generation.get_untracked() != Some(current) {
+            controller.clear();
+            undo_generation.set(None);
+            return None;
+        }
+        if redo {
+            controller.redo(set_data, provider.get_value())
+        } else {
+            controller.undo(set_data, provider.get_value())
+        }
+    };
+
     if let Some(shortcuts) = shortcuts {
         // The handler outlives this page (it is stored on the app root), so it
         // must not touch arena-backed values after unmount.
@@ -225,13 +254,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             if !alive.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            let controller = undo.get_value();
-            let outcome = if redo {
-                controller.redo(set_data, provider.get_value())
-            } else {
-                controller.undo(set_data, provider.get_value())
-            };
-            if let Some(label) = outcome {
+            if let Some(label) = run_undo(redo) {
                 toaster.info(
                     if redo { "Redo" } else { "Undo" },
                     format!("{label} • ⌘Z / ⌘⇧Z"),
@@ -276,7 +299,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 });
             }
 
-            undo.get_value().push(UndoCommand {
+            push_undo(UndoCommand {
                 label: format!("Update {} #{}", T::RESOURCE_LABEL, id),
                 before_rows: vec![before],
                 after_rows: vec![updated.clone()],
@@ -295,6 +318,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let record_for_task = updated.clone();
         let provider = provider.get_value();
         let query_client = query_client.get_value();
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
             match provider
@@ -320,16 +345,21 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    if let Some(before) = previous {
-                        set_data.update(|rows| {
-                            if let Some(position) =
-                                rows.iter().position(|row| row.record_id() == id_for_task)
-                            {
-                                rows[position] = before;
-                            }
-                        });
+                    let same_source = invalidation_revision.try_get_untracked()
+                        == Some(expected_rev)
+                        && provider.source_epoch() == expected_epoch;
+                    if same_source {
+                        if let Some(before) = previous {
+                            let _ = set_data.try_update(|rows| {
+                                if let Some(position) =
+                                    rows.iter().position(|row| row.record_id() == id_for_task)
+                                {
+                                    rows[position] = before;
+                                }
+                            });
+                        }
+                        query_client.rollback(cache_snapshot);
                     }
-                    query_client.rollback(cache_snapshot);
 
                     let status = if error.is_unauthorized() {
                         AuditStatus::Denied
@@ -344,10 +374,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Rolled back: {error}"),
                         status,
                     );
-                    toaster.error(
-                        format!("Rollback: failed to save #{}", id_for_task),
-                        format!("{error} — UI restored."),
-                    );
+                    if same_source {
+                        toaster.error(
+                            format!("Rollback: failed to save #{}", id_for_task),
+                            format!("{error} — UI restored."),
+                        );
+                    } else {
+                        toaster.error(
+                            format!("Failed to save #{}", id_for_task),
+                            format!("{error} — view kept in sync with the current data source."),
+                        );
+                    }
                 }
             }
         });
@@ -374,7 +411,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
         let actor = auth.current_or_viewer();
 
-        undo.get_value().push(UndoCommand {
+        push_undo(UndoCommand {
             label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id),
             before_rows: vec![before.clone()],
             after_rows: vec![after.clone()],
@@ -389,6 +426,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let provider = provider.get_value();
         let query_client = query_client.get_value();
         let id_for_task = id.clone();
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
             match provider
@@ -406,18 +445,28 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    set_data.update(|rows| {
-                        if let Some(position) =
-                            rows.iter().position(|row| row.record_id() == id_for_task)
-                        {
-                            rows[position] = before;
-                        }
-                    });
-                    query_client.rollback(cache_snapshot);
-                    toaster.error(
-                        format!("Inline edit rolled back on #{id_for_task}"),
-                        error.to_string(),
-                    );
+                    let same_source = invalidation_revision.try_get_untracked()
+                        == Some(expected_rev)
+                        && provider.source_epoch() == expected_epoch;
+                    if same_source {
+                        let _ = set_data.try_update(|rows| {
+                            if let Some(position) =
+                                rows.iter().position(|row| row.record_id() == id_for_task)
+                            {
+                                rows[position] = before;
+                            }
+                        });
+                        query_client.rollback(cache_snapshot);
+                        toaster.error(
+                            format!("Inline edit rolled back on #{id_for_task}"),
+                            error.to_string(),
+                        );
+                    } else {
+                        toaster.error(
+                            format!("Inline edit failed on #{id_for_task}"),
+                            format!("{error} — view kept in sync with the current data source."),
+                        );
+                    }
                 }
             }
         });
@@ -451,7 +500,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             client.optimistic_batch_update::<T>(T::RESOURCE_NAME, &id_set, &field, &value)
         });
 
-        undo.get_value().push(UndoCommand {
+        push_undo(UndoCommand {
             label: format!("Bulk set {field} = '{value}' ({} rows)", pairs.len()),
             before_rows: pairs.iter().map(|(before, _)| before.clone()).collect(),
             after_rows: pairs.iter().map(|(_, after)| after.clone()).collect(),
@@ -468,6 +517,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let query_client = query_client.get_value();
         let actor = auth.current_or_viewer();
         let request = BatchUpdateRequest::new(ids, field.clone(), value.clone());
+        let expected_rev = invalidation_revision.get_untracked();
+        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
             match provider.update_many(T::RESOURCE_NAME, &request).await {
@@ -486,21 +537,31 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    set_data.update(|rows| {
-                        for (before, _) in &pairs {
-                            if let Some(position) = rows
-                                .iter()
-                                .position(|row| row.record_id() == before.record_id())
-                            {
-                                rows[position] = before.clone();
+                    let same_source = invalidation_revision.try_get_untracked()
+                        == Some(expected_rev)
+                        && provider.source_epoch() == expected_epoch;
+                    if same_source {
+                        let _ = set_data.try_update(|rows| {
+                            for (before, _) in &pairs {
+                                if let Some(position) = rows
+                                    .iter()
+                                    .position(|row| row.record_id() == before.record_id())
+                                {
+                                    rows[position] = before.clone();
+                                }
                             }
-                        }
-                    });
-                    query_client.rollback(cache_snapshot);
-                    toaster.error(
-                        format!("Batch update rolled back ({count} rows)"),
-                        error.to_string(),
-                    );
+                        });
+                        query_client.rollback(cache_snapshot);
+                        toaster.error(
+                            format!("Batch update rolled back ({count} rows)"),
+                            error.to_string(),
+                        );
+                    } else {
+                        toaster.error(
+                            format!("Batch update failed ({count} rows)"),
+                            format!("{error} — view kept in sync with the current data source."),
+                        );
+                    }
                 }
             }
         });
@@ -610,13 +671,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 .collect();
             selection.restore(remaining);
 
-            undo.get_value().push(UndoCommand {
-                label: format!("Delete {count} rows"),
-                before_rows: deleted.clone(),
-                after_rows: Vec::new(),
-                affected_ids: ids.clone(),
-            });
-
+            // Bulk delete is explicitly permanent ("cannot be undone"), so do
+            // not push an UndoCommand: `UndoRedoController` issues compensating
+            // `update` calls and would either fail to recreate deleted rows or
+            // overwrite matching records in another store after a failed delete.
             toaster.info(
                 format!("Optimistic delete ({count} rows)"),
                 "Removed from the grid in 0ms. Committing…",
@@ -645,10 +703,20 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             "Bulk delete committed",
                             AuditStatus::Committed,
                         );
+                        if !same_source {
+                            // A reconnect refresh may have read the same
+                            // physical store under a new epoch before this
+                            // already-dispatched delete committed; drop cached
+                            // entries and revalidate without restoring stale rows.
+                            query_client.invalidate_resource(T::RESOURCE_NAME);
+                            if data_generation.try_get_untracked().is_some() {
+                                refetch_list.dispatch(());
+                            }
+                        }
                         let detail = if same_source {
                             "Committed to the data provider."
                         } else {
-                            "Committed to the previous data source."
+                            "Committed to the previous data source — refreshing view."
                         };
                         toaster.success(format!("Deleted {count} rows"), detail);
                     }
@@ -789,6 +857,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         import_open.set(true);
     });
 
+    let selection_generation = RwSignal::new(Option::<ListGeneration>::None);
     let rows_match_current_source = Signal::derive(move || {
         let Some(loaded) = data_generation.get() else {
             return false;
@@ -822,6 +891,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             );
             return;
         }
+        if selection_generation
+            .get_untracked()
+            .is_some_and(|sel_gen| sel_gen != loaded)
+        {
+            selection.clear();
+            selection_generation.set(None);
+            toaster.warning(
+                "Selection cleared",
+                "The data source changed — please review and re-select rows before deleting.",
+            );
+            return;
+        }
         pending_delete.set(Some((loaded, ids)));
     });
     let on_confirm_bulk_delete = Callback::new(move |_| {
@@ -846,14 +927,26 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     });
     let on_cancel_bulk_delete = Callback::new(move |_| pending_delete.set(None));
 
-    // Invalidate an open bulk-delete confirmation (and clear stale selection)
-    // if the live selection changes behind the dialog or if the backing query
-    // cache was globally invalidated / switched provider epochs.
-    Effect::new(move |prev_rev: Option<u64>| {
+    // Invalidate an open bulk-delete confirmation, clear stale selection, and
+    // drop undo/redo history if the backing query cache was globally
+    // invalidated or switched provider epochs (even when a provider has no
+    // invalidation hook registered). Refetches within the same generation keep
+    // the selection intact.
+    Effect::new(move |prev: Option<(u64, u64, Option<ListGeneration>)>| {
         let current_rev = invalidation_revision.get();
         let current_epoch = provider.with_value(|client| client.source_epoch());
+        let loaded_gen = data_generation.get();
         let current_ids: HashSet<RecordId> = selection.ids().into_iter().collect();
-        let source_invalidated = prev_rev.is_some_and(|prior| prior != current_rev);
+        let last_loaded = prev.and_then(|(_, _, prior_loaded)| prior_loaded);
+        let source_changed = prev.is_some_and(|(prior_rev, prior_epoch, _)| {
+            prior_rev != current_rev || prior_epoch != current_epoch
+        }) || last_loaded
+            .is_some_and(|prior| loaded_gen.is_some_and(|loaded| loaded != prior))
+            || selection_generation.get_untracked().is_some_and(|sel_gen| {
+                sel_gen.revision != current_rev
+                    || sel_gen.source_epoch != current_epoch
+                    || loaded_gen.is_some_and(|loaded| loaded != sel_gen)
+            });
         if let Some((pending_gen, pending_ids)) = pending_delete.get_untracked() {
             let pending_set: HashSet<RecordId> = pending_ids.into_iter().collect();
             let stale_source =
@@ -868,10 +961,23 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
             }
         }
-        if source_invalidated && !current_ids.is_empty() {
-            selection.clear();
+        if source_changed {
+            undo.with_value(UndoRedoController::clear);
+            undo_generation.set(None);
+            if !current_ids.is_empty() {
+                selection.clear();
+            }
+            selection_generation.set(None);
+        } else if current_ids.is_empty() {
+            selection_generation.set(None);
+        } else if selection_generation.get_untracked().is_none() {
+            if let Some(loaded) = loaded_gen {
+                if loaded.revision == current_rev && loaded.source_epoch == current_epoch {
+                    selection_generation.set(Some(loaded));
+                }
+            }
         }
-        current_rev
+        (current_rev, current_epoch, loaded_gen.or(last_loaded))
     });
 
     // Memoise the body view decision so row updates (SSE, inline edits, filters
@@ -1168,9 +1274,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         size=ButtonSize::Sm
                         disabled=bool_signal(move || !undo.get_value().can_undo())
                         on_click=Callback::new(move |_| {
-                            if let Some(label) =
-                                undo.get_value().undo(set_data, provider.get_value())
-                            {
+                            if let Some(label) = run_undo(false) {
                                 toaster.info("Undo", label);
                             }
                         })
@@ -1182,9 +1286,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         size=ButtonSize::Sm
                         disabled=bool_signal(move || !undo.get_value().can_redo())
                         on_click=Callback::new(move |_| {
-                            if let Some(label) =
-                                undo.get_value().redo(set_data, provider.get_value())
-                            {
+                            if let Some(label) = run_undo(true) {
                                 toaster.info("Redo", label);
                             }
                         })
