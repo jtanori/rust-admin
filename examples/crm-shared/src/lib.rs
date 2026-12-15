@@ -7,7 +7,7 @@
 //! columns, validation rules and Kanban metadata all derive from these structs.
 
 use admin_core::{
-    apply_list_query, AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError,
+    apply_list_query_refs, AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError,
     DataProvider, GetListParams, GetListResult, RecordId, RestListQuery, SharedProvider,
 };
 use admin_leptos::AdminResource;
@@ -267,19 +267,21 @@ where
     T: AdminResource + Serialize,
 {
     // One list semantics for every backend: delegating to
-    // `admin_core::querying::apply_list_query` gives the in-memory store the
-    // same trash view, free-text search, structured `QueryFilter.fields`
+    // `admin_core::querying::apply_list_query_refs` gives the in-memory store
+    // the same trash view, free-text search, structured `QueryFilter.fields`
     // predicates and sort as the Axum/SQLx routers — with the predicates
     // applied **before** pagination, which is what makes
     // `get_many_reference` report a true total instead of post-filtering one
-    // page on the client.
+    // page on the client. The borrowed variant matters here: requests carry
+    // up to 100k rows, and serializing the page directly avoids cloning every
+    // selected record first.
     let query = RestListQuery::from(params);
-    let page = apply_list_query(rows, &query);
+    let page = apply_list_query_refs(rows, &query);
     GetListResult {
         data: page
             .data
             .iter()
-            .filter_map(|row| serde_json::to_value(row).ok())
+            .filter_map(|row| serde_json::to_value(*row).ok())
             .collect(),
         total: page.total,
     }

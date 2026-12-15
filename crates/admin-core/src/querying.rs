@@ -101,8 +101,17 @@ fn trash_matches<T: AdminResource>(record: &T, filter: TrashFilter) -> bool {
     }
 }
 
-/// Applies trash/search/filter/sort/pagination to a resource slice.
-pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> GetListResult<T> {
+/// Applies trash/search/filter/sort/pagination to a resource slice,
+/// **borrowing** the page rows.
+///
+/// This is the hot path: in-memory stores serve requests of up to 100k rows
+/// and often only read or serialize the page (see `paginate`), so they use
+/// this helper to avoid cloning every selected record. Consumers that need
+/// owned records go through [`apply_list_query`].
+pub fn apply_list_query_refs<'a, T: AdminResource>(
+    rows: &'a [T],
+    query: &RestListQuery,
+) -> GetListResult<&'a T> {
     let searchable: Vec<&'static str> = T::columns()
         .into_iter()
         .filter(|column| column.searchable)
@@ -155,15 +164,23 @@ pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> 
     let start = (page - 1).saturating_mul(per_page) as usize;
     let end = start.saturating_add(per_page as usize).min(filtered.len());
     let data = if start < filtered.len() {
-        filtered[start..end]
-            .iter()
-            .map(|row| (*row).clone())
-            .collect()
+        filtered[start..end].to_vec()
     } else {
         Vec::new()
     };
 
     GetListResult { data, total }
+}
+
+/// Applies trash/search/filter/sort/pagination to a resource slice and
+/// clones the selected page out. Use [`apply_list_query_refs`] when the
+/// page is only read or serialized.
+pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> GetListResult<T> {
+    let borrowed = apply_list_query_refs(rows, query);
+    GetListResult {
+        data: borrowed.data.into_iter().cloned().collect(),
+        total: borrowed.total,
+    }
 }
 
 /// Encodes a [`RestListQuery`] as URL query pairs (shared by `admin-rest` and

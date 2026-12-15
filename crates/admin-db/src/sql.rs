@@ -170,6 +170,22 @@ macro_rules! sql_driver_ops {
                     .map_err(map_err)
             }
 
+            /// Returns `(id, payload, deleted_at)` for every row of `resource`.
+            pub async fn fetch_records(
+                pool: &Pool,
+                resource: &str,
+            ) -> Result<Vec<(String, String, Option<String>)>, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "SELECT id, payload, deleted_at FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder
+                    .build_query_as::<(String, String, Option<String>)>()
+                    .fetch_all(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
             pub async fn get_payload(
                 pool: &Pool,
                 resource: &str,
@@ -364,17 +380,62 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
         }
     }
 
-    /// Inserts `seed` rows that are not yet present. Returns the number of rows
-    /// handed to the database (existing ids are left untouched).
+    /// Inserts `seed` rows that are not yet present, after backfilling any
+    /// field the current schema carries but an existing row (written by an
+    /// older build) lacks — only **missing** keys are filled from the
+    /// matching seed row, so existing values (including valid ids) are never
+    /// overwritten. Returns the number of rows handed to the database.
     pub async fn seed_if_missing(&self, seed: &[T]) -> Result<u64, DataError> {
         self.ensure_schema().await?;
         let rows = rows_for(seed)?;
+        self.backfill_missing_fields(&rows).await?;
         match &self.pool {
             SqlPool::Sqlite(pool) => sqlite_ops::seed_or_ignore(pool, self.resource, &rows).await,
             SqlPool::Postgres(pool) => {
                 postgres_ops::seed_or_ignore(pool, self.resource, &rows).await
             }
         }
+    }
+
+    /// Fills fields missing from existing payloads with the values the
+    /// current seed would give them (e.g. `customer_id` on orders seeded
+    /// before the reference relationship existed). Rows without a seed match
+    /// and rows already carrying every field are left untouched.
+    async fn backfill_missing_fields(
+        &self,
+        rows: &[(String, String, Option<String>)],
+    ) -> Result<(), DataError> {
+        let existing = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::fetch_records(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::fetch_records(pool, self.resource).await?,
+        };
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let seed_by_id: std::collections::HashMap<&str, &str> = rows
+            .iter()
+            .map(|(id, payload, _)| (id.as_str(), payload.as_str()))
+            .collect();
+        for (id, stored, deleted_at) in existing {
+            let Some(seed_payload) = seed_by_id.get(id.as_str()) else {
+                continue;
+            };
+            let Some(merged) = merge_missing_keys(&stored, seed_payload)? else {
+                continue;
+            };
+            let updated = match &self.pool {
+                SqlPool::Sqlite(pool) => {
+                    sqlite_ops::update(pool, self.resource, &id, &merged, deleted_at.as_deref())
+                        .await?
+                }
+                SqlPool::Postgres(pool) => {
+                    postgres_ops::update(pool, self.resource, &id, &merged, deleted_at.as_deref())
+                        .await?
+                }
+            };
+            let _ = updated;
+        }
+        Ok(())
     }
 
     pub async fn count(&self) -> Result<u64, DataError> {
@@ -401,6 +462,35 @@ fn rows_for<T: AdminResource + serde::Serialize>(
             ))
         })
         .collect()
+}
+
+/// Adds keys present in `seed` but absent from `stored`, returning the
+/// merged JSON — or `None` when nothing was missing. Existing keys are
+/// never overwritten, so user-edited values and valid ids survive.
+fn merge_missing_keys(stored: &str, seed: &str) -> Result<Option<String>, DataError> {
+    let mut stored_value: serde_json::Value = serde_json::from_str(stored)
+        .map_err(|error| DataError::Serialization(error.to_string()))?;
+    let seed_value: serde_json::Value =
+        serde_json::from_str(seed).map_err(|error| DataError::Serialization(error.to_string()))?;
+    let (Some(stored_object), Some(seed_object)) =
+        (stored_value.as_object_mut(), seed_value.as_object())
+    else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for (key, seed_field) in seed_object {
+        if !stored_object.contains_key(key) {
+            stored_object.insert(key.clone(), seed_field.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        Ok(Some(serde_json::to_string(&stored_value).map_err(
+            |error| DataError::Serialization(error.to_string()),
+        )?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn deleted_at_of<T: AdminResource>(record: &T) -> Option<String> {
@@ -737,6 +827,49 @@ mod tests {
         let uri = format!("sqlite://{}/test.db", dir.path().display());
         let backend = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
         (dir, backend)
+    }
+
+    #[tokio::test]
+    async fn seed_backfills_fields_missing_from_legacy_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/backfill.db", dir.path().display());
+        let backend = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
+        backend.ensure_schema().await.unwrap();
+
+        // A row written by an older build: no `amount` field, user-edited title.
+        let pool = match backend.pool() {
+            SqlPool::Sqlite(pool) => pool.clone(),
+            SqlPool::Postgres(_) => panic!("sqlite-only test"),
+        };
+        sqlite_ops::seed_or_ignore(
+            &pool,
+            Ticket::RESOURCE_NAME,
+            &[(
+                "1".into(),
+                r#"{"id":1,"title":"Legacy title","status":"Open","deleted_at":""}"#.to_string(),
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+
+        backend.seed_if_missing(&seed()).await.unwrap();
+
+        let restored = backend
+            .get_one(&RecordId::String("1".into()))
+            .await
+            .expect("legacy row must deserialize after backfill");
+        assert_eq!(restored.title, "Legacy title", "existing values stay");
+        assert_eq!(restored.amount, "$100.00", "missing field filled from seed");
+
+        // Re-running the seed is idempotent and never overwrites.
+        backend.seed_if_missing(&seed()).await.unwrap();
+        let again = backend
+            .get_one(&RecordId::String("1".into()))
+            .await
+            .unwrap();
+        assert_eq!(again.title, "Legacy title");
+        assert_eq!(again.amount, "$100.00");
     }
 
     #[tokio::test]
