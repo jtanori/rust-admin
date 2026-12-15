@@ -32,8 +32,19 @@ let app = AdminAxumRouter::new().secure_auth_ephemeral().into_router();
 
 In session mode the default CORS layer is same-origin (`CorsLayer::new()`), so
 session cookies are not exposed to untrusted origins; call `.with_cors(...)` to
-allow an explicit frontend origin. In development mode the default is
+allow an explicit frontend origin (with `.allow_credentials(true)` and a
+compatible cookie `SameSite` policy). In development mode the default is
 `CorsLayer::very_permissive()` so a separate local dev port can send cookies.
+
+`admin-ui::AdminClient` and the SSE helpers in `admin-leptos` (`LiveFeed` and
+`use_realtime_sync`) both send credentials (`credentials: include` /
+`withCredentials: true`). Note two current limits:
+
+* `admin-rest` CRUD requests do not yet set `credentials: include` (tracked in
+  issue #3), so split-origin session deployments only cover control-plane calls
+  and SSE until that lands.
+* `/api/events/live-stream` checks the session cookie when the stream opens,
+  not on each subsequent broadcast event.
 
 In session mode every request resolves the cookie to a user id, then re-reads
 the user from the store. Disabling an account or demoting a role takes effect on

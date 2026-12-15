@@ -53,7 +53,7 @@ use std::{
     convert::Infallible,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex};
 use tower_http::cors::CorsLayer;
 
 pub use admin_core::{DeltaKind, EntityDelta};
@@ -554,6 +554,7 @@ impl AdminAxumRouter {
         }
 
         let switches = Arc::new(self.switches);
+        let switch_lock = Arc::new(Mutex::new(()));
         let session_mode = self.auth.is_session_mode();
 
         router = router.merge(connections::connections_router(
@@ -561,6 +562,7 @@ impl AdminAxumRouter {
                 auth: self.auth.clone(),
                 registry: self.registry.clone(),
                 switches: switches.clone(),
+                switch_lock: switch_lock.clone(),
             },
         ));
 
@@ -569,6 +571,7 @@ impl AdminAxumRouter {
             service: self.auth_service.clone(),
             registry: self.registry,
             switches,
+            switch_lock,
         }));
 
         if let Some(service) = self.auth_service {
@@ -1181,5 +1184,253 @@ mod tests {
             .headers()
             .get("access-control-allow-origin")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn seed_works_in_memory_and_rejects_active_sqlite() {
+        let app = AdminAxumRouter::new()
+            .register_resource(vec![
+                Widget {
+                    id: 1,
+                    name: "Alpha".into(),
+                    status: "Active".into(),
+                },
+                Widget {
+                    id: 2,
+                    name: "Beta".into(),
+                    status: "Pending".into(),
+                },
+                Widget {
+                    id: 3,
+                    name: "Gamma".into(),
+                    status: "Active".into(),
+                },
+            ])
+            .into_router();
+
+        // In-memory seeding succeeds and trims the live rows.
+        let seeded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/setup/seed")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"keep":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seeded.status(), StatusCode::OK);
+        let seeded_json = body_json(seeded).await;
+        assert_eq!(seeded_json["seeded"][0]["rows"], 1);
+
+        // Register and activate a SQLite in-memory database.
+        let sqlite_payload = serde_json::json!({
+            "name": "Test SQLite",
+            "driver": "sqlite",
+            "connection_uri": "sqlite::memory:",
+            "max_pool_size": 1
+        });
+        let added = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/connections")
+                    .header("content-type", "application/json")
+                    .body(Body::from(sqlite_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added.status(), StatusCode::CREATED);
+        let added_json = body_json(added).await;
+        let conn_id = added_json["id"].as_str().unwrap().to_string();
+
+        let activated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/_admin/connections/{conn_id}/activate"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+
+        // Seeding while SQLite is active must fail with 409 Conflict without
+        // replacing the SQLite rows or clearing the active profile flag.
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/setup/seed")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"keep":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(body_json(list).await["total"], 3);
+
+        let conns = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/connections")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let conns_json = body_json(conns).await;
+        let active_id = conns_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["is_active"] == true)
+            .and_then(|profile| profile["id"].as_str());
+        assert_eq!(active_id, Some(conn_id.as_str()));
+
+        // A failed activation from SQLite rolls back to in-memory and resets
+        // the active profile flag to the in-memory profile.
+        let bad_uri = format!("sqlite://{}", std::env::temp_dir().display());
+        let bad_payload = serde_json::json!({
+            "name": "Broken SQLite",
+            "driver": "sqlite",
+            "connection_uri": bad_uri,
+            "max_pool_size": 1
+        });
+        let bad_added = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_admin/connections")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_added.status(), StatusCode::CREATED);
+        let bad_id = body_json(bad_added).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let bad_act = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/_admin/connections/{bad_id}/activate"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_act.status(), StatusCode::BAD_REQUEST);
+
+        let after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/connections")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_json = body_json(after).await;
+        let rolled_back = after_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["is_active"] == true)
+            .and_then(|profile| profile["driver"].as_str());
+        assert_eq!(rolled_back, Some("InMemory"));
+    }
+
+    #[tokio::test]
+    async fn setup_status_reports_session_role() {
+        let signer =
+            admin_auth::SessionSigner::new("a-32-byte-secret-for-tests-0123456", 3600).unwrap();
+        let service = admin_auth::AuthService::new(Arc::new(admin_auth::UserStore::new()), signer);
+        service
+            .bootstrap("admin@example.com", "Admin", "super-secret-1")
+            .unwrap();
+        service
+            .store()
+            .create_user(
+                "viewer@example.com",
+                "Viewer",
+                "super-secret-2",
+                Role::Viewer,
+            )
+            .unwrap();
+        let (_, admin_token) = service
+            .login("admin@example.com", "super-secret-1")
+            .unwrap();
+        let (_, viewer_token) = service
+            .login("viewer@example.com", "super-secret-2")
+            .unwrap();
+
+        let app = AdminAxumRouter::new()
+            .with_auth_service(service)
+            .into_router();
+
+        let anon = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/setup")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_json(anon).await["role"], serde_json::Value::Null);
+
+        let viewer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/setup")
+                    .header("cookie", format!("ra_session={viewer_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_json(viewer).await["role"], "Viewer");
+
+        let admin = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/setup")
+                    .header("cookie", format!("ra_session={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_json(admin).await["role"], "Admin");
     }
 }

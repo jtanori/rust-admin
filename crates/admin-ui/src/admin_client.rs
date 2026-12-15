@@ -78,6 +78,9 @@ pub struct SetupStatus {
     pub mode: String,
     pub setup_required: bool,
     pub authenticated: bool,
+    /// Role of the signed-in session user, if any (`None` in dev mode).
+    #[serde(default)]
+    pub role: Option<Role>,
     pub database_connections: Vec<DatabaseConnectionProfile>,
     pub resources: Vec<ResourceSeed>,
     /// `None` in development-header mode: there is no server-side user store.

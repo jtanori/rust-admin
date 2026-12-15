@@ -16,12 +16,15 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct ConnectionsState {
     pub auth: AuthGuard,
     pub registry: ConnectionRegistry,
     pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
+    /// Serializes backend activation against setup seeding.
+    pub switch_lock: Arc<Mutex<()>>,
 }
 
 fn require_admin(
@@ -195,6 +198,7 @@ async fn activate_connection(
     Path(id): Path<String>,
 ) -> Result<Json<Vec<DatabaseConnectionProfile>>, (StatusCode, String)> {
     require_admin(&state, &headers)?;
+    let _guard = state.switch_lock.lock().await;
     let profile = state.registry.get(&id).await.ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -244,11 +248,20 @@ async fn activate_connection(
 
     if let Some(error) = failure {
         // Roll every resource back to the in-memory driver so the server is
-        // never left half-switched.
+        // never left half-switched, and keep the active-profile flag aligned.
         for switch in state.switches.iter() {
             let _ = switch
                 .switch(DatabaseDriver::InMemory, "memory://rollback", 1)
                 .await;
+        }
+        if let Some(memory) = state
+            .registry
+            .list_redacted()
+            .await
+            .into_iter()
+            .find(|candidate| candidate.driver == DatabaseDriver::InMemory)
+        {
+            let _ = state.registry.set_active(&memory.id).await;
         }
         state
             .registry

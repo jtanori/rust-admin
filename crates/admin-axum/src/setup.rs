@@ -8,7 +8,7 @@
 use crate::auth::AuthGuard;
 use crate::switch::ErasedSwitch;
 use admin_auth::AuthService;
-use admin_core::config::DatabaseConnectionProfile;
+use admin_core::config::{DatabaseConnectionProfile, DatabaseDriver};
 use admin_core::Role;
 use admin_db::ConnectionRegistry;
 use axum::{
@@ -19,6 +19,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct SetupState {
@@ -27,6 +28,8 @@ pub struct SetupState {
     pub service: Option<AuthService>,
     pub registry: ConnectionRegistry,
     pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
+    /// Serializes setup seeding against backend activation.
+    pub switch_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +47,8 @@ pub struct SetupStatus {
     /// True while there is no administrator account.
     pub setup_required: bool,
     pub authenticated: bool,
+    /// Role of the signed-in session user, if any (`None` in dev mode).
+    pub role: Option<Role>,
     pub database_connections: Vec<DatabaseConnectionProfile>,
     pub resources: Vec<ResourceSeed>,
     /// `None` in development-header mode (there are no server-side users).
@@ -86,6 +91,8 @@ async fn status(State(state): State<SetupState>, headers: HeaderMap) -> Json<Set
         });
     }
 
+    let user = state.auth.user(&headers);
+
     Json(SetupStatus {
         mode: if state.auth.is_session_mode() {
             "session".to_string()
@@ -97,7 +104,8 @@ async fn status(State(state): State<SetupState>, headers: HeaderMap) -> Json<Set
             .as_ref()
             .map(AuthService::setup_required)
             .unwrap_or(false),
-        authenticated: state.auth.user(&headers).is_some(),
+        authenticated: user.is_some(),
+        role: user.map(|user| user.role),
         database_connections: state.registry.list_redacted().await,
         resources,
         users: state
@@ -127,6 +135,35 @@ async fn seed(
     Json(body): Json<SeedRequest>,
 ) -> Result<Json<SeedResult>, (StatusCode, String)> {
     require_admin(&state, &headers)?;
+    let _guard = state.switch_lock.lock().await;
+
+    if let Some(active) = state.registry.active().await {
+        if active.driver != DatabaseDriver::InMemory {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot seed while '{}' ({}) is active; activate the in-memory backend first",
+                    active.name,
+                    active.driver.label()
+                ),
+            ));
+        }
+    }
+
+    for switch in state.switches.iter() {
+        let driver = switch.driver();
+        if driver != DatabaseDriver::InMemory {
+            let stats = switch.stats().await;
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot seed while '{}' uses {}; activate the in-memory backend first",
+                    stats.name,
+                    driver.label()
+                ),
+            ));
+        }
+    }
 
     let only = body.resources.map(|names| {
         names

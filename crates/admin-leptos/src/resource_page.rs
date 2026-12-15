@@ -16,7 +16,7 @@ use admin_forms::{use_form, FieldErrors, FormContext};
 use admin_grid::{virtual_data_grid, virtual_tree_grid, SelectionController};
 use admin_query::QueryClient;
 use admin_ui::{
-    load_preferences, load_saved_views, persist_preferences, persist_saved_views,
+    load_preferences, load_saved_views_versioned, persist_preferences, persist_saved_views,
     trigger_browser_export, Badge, BadgeVariant, BulkActionToolbar, Button, ButtonSize,
     ButtonVariant, Input, SavedViewsBar, Sheet, ToastController, ToastVariant,
 };
@@ -124,9 +124,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let revision_seq = RwSignal::new(1u64);
     let undo = StoredValue::new(UndoRedoController::<T>::new());
 
-    let view_key = StoredValue::new(format!("rust-admin:views:{}", T::RESOURCE_NAME));
+    let view_key = StoredValue::new(format!("rust-admin:views:v2:{}", T::RESOURCE_NAME));
+    let legacy_view_key = format!("rust-admin:views:{}", T::RESOURCE_NAME);
+    let (initial_views, unsupported_views_version) =
+        load_saved_views_versioned(&view_key.get_value(), &legacy_view_key);
+    if let Some(version) = unsupported_views_version {
+        toaster.warning(
+            "Saved views skipped",
+            format!("Stored saved views use unsupported schema v{version}; using defaults."),
+        );
+    }
     let (query_text, set_query_text) = signal(String::new());
-    let (views, set_views) = signal(load_saved_views(&view_key.get_value()));
+    let (views, set_views) = signal(initial_views);
 
     let select_fields = T::editable_select_fields();
     let kanban_fields = select_fields.clone();
