@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 admin-core.workspace = true
 admin-query.workspace = true
+gloo-net.workspace = true
 leptos.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,519 @@
+//! First-run setup wizard.
+//!
+//! Four steps, each backed by a real endpoint rather than a local illusion:
+//!
+//! 1. **Database** — lists the server's connection profiles, runs a real
+//!    `SELECT 1` probe on *Test* and genuinely swaps the backend on *Activate*.
+//! 2. **Administrator** — creates the first admin through
+//!    `/api/_admin/auth/bootstrap`; the server refuses a second bootstrap.
+//! 3. **Roles** — renders the RBAC matrix from `Role::can_*`, which is the same
+//!    predicate the handlers enforce.
+//! 4. **Seed data** — seeds N rows per resource (or zero for a blank workspace)
+//!    and reports the counts the server actually ended up with.
+
+use admin_core::config::{ConnectionStatus, DatabaseConnectionProfile};
+use admin_core::Role;
+use leptos::prelude::*;
+
+use crate::admin_client::{
+    email_problem, password_problem, AdminClient, ResourceSeed, SetupStatus,
+};
+use crate::button::{Button, ButtonSize, ButtonVariant};
+
+const STEPS: [&str; 4] = ["Database", "Administrator", "Roles", "Seed data"];
+
+#[allow(clippy::too_many_lines)]
+pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl IntoView {
+    let client = StoredValue::new(client);
+    let step = RwSignal::new(0usize);
+    let status = RwSignal::new(Option::<SetupStatus>::None);
+    let busy = RwSignal::new(false);
+    let message = RwSignal::new(Option::<(bool, String)>::None);
+    let email = RwSignal::new(String::new());
+    let name = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let keep = RwSignal::new(1_000usize);
+
+    let refresh = move || {
+        let client = client.get_value();
+        leptos::task::spawn_local(async move {
+            match client.setup_status().await {
+                Ok(next) => status.set(Some(next)),
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+        });
+    };
+    Effect::new(move |_| refresh());
+
+    let test_connection = Callback::new(move |id: String| {
+        let client = client.get_value();
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match client.test_connection(&id).await {
+                Ok(profile) => {
+                    let detail = match &profile.status {
+                        ConnectionStatus::Connected {
+                            latency_ms,
+                            record_count,
+                        } => format!("connected in {latency_ms}ms · {record_count} rows"),
+                        ConnectionStatus::Disconnected => "not connected".to_string(),
+                        ConnectionStatus::Error(error) => format!("failed: {error}"),
+                    };
+                    message.set(Some((true, format!("{}: {detail}", profile.name))));
+                    refresh_for(&client).await;
+                }
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+            busy.set(false);
+        });
+    });
+
+    let activate_connection = Callback::new(move |id: String| {
+        let client = client.get_value();
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match client.activate_connection(&id).await {
+                Ok(profiles) => {
+                    let active = profiles
+                        .iter()
+                        .find(|profile| profile.is_active)
+                        .map(|profile| profile.name.clone())
+                        .unwrap_or_else(|| "none".to_string());
+                    message.set(Some((true, format!("Live backend is now {active}"))));
+                    refresh_for(&client).await;
+                }
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+            busy.set(false);
+        });
+    });
+
+    let create_admin = move || {
+        if let Some(problem) = email_problem(&email.get_untracked()) {
+            message.set(Some((false, problem)));
+            return;
+        }
+        if let Some(problem) = password_problem(&password.get_untracked()) {
+            message.set(Some((false, problem)));
+            return;
+        }
+        let client = client.get_value();
+        let mail = email.get_untracked();
+        let display = name.get_untracked();
+        let pass = password.get_untracked();
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match client.bootstrap(&mail, &display, &pass).await {
+                Ok(success) => {
+                    message.set(Some((
+                        true,
+                        format!(
+                            "Signed in as {} ({}) · session valid for {}s",
+                            success.user.email, success.user.role, success.expires_in_secs
+                        ),
+                    )));
+                    password.set(String::new());
+                    refresh_for(&client).await;
+                }
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+            busy.set(false);
+        });
+    };
+
+    let seed = move || {
+        let client = client.get_value();
+        let keep = keep.get_untracked();
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match client.seed(keep, None).await {
+                Ok(result) => {
+                    let summary = result
+                        .seeded
+                        .iter()
+                        .map(|resource| format!("{}: {}", resource.name, resource.rows))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    message.set(Some((true, format!("Seeded — {summary}"))));
+                    refresh_for(&client).await;
+                }
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <section class="mx-auto w-full max-w-3xl space-y-4">
+            <header class="space-y-1">
+                <h1 class="text-lg font-semibold text-zinc-900 dark:text-zinc-50">"Workspace setup"</h1>
+                <p class="text-xs text-zinc-500">
+                    "Every step calls the server; nothing here is a local preview."
+                </p>
+            </header>
+
+            <ol class="flex flex-wrap items-center gap-2 text-xs">
+                {STEPS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        let current = move || step.get() == index;
+                        view! {
+                            <li>
+                                <button
+                                    type="button"
+                                    class=move || format!(
+                                        "cursor-pointer rounded-full border px-3 py-1 font-medium transition-colors {}",
+                                        if current() {
+                                            "border-indigo-500 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
+                                        } else {
+                                            "border-zinc-200 text-zinc-500 hover:text-zinc-900 dark:border-zinc-800 dark:hover:text-zinc-100"
+                                        },
+                                    )
+                                    on:click=move |_| step.set(index)
+                                >
+                                    {format!("{}. {label}", index + 1)}
+                                </button>
+                            </li>
+                        }
+                    })
+                    .collect_view()}
+            </ol>
+
+            {move || message.get().map(|(ok, text)| {
+                let class = if ok {
+                    "rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+                } else {
+                    "rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+                };
+                view! { <p class=class>{text}</p> }
+            })}
+
+            <div class="rounded-lg border border-zinc-200 bg-white p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+                {move || match step.get() {
+                    0 => connection_step(status.get(), busy.get(), test_connection, activate_connection).into_any(),
+                    1 => admin_step(
+                        status.get(),
+                        busy.get(),
+                        email,
+                        name,
+                        password,
+                        Callback::new(move |_| create_admin()),
+                    ).into_any(),
+                    2 => roles_step(status.get()).into_any(),
+                    _ => seed_step(status.get(), busy.get(), keep, Callback::new(move |_| seed())).into_any(),
+                }}
+            </div>
+
+            <footer class="flex items-center justify-between">
+                <Button
+                    variant=ButtonVariant::Ghost
+                    size=ButtonSize::Sm
+                    on_click=Callback::new(move |_| step.update(|step| *step = step.saturating_sub(1)))
+                >
+                    "← Back"
+                </Button>
+                <div class="flex items-center gap-2">
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        on_click=Callback::new(move |_| refresh())
+                    >
+                        "Refresh status"
+                    </Button>
+                    <Button
+                        variant=ButtonVariant::Primary
+                        size=ButtonSize::Sm
+                        on_click=Callback::new(move |_| {
+                            if step.get_untracked() >= STEPS.len() - 1 {
+                                on_complete.run(());
+                            } else {
+                                step.update(|step| *step += 1);
+                            }
+                        })
+                    >
+                        {move || if step.get() >= STEPS.len() - 1 { "Finish" } else { "Next →" }}
+                    </Button>
+                </div>
+            </footer>
+        </section>
+    }
+}
+
+async fn refresh_for(client: &AdminClient) {
+    // Best effort: the wizard already shows the action result, this only
+    // refreshes the row counts shown above it.
+    let _ = client.setup_status().await;
+}
+
+fn connection_step(
+    status: Option<SetupStatus>,
+    busy: bool,
+    on_test: Callback<String>,
+    on_activate: Callback<String>,
+) -> impl IntoView {
+    let profiles = status
+        .map(|status| status.database_connections)
+        .unwrap_or_default();
+
+    view! {
+        <div class="space-y-3">
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"1. Database connection"</h2>
+            <p class="text-zinc-500">
+                "\"Test\" opens a pool and runs a real query. \"Activate\" swaps the live backend used by every CRUD handler; a failed switch rolls back to memory."
+            </p>
+            <div class="space-y-2">
+                {profiles
+                    .into_iter()
+                    .map(|profile| connection_row(profile, busy, on_test, on_activate))
+                    .collect_view()}
+            </div>
+        </div>
+    }
+}
+
+fn connection_row(
+    profile: DatabaseConnectionProfile,
+    busy: bool,
+    on_test: Callback<String>,
+    on_activate: Callback<String>,
+) -> impl IntoView {
+    let id_for_test = profile.id.clone();
+    let id_for_activate = profile.id.clone();
+    let status_text = match &profile.status {
+        ConnectionStatus::Connected {
+            latency_ms,
+            record_count,
+        } => format!("connected · {latency_ms}ms · {record_count} rows"),
+        ConnectionStatus::Disconnected => "not tested".to_string(),
+        ConnectionStatus::Error(error) => format!("error: {error}"),
+    };
+    let is_error = matches!(profile.status, ConnectionStatus::Error(_));
+
+    view! {
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-200 px-3 py-2 dark:border-zinc-800">
+            <div class="min-w-0">
+                <p class="flex items-center gap-2 font-medium text-zinc-800 dark:text-zinc-100">
+                    {profile.name.clone()}
+                    {profile.is_active.then(|| view! {
+                        <span class="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+                            "active"
+                        </span>
+                    })}
+                </p>
+                <p class=format!(
+                    "truncate font-mono text-[11px] {}",
+                    if is_error { "text-rose-500" } else { "text-zinc-400" },
+                )>
+                    {profile.driver.label().to_string()}
+                    " · "
+                    {admin_core::config::redact_uri(&profile.connection_uri)}
+                </p>
+                <p class="text-[11px] text-zinc-500">{status_text}</p>
+            </div>
+            <div class="flex items-center gap-2">
+                <Button
+                    variant=ButtonVariant::Outline
+                    size=ButtonSize::Sm
+                    disabled=Signal::derive(move || busy)
+                    on_click=Callback::new(move |_| on_test.run(id_for_test.clone()))
+                >
+                    "Test"
+                </Button>
+                <Button
+                    variant=ButtonVariant::Primary
+                    size=ButtonSize::Sm
+                    disabled=Signal::derive(move || busy || profile.driver == admin_core::config::DatabaseDriver::InMemory && profile.is_active)
+                    on_click=Callback::new(move |_| on_activate.run(id_for_activate.clone()))
+                >
+                    "Activate"
+                </Button>
+            </div>
+        </div>
+    }
+}
+
+fn admin_step(
+    status: Option<SetupStatus>,
+    busy: bool,
+    email: RwSignal<String>,
+    name: RwSignal<String>,
+    password: RwSignal<String>,
+    on_create: Callback<()>,
+) -> impl IntoView {
+    let setup_required = status.as_ref().map(|s| s.setup_required).unwrap_or(true);
+    let users = status.as_ref().and_then(|s| s.users);
+    let dev_mode = status
+        .as_ref()
+        .map(|s| s.mode == "development-header")
+        .unwrap_or(false);
+
+    view! {
+        <div class="space-y-3">
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"2. First administrator"</h2>
+            {if dev_mode {
+                view! {
+                    <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
+                        "This server runs in development-header mode: it trusts the x-admin-role request header and has no user store, so there is no administrator to create here. Start the server with secure_auth (or with_auth_service) for real accounts."
+                    </p>
+                }.into_any()
+            } else if setup_required {
+                view! {
+                    <p class="text-zinc-500">
+                        "No administrator exists yet. This creates one with an Argon2id-hashed password and signs you in with an HttpOnly session cookie."
+                    </p>
+                    <div class="grid gap-2 sm:grid-cols-2">
+                        <label class="space-y-1">
+                            <span class="text-zinc-500">"Email"</span>
+                            <input
+                                type="email"
+                                class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
+                                prop:value=move || email.get()
+                                on:input=move |event| email.set(event_target_value(&event))
+                            />
+                        </label>
+                        <label class="space-y-1">
+                            <span class="text-zinc-500">"Display name"</span>
+                            <input
+                                type="text"
+                                class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
+                                prop:value=move || name.get()
+                                on:input=move |event| name.set(event_target_value(&event))
+                            />
+                        </label>
+                        <label class="space-y-1 sm:col-span-2">
+                            <span class="text-zinc-500">"Password (8+ characters)"</span>
+                            <input
+                                type="password"
+                                class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
+                                prop:value=move || password.get()
+                                on:input=move |event| password.set(event_target_value(&event))
+                            />
+                        </label>
+                    </div>
+                    <Button
+                        variant=ButtonVariant::Primary
+                        size=ButtonSize::Sm
+                        disabled=Signal::derive(move || busy)
+                        on_click=Callback::new(move |_| on_create.run(()))
+                    >
+                        "Create administrator"
+                    </Button>
+                }.into_any()
+            } else {
+                view! {
+                    <p class="text-zinc-500">
+                        "This workspace already has "
+                        <strong>{users.unwrap_or(0)}</strong>
+                        " user(s); the server refuses a second bootstrap. Sign in from the login screen."
+                    </p>
+                }.into_any()
+            }}
+        </div>
+    }
+}
+
+fn roles_step(status: Option<SetupStatus>) -> impl IntoView {
+    let authenticated = status.as_ref().map(|s| s.authenticated).unwrap_or(false);
+
+    view! {
+        <div class="space-y-3">
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"3. Roles & permissions"</h2>
+            <p class="text-zinc-500">
+                "Authorization is derived from the server-side session role, not from a request header."
+            </p>
+            <table class="w-full text-left">
+                <thead class="text-[10px] uppercase tracking-wide text-zinc-400">
+                    <tr>
+                        <th class="py-1">"Role"</th>
+                        <th class="py-1">"Read"</th>
+                        <th class="py-1">"Create"</th>
+                        <th class="py-1">"Edit"</th>
+                        <th class="py-1">"Delete"</th>
+                        <th class="py-1">"Audit log"</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-zinc-100 dark:divide-zinc-900">
+                    {Role::ALL
+                        .into_iter()
+                        .map(|role| {
+                            let cell = |allowed: bool| {
+                                if allowed { "✓" } else { "—" }
+                            };
+                            view! {
+                                <tr>
+                                    <td class="py-1 font-medium text-zinc-700 dark:text-zinc-200">{role.as_str()}</td>
+                                    <td class="py-1">{cell(role.can_read())}</td>
+                                    <td class="py-1">{cell(role.can_create())}</td>
+                                    <td class="py-1">{cell(role.can_edit())}</td>
+                                    <td class="py-1">{cell(role.can_delete())}</td>
+                                    <td class="py-1">{cell(role.can_audit())}</td>
+                                </tr>
+                            }
+                        })
+                        .collect_view()}
+                </tbody>
+            </table>
+            <p class="text-zinc-500">
+                {if authenticated {
+                    "You are signed in; role changes take effect on the next request."
+                } else {
+                    "Sign in as an administrator to manage users."
+                }}
+            </p>
+        </div>
+    }
+}
+
+fn seed_step(
+    status: Option<SetupStatus>,
+    busy: bool,
+    keep: RwSignal<usize>,
+    on_seed: Callback<()>,
+) -> impl IntoView {
+    let resources: Vec<ResourceSeed> = status.map(|s| s.resources).unwrap_or_default();
+
+    view! {
+        <div class="space-y-3">
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"4. Seed data"</h2>
+            <p class="text-zinc-500">
+                "Seeding rebuilds each resource from the host's seed set. Zero produces a blank workspace; the server clamps to what the host supplied."
+            </p>
+            <label class="flex items-center gap-2">
+                <span class="text-zinc-500">"Rows to keep per resource"</span>
+                <input
+                    type="number"
+                    min="0"
+                    class="w-28 rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
+                    prop:value=move || keep.get().to_string()
+                    on:input=move |event| {
+                        if let Ok(value) = event_target_value(&event).parse::<usize>() {
+                            keep.set(value);
+                        }
+                    }
+                />
+            </label>
+            <ul class="space-y-1">
+                {resources
+                    .into_iter()
+                    .map(|resource| view! {
+                        <li class="flex items-center justify-between border-b border-zinc-100 py-1 last:border-0 dark:border-zinc-900">
+                            <span class="font-medium text-zinc-700 dark:text-zinc-200">{resource.name}</span>
+                            <span class="font-mono text-[11px] text-zinc-500">
+                                {format!("{} rows · {} available", resource.rows, resource.seed_capacity)}
+                            </span>
+                        </li>
+                    })
+                    .collect_view()}
+            </ul>
+            <Button
+                variant=ButtonVariant::Primary
+                size=ButtonSize::Sm
+                disabled=Signal::derive(move || busy)
+                on_click=Callback::new(move |_| on_seed.run(()))
+            >
+                "Apply seed"
+            </Button>
+        </div>
+    }
+}

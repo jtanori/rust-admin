@@ -64,6 +64,14 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
 
     fn columns() -> Vec<ColumnDef>;
 
+    /// Column the calendar view buckets on, if the resource has a date.
+    ///
+    /// `None` means the calendar tab is hidden for this resource rather than
+    /// being shown with fabricated dates.
+    fn calendar_field() -> Option<&'static str> {
+        None
+    }
+
     /// String projection used by the virtual grid, CSV export and revisions.
     fn field_value(&self, key: &str) -> String;
 

@@ -38,6 +38,9 @@ pub struct ResourceSeed {
 
 #[derive(Debug, Serialize)]
 pub struct SetupStatus {
+    /// `"development-header"` or `"session"`, so the wizard can explain which
+    /// identity model it is talking to instead of guessing.
+    pub mode: String,
     /// True while there is no administrator account.
     pub setup_required: bool,
     pub authenticated: bool,
@@ -84,6 +87,11 @@ async fn status(State(state): State<SetupState>, headers: HeaderMap) -> Json<Set
     }
 
     Json(SetupStatus {
+        mode: if state.auth.is_session_mode() {
+            "session".to_string()
+        } else {
+            "development-header".to_string()
+        },
         setup_required: state
             .service
             .as_ref()

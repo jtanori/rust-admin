@@ -84,7 +84,8 @@ pub struct Product {
     label = "Orders",
     icon = "▤",
     kanban = "status",
-    sum = "total_amount"
+    sum = "total_amount",
+    calendar = "placed_on"
 )]
 pub struct Order {
     #[admin(id, readonly, label = "Order #", sortable)]
@@ -102,6 +103,9 @@ pub struct Order {
         select = "Active:Delivered,Pending:Processing,Inactive:Cancelled"
     )]
     pub status: String,
+
+    #[admin(label = "Placed On", sortable, readonly)]
+    pub placed_on: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, AdminResource)]
@@ -168,6 +172,19 @@ pub fn seed_products(count: u64) -> Vec<Product> {
         .collect()
 }
 
+/// Deterministic-but-real placement dates: orders are spread over the last two
+/// years, five days apart, so the calendar view has actual days to bucket on
+/// instead of `id % 28`.
+fn order_date(index: u64) -> String {
+    use admin_core::calendar::CivilDate;
+    let today = CivilDate::new(2026, 12, 14).expect("valid anchor date");
+    let offset = -(((index as i64) * 5) % 730);
+    today
+        .add_days(offset)
+        .map(|date| date.to_iso())
+        .unwrap_or_else(|_| today.to_iso())
+}
+
 pub fn seed_orders(count: u64) -> Vec<Order> {
     (1..=count)
         .map(|index| Order {
@@ -175,6 +192,7 @@ pub fn seed_orders(count: u64) -> Vec<Order> {
             customer_name: format!("Customer {:06}", (index % 1_000) + 1),
             total_amount: format!("${}.00", (index % 20 + 1) * 250),
             status: STATUSES[(index as usize) % STATUSES.len()].to_string(),
+            placed_on: order_date(index),
         })
         .collect()
 }

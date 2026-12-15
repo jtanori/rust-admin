@@ -5,6 +5,7 @@
 //! Every component is developer-owned: copy, edit or extend any file in this
 //! crate without fighting an opaque dependency.
 
+pub mod admin_client;
 pub mod app_shell;
 pub mod auth_views;
 pub mod badge;
@@ -25,11 +26,13 @@ pub mod reference;
 pub mod revision_history;
 pub mod saved_views;
 pub mod select;
+pub mod setup_wizard;
 pub mod sheet;
 pub mod theme;
 pub mod toast;
 pub mod utils;
 
+pub use admin_client::*;
 pub use app_shell::*;
 pub use auth_views::*;
 pub use badge::*;
@@ -50,6 +53,7 @@ pub use reference::*;
 pub use revision_history::*;
 pub use saved_views::*;
 pub use select::*;
+pub use setup_wizard::*;
 pub use sheet::*;
 pub use theme::*;
 pub use toast::*;

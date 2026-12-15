@@ -10,8 +10,8 @@ use admin_leptos::{
 use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
 use admin_ui::{
-    toggle_dark_mode, AppShell, AuditDrawer, CommandItem, CommandPalette, LoginScreen,
-    ToastController, Toaster,
+    setup_wizard, toggle_dark_mode, AdminClient, AppShell, AuditDrawer, CommandItem,
+    CommandPalette, LoginScreen, ToastController, Toaster,
 };
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
@@ -80,6 +80,7 @@ pub fn App() -> impl IntoView {
         Product::meta(),
         Order::meta(),
         Category::meta(),
+        ResourceMeta::new("setup", "Setup", "⚙"),
         // <admin:sidebar>
     ];
 
@@ -136,6 +137,11 @@ pub fn App() -> impl IntoView {
         )
         .shortcut("⌘ E"),
         CommandItem::new("action:theme", "Toggle dark / light theme", "Appearance").shortcut("⌘ T"),
+        CommandItem::new(
+            "nav:setup",
+            "Open workspace setup (database, admin, seeding)",
+            "Navigation",
+        ),
         // <admin:commands>
     ];
 
@@ -145,6 +151,7 @@ pub fn App() -> impl IntoView {
         "nav:products" => set_active_resource.set("products".into()),
         "nav:orders" => set_active_resource.set("orders".into()),
         "nav:categories" => set_active_resource.set("categories".into()),
+        "nav:setup" => set_active_resource.set("setup".into()),
         "rbac:admin" => switch_role(Role::Admin),
         "rbac:editor" => switch_role(Role::Editor),
         "rbac:viewer" => switch_role(Role::Viewer),
@@ -301,6 +308,15 @@ pub fn App() -> impl IntoView {
                         "products" => view! { <ProductPage /> }.into_any(),
                         "orders" => view! { <OrderPage /> }.into_any(),
                         "categories" => view! { <CategoryPage /> }.into_any(),
+                        "setup" => view! {
+                            <div class="p-6">
+                                {setup_wizard(
+                                    AdminClient::new(API_BASE),
+                                    Callback::new(move |_| set_active_resource.set("dashboard".into())),
+                                )}
+                            </div>
+                        }
+                        .into_any(),
                         // <admin:routes>
                         _ => view! { <CustomerPage /> }.into_any(),
                     }}

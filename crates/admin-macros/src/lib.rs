@@ -61,6 +61,7 @@ struct ContainerSpec {
     icon: Option<String>,
     kanban: Option<String>,
     sum: Option<String>,
+    calendar: Option<String>,
 }
 
 fn parse_options(raw: &str) -> Vec<(String, String)> {
@@ -93,6 +94,8 @@ fn parse_container(attrs: &[Attribute]) -> syn::Result<ContainerSpec> {
                 spec.kanban = Some(meta.value()?.parse::<LitStr>()?.value());
             } else if meta.path.is_ident("sum") {
                 spec.sum = Some(meta.value()?.parse::<LitStr>()?.value());
+            } else if meta.path.is_ident("calendar") {
+                spec.calendar = Some(meta.value()?.parse::<LitStr>()?.value());
             }
             Ok(())
         })?;
@@ -612,6 +615,15 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         None => quote! {},
     };
 
+    let calendar_impl = match &container.calendar {
+        Some(field) => quote! {
+            fn calendar_field() -> ::std::option::Option<&'static str> {
+                ::std::option::Option::Some(#field)
+            }
+        },
+        None => quote! {},
+    };
+
     let expanded = quote! {
         const _: () = {
             #[allow(unused_imports)]
@@ -653,6 +665,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 #kanban_group_impl
 
                 #kanban_sum_impl
+
+                #calendar_impl
             }
 
             impl #struct_name {
