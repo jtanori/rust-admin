@@ -14,19 +14,25 @@ use admin_core::{
     BatchUpdateRequest, DataProviderExt, ExportFormat, ParsedSmartQuery, RecordId, RecordRevision,
     SavedViewPreset, SharedProvider,
 };
-use admin_forms::{use_form, FieldErrors, FormContext};
+use admin_forms::{
+    decide_autosave, form_draft_key, use_form, AutoSaveConfig, AutoSaveDecision, AutoSaveMode,
+    AutoSaveStatus, DecodedDraft, FieldErrors, FormContext, FormDraftEnvelope,
+};
 use admin_grid::{
     virtual_data_grid, virtual_tree_grid, DetailRenderer, SelectionController,
     PINNED_DEFAULT_WIDTH_PX,
 };
 use admin_query::QueryClient;
 use admin_ui::{
-    load_preferences, load_saved_views_versioned, persist_preferences, persist_saved_views,
-    trigger_browser_export, AccessDeniedState, Badge, BadgeVariant, BulkActionToolbar, Button,
-    ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
-    FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, SavedViewsBar, Sheet,
-    ToastController, ToastVariant, TopLoadingBar, UnauthorizedState, VisualFilterBuilder,
+    clear_form_draft, clear_form_draft_if_matches, load_form_draft, load_preferences,
+    load_saved_views_versioned, persist_preferences, persist_saved_views, save_form_draft,
+    trigger_browser_export, AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant,
+    BulkActionToolbar, Button, ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState,
+    ErrorRetryState, FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState,
+    SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
+    VisualFilterBuilder,
 };
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,7 +41,8 @@ use std::sync::Arc;
 
 use crate::auth_context::{AuditController, AuthController};
 use crate::calendar_view::calendar_view;
-use crate::undo_stack::{UndoCommand, UndoRedoController};
+use crate::undo_stack::{UndoApplyOutcome, UndoCommand, UndoRedoController};
+use crate::unsaved_guard::{UnsavedChangesDialog, UnsavedChangesGuard};
 use crate::use_list::{use_list, ListGeneration};
 
 pub trait AdminResourceView: AdminResource + PartialEq + Serialize + DeserializeOwned {
@@ -211,6 +218,237 @@ impl<C> PendingUndoQueue<C> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingDrawerAction<T> {
+    Close,
+    Open {
+        record_id: RecordId,
+        generation: ListGeneration,
+    },
+    Restore {
+        snapshot: T,
+        generation: ListGeneration,
+    },
+}
+
+impl<T> PendingDrawerAction<T> {
+    fn source_generation(&self) -> Option<ListGeneration> {
+        match self {
+            Self::Close => None,
+            Self::Open { generation, .. } | Self::Restore { generation, .. } => Some(*generation),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedDraftAction {
+    Offer,
+    ClearMatching,
+    KeepHidden,
+}
+
+fn classify_loaded_draft<T: PartialEq>(
+    draft: &T,
+    current: &T,
+    write_in_flight: bool,
+) -> LoadedDraftAction {
+    if draft != current {
+        LoadedDraftAction::Offer
+    } else if write_in_flight {
+        LoadedDraftAction::KeepHidden
+    } else {
+        LoadedDraftAction::ClearMatching
+    }
+}
+
+fn is_dirty_or_diverged<T: PartialEq>(
+    is_dirty: bool,
+    current: &T,
+    in_flight_snapshot: Option<&T>,
+) -> bool {
+    is_dirty || in_flight_snapshot.is_some_and(|submitted| current != submitted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoSaveInputs {
+    values_rev: u64,
+    is_dirty: bool,
+    can_edit: bool,
+    schedule_tick: u64,
+    prompt_open: bool,
+}
+
+impl AutoSaveInputs {
+    fn only_prompt_toggled(self, prev: Option<Self>) -> bool {
+        prev.is_some_and(|prior| {
+            prior.prompt_open != self.prompt_open
+                && prior.values_rev == self.values_rev
+                && prior.is_dirty == self.is_dirty
+                && prior.can_edit == self.can_edit
+                && prior.schedule_tick == self.schedule_tick
+        })
+    }
+}
+
+fn next_needs_autosave(
+    prev_needs: bool,
+    mode: AutoSaveMode,
+    inputs: AutoSaveInputs,
+    only_prompt_toggled: bool,
+    saving_now: bool,
+    skip_restored_draft: bool,
+) -> bool {
+    if !inputs.is_dirty || skip_restored_draft || mode == AutoSaveMode::Off {
+        return false;
+    }
+    if !only_prompt_toggled && !saving_now && inputs.can_edit {
+        return true;
+    }
+    prev_needs
+}
+
+/// Computes the next [`AutoSaveStatus`] after form values, dirtiness, or edit
+/// permission change. Returns `None` when the existing status should remain
+/// unchanged (for example preserving `Saved` after a clean commit or `Saving`
+/// while a pessimistic `AutoCommit` is in flight).
+fn next_status_on_change(
+    current: &AutoSaveStatus,
+    mode: AutoSaveMode,
+    is_dirty: bool,
+    auto_saving: bool,
+    just_restored_at: Option<&str>,
+) -> Option<AutoSaveStatus> {
+    if !is_dirty {
+        return match current {
+            AutoSaveStatus::Idle | AutoSaveStatus::Saved { .. } => None,
+            AutoSaveStatus::Saving if auto_saving => None,
+            _ => Some(AutoSaveStatus::Idle),
+        };
+    }
+    if auto_saving {
+        return None;
+    }
+    if let Some(saved_at) = just_restored_at {
+        if mode == AutoSaveMode::Draft {
+            let next = AutoSaveStatus::SavedDraft {
+                saved_at: saved_at.to_string(),
+            };
+            return (*current != next).then_some(next);
+        }
+    }
+    (*current != AutoSaveStatus::Dirty).then_some(AutoSaveStatus::Dirty)
+}
+
+fn resolve_restore_generation(
+    origin_epoch: u64,
+    current: ListGeneration,
+) -> Option<ListGeneration> {
+    (origin_epoch == current.source_epoch).then_some(current)
+}
+
+/// Tracks records with an in-flight mutation, indexed by `source_epoch` (without
+/// invalidation revision) so conflict checks borrow `&RecordId` with zero
+/// per-ID allocation and same-epoch cache invalidations cannot admit overlapping
+/// writes.
+#[derive(Default)]
+struct InFlightEdits {
+    by_epoch: HashMap<u64, HashSet<RecordId>>,
+}
+
+impl InFlightEdits {
+    fn contains(&self, id: &RecordId, source_epoch: u64) -> bool {
+        self.by_epoch
+            .get(&source_epoch)
+            .is_some_and(|ids| ids.contains(id))
+    }
+
+    fn insert(&mut self, id: RecordId, source_epoch: u64) {
+        self.by_epoch.entry(source_epoch).or_default().insert(id);
+    }
+
+    fn remove(&mut self, id: &RecordId, source_epoch: u64) {
+        if let Some(ids) = self.by_epoch.get_mut(&source_epoch) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.by_epoch.remove(&source_epoch);
+            }
+        }
+    }
+
+    fn try_reserve_all<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a RecordId>,
+        source_epoch: u64,
+    ) -> Option<Vec<RecordId>> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        let existing = self.by_epoch.get(&source_epoch);
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            if existing.is_some_and(|set| set.contains(id)) {
+                return None;
+            }
+            unique.push(id);
+        }
+        let owned: Vec<RecordId> = unique.into_iter().cloned().collect();
+        if !owned.is_empty() {
+            let entry = self.by_epoch.entry(source_epoch).or_default();
+            entry.extend(owned.iter().cloned());
+        }
+        Some(owned)
+    }
+
+    fn release_all(&mut self, ids: &[RecordId], source_epoch: u64) {
+        if let Some(set) = self.by_epoch.get_mut(&source_epoch) {
+            for id in ids {
+                set.remove(id);
+            }
+            if set.is_empty() {
+                self.by_epoch.remove(&source_epoch);
+            }
+        }
+    }
+}
+
+/// Draft snapshots owned by the currently open drawer session so cleanup on
+/// save, clean revert, or discard confirmation never removes a newer draft
+/// written in another tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveDrawerDrafts<T> {
+    session_id: u64,
+    /// Last draft written by this drawer session (`AutoSaveMode::Draft`).
+    written: Option<T>,
+    /// Pre-existing draft accepted via the recovery banner's **Restore** button.
+    restored: Option<T>,
+}
+
+impl<T> ActiveDrawerDrafts<T> {
+    fn new(session_id: u64) -> Self {
+        Self {
+            session_id,
+            written: None,
+            restored: None,
+        }
+    }
+}
+
+fn clear_matching_drafts<T: DeserializeOwned + PartialEq>(key: &str, candidates: &[Option<&T>]) {
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let Some(value) = candidate else {
+            continue;
+        };
+        let already_checked = candidates[..idx]
+            .iter()
+            .flatten()
+            .any(|prior| *prior == *value);
+        if !already_checked && clear_form_draft_if_matches(key, *value) {
+            return;
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let controller = use_list::<T>(T::RESOURCE_NAME, 100_000);
@@ -234,12 +472,22 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let auth = expect_context::<AuthController>();
     let audit = expect_context::<AuditController>();
     let shortcuts = use_context::<crate::keyboard::ShortcutController>();
+    let autosave_config: AutoSaveConfig = use_context().unwrap_or_default();
+    let unsaved_guard: Option<UnsavedChangesGuard> = use_context();
+    let drawer_guard = UnsavedChangesGuard::new();
     // Optional host-supplied row-detail renderer (e.g. a master-detail child
     // sub-table). Absent → the grid's default RBAC-masked field summary.
     let detail_renderer: Option<DetailRenderer<T>> = use_context();
 
-    let editing = RwSignal::new(Option::<T>::None);
+    let active_drawer_session = Arc::new(AtomicU64::new(0));
+    let session_for_cleanup = active_drawer_session.clone();
+    on_cleanup(move || {
+        session_for_cleanup.fetch_add(1, Ordering::SeqCst);
+    });
+    let editing = RwSignal::new(Option::<(u64, ListGeneration, T)>::None);
+    let active_drawer_drafts = StoredValue::new(Option::<ActiveDrawerDrafts<T>>::None);
     let drawer_tab = RwSignal::new(0usize);
+    let pending_drawer_action = StoredValue::new(Option::<PendingDrawerAction<T>>::None);
     let selection = SelectionController::new();
     let expanded = RwSignal::new(HashSet::<RecordId>::new());
     // Grid presentation state. Hidden columns and aggregation choices are real
@@ -394,7 +642,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             // it just will not survive a reload.
         }
     });
-    let revisions = RwSignal::new(Vec::<RecordRevision<T>>::new());
+    let revisions = RwSignal::new(Vec::<(u64, RecordRevision<T>)>::new());
     let revision_seq = RwSignal::new(1u64);
     let undo = StoredValue::new(UndoRedoController::<T>::new());
 
@@ -473,7 +721,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let role = Signal::derive(move || auth.role.get());
 
     // ---- Global undo / redo registration --------------------------------
-    let in_flight_edits = StoredValue::new(HashSet::<(RecordId, u64, u64)>::new());
+    let in_flight_edits = StoredValue::new(InFlightEdits::default());
     let mutation_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let next_mutation_seq = move || {
         mutation_seq.with_value(|counter| counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1))
@@ -570,15 +818,40 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         // `StoredValue` would panic inside `with_value`.
         let client = query_client.get_value();
         let on_committed = move || client.bump_resource(T::RESOURCE_NAME);
-        let outcome = if redo {
-            controller.redo(set_data, provider.get_value(), on_committed)
-        } else {
-            controller.undo(set_data, provider.get_value(), on_committed)
+        let epoch = current.source_epoch;
+        let on_settled = move |id: RecordId| {
+            let _ = in_flight_edits.try_update_value(|edits| edits.remove(&id, epoch));
         };
-        if outcome.is_some() {
-            next_mutation_seq();
+        let try_reserve = |ids: &[RecordId]| {
+            in_flight_edits
+                .try_update_value(|edits| edits.try_reserve_all(ids, epoch).is_some())
+                .unwrap_or(false)
+        };
+        match controller.try_apply_if_unblocked(
+            redo,
+            set_data,
+            provider.get_value(),
+            try_reserve,
+            on_committed,
+            on_settled,
+        ) {
+            UndoApplyOutcome::Applied(label) => {
+                next_mutation_seq();
+                Some(label)
+            }
+            UndoApplyOutcome::Blocked => {
+                toaster.info(
+                    "Edits still syncing",
+                    if redo {
+                        "Wait for pending changes to finish before redoing."
+                    } else {
+                        "Wait for pending changes to finish before undoing."
+                    },
+                );
+                None
+            }
+            UndoApplyOutcome::Empty => None,
         }
-        outcome
     };
 
     if let Some(shortcuts) = shortcuts {
@@ -604,150 +877,204 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     }
 
     // ---- Optimistic single-record save ----------------------------------
-    let save_record = Callback::new(move |updated: T| {
-        let id = updated.record_id();
-        let actor = auth.current_or_viewer();
-        let expected_gen = current_source_generation();
-        let previous = data.with(|rows| rows.iter().find(|row| row.record_id() == id).cloned());
-        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
-
-        set_data.update(|rows| {
-            if let Some(position) = rows.iter().position(|row| row.record_id() == id) {
-                rows[position] = updated.clone();
+    let session_for_save = active_drawer_session.clone();
+    let save_record = Callback::new(
+        move |(updated, origin_gen, written_draft, restored_draft): (
+            T,
+            ListGeneration,
+            Option<T>,
+            Option<T>,
+        )| {
+            let expected_gen = current_source_generation();
+            let epoch = expected_gen.source_epoch;
+            if epoch != origin_gen.source_epoch {
+                if origin_gen.revision == expected_gen.revision {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+                toaster.warning(
+                    "Save cancelled",
+                    "The data source changed — reopen this record from the updated list before saving.",
+                );
+                return;
             }
-        });
-        let my_seq = next_mutation_seq();
-        query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &updated));
-        editing.set(None);
+            let id = updated.record_id();
+            let actor = auth.current_or_viewer();
+            if in_flight_edits.with_value(|edits| edits.contains(&id, epoch)) {
+                toaster.info(
+                    format!("Update pending on #{id}"),
+                    "Wait for the current change to finish before editing again.",
+                );
+                return;
+            }
+            in_flight_edits.update_value(|edits| edits.insert(id.clone(), epoch));
+            let draft_scope = auth
+                .user
+                .with_untracked(|user| user.as_ref().map(|identity| identity.id.clone()));
+            let draft_key = form_draft_key(T::RESOURCE_NAME, &id, draft_scope.as_deref());
+            let previous = data.with(|rows| rows.iter().find(|row| row.record_id() == id).cloned());
+            let cache_snapshot =
+                query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
 
-        let undo_command = if let Some(before) = previous.clone() {
-            let diffs = compute_record_diff(&before, &updated);
-            if !diffs.is_empty() {
-                let sequence = revision_seq.get_untracked();
-                revision_seq.set(sequence + 1);
-                revisions.update(|list| {
-                    list.insert(
-                        0,
-                        RecordRevision::new(
-                            sequence,
-                            id.clone(),
-                            actor.name.clone(),
-                            actor.role.as_str(),
-                            format!("Updated {} #{}", T::RESOURCE_LABEL, id),
-                            diffs,
-                            updated.clone(),
-                        ),
-                    );
+            set_data.update(|rows| {
+                if let Some(position) = rows.iter().position(|row| row.record_id() == id) {
+                    rows[position] = updated.clone();
+                }
+            });
+            let my_seq = next_mutation_seq();
+            query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &updated));
+            session_for_save.fetch_add(1, Ordering::SeqCst);
+            active_drawer_drafts.set_value(None);
+            editing.set(None);
+
+            let undo_command = if let Some(before) = previous.clone() {
+                let diffs = compute_record_diff(&before, &updated);
+                if !diffs.is_empty() {
+                    let sequence = revision_seq.get_untracked();
+                    revision_seq.set(sequence + 1);
+                    revisions.update(|list| {
+                        list.insert(
+                            0,
+                            (
+                                expected_gen.source_epoch,
+                                RecordRevision::new(
+                                    sequence,
+                                    id.clone(),
+                                    actor.name.clone(),
+                                    actor.role.as_str(),
+                                    format!("Updated {} #{}", T::RESOURCE_LABEL, id),
+                                    diffs,
+                                    updated.clone(),
+                                ),
+                            ),
+                        );
+                    });
+                }
+
+                reserve_undo(expected_gen, my_seq);
+                Some(UndoCommand {
+                    label: format!("Update {} #{}", T::RESOURCE_LABEL, id),
+                    before_rows: vec![before],
+                    after_rows: vec![updated.clone()],
+                    affected_ids: vec![id.clone()],
+                })
+            } else {
+                None
+            };
+
+            toaster.push(
+                format!("Optimistically updated #{}", id),
+                Some("Syncing with the data provider…".to_string()),
+                ToastVariant::Info,
+            );
+
+            let actor_for_task = actor.clone();
+            let id_for_task = id.clone();
+            let record_for_task = updated.clone();
+            let provider = provider.get_value();
+            let query_client = query_client.get_value();
+
+            leptos::task::spawn_local(async move {
+                let result = provider
+                    .update::<T>(T::RESOURCE_NAME, &id_for_task, &record_for_task)
+                    .await;
+                let _ = in_flight_edits.try_update_value(|edits| {
+                    edits.remove(&id_for_task, epoch);
                 });
-            }
+                let same_epoch = provider.source_epoch() == expected_gen.source_epoch;
+                let same_source = invalidation_revision.try_get_untracked()
+                    == Some(expected_gen.revision)
+                    && same_epoch;
 
-            reserve_undo(expected_gen, my_seq);
-            Some(UndoCommand {
-                label: format!("Update {} #{}", T::RESOURCE_LABEL, id),
-                before_rows: vec![before],
-                after_rows: vec![updated.clone()],
-                affected_ids: vec![id.clone()],
-            })
-        } else {
-            None
-        };
-
-        toaster.push(
-            format!("Optimistically updated #{}", id),
-            Some("Syncing with the data provider…".to_string()),
-            ToastVariant::Info,
-        );
-
-        let actor_for_task = actor.clone();
-        let id_for_task = id.clone();
-        let record_for_task = updated.clone();
-        let provider = provider.get_value();
-        let query_client = query_client.get_value();
-
-        leptos::task::spawn_local(async move {
-            let result = provider
-                .update::<T>(T::RESOURCE_NAME, &id_for_task, &record_for_task)
-                .await;
-            let same_source = invalidation_revision.try_get_untracked()
-                == Some(expected_gen.revision)
-                && provider.source_epoch() == expected_gen.source_epoch;
-
-            match result {
-                Ok(saved) => {
-                    audit.log(
-                        &actor_for_task,
-                        AuditAction::Update,
-                        T::RESOURCE_NAME,
-                        id_for_task.to_string(),
-                        format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
-                        AuditStatus::Committed,
-                    );
-                    // Authoritative commit: bump so reference caches that
-                    // revalidated during the optimistic window refetch.
-                    query_client.bump_resource(T::RESOURCE_NAME);
-                    if let Some(command) = undo_command {
-                        settle_undo(expected_gen, my_seq, same_source, Some(command));
-                    }
-                    toaster.success(
-                        format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
-                        format!(
-                            "Committed by {} ({})",
-                            actor_for_task.name,
-                            saved.record_id()
-                        ),
-                    );
-                }
-                Err(error) => {
-                    if same_source {
-                        if let Some(before) = previous {
-                            let _ = set_data.try_update(|rows| {
-                                if let Some(position) =
-                                    rows.iter().position(|row| row.record_id() == id_for_task)
-                                {
-                                    rows[position] = before;
-                                }
-                            });
+                match result {
+                    Ok(saved) => {
+                        if same_epoch && autosave_config.mode != AutoSaveMode::Off {
+                            clear_matching_drafts(
+                                &draft_key,
+                                &[
+                                    Some(&record_for_task),
+                                    Some(&saved),
+                                    written_draft.as_ref(),
+                                    restored_draft.as_ref(),
+                                ],
+                            );
                         }
-                        query_client.rollback(cache_snapshot);
+                        audit.log(
+                            &actor_for_task,
+                            AuditAction::Update,
+                            T::RESOURCE_NAME,
+                            id_for_task.to_string(),
+                            format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
+                            AuditStatus::Committed,
+                        );
+                        // Authoritative commit: bump so reference caches that
+                        // revalidated during the optimistic window refetch.
+                        query_client.bump_resource(T::RESOURCE_NAME);
+                        if let Some(command) = undo_command {
+                            settle_undo(expected_gen, my_seq, same_source, Some(command));
+                        }
+                        toaster.success(
+                            format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
+                            format!(
+                                "Committed by {} ({})",
+                                actor_for_task.name,
+                                saved.record_id()
+                            ),
+                        );
                     }
-                    if undo_command.is_some() {
-                        settle_undo(expected_gen, my_seq, same_source, None);
-                    }
+                    Err(error) => {
+                        if same_source {
+                            if let Some(before) = previous {
+                                let _ = set_data.try_update(|rows| {
+                                    if let Some(position) =
+                                        rows.iter().position(|row| row.record_id() == id_for_task)
+                                    {
+                                        rows[position] = before;
+                                    }
+                                });
+                            }
+                            query_client.rollback(cache_snapshot);
+                        }
+                        if undo_command.is_some() {
+                            settle_undo(expected_gen, my_seq, same_source, None);
+                        }
 
-                    let status = if error.is_unauthorized() {
-                        AuditStatus::Denied
-                    } else {
-                        AuditStatus::RolledBack
-                    };
-                    audit.log(
-                        &actor_for_task,
-                        AuditAction::Update,
-                        T::RESOURCE_NAME,
-                        id_for_task.to_string(),
-                        format!("Rolled back: {error}"),
-                        status,
-                    );
-                    if same_source {
-                        toaster.error(
-                            format!("Rollback: failed to save #{}", id_for_task),
-                            format!("{error} — UI restored."),
+                        let status = if error.is_unauthorized() {
+                            AuditStatus::Denied
+                        } else {
+                            AuditStatus::RolledBack
+                        };
+                        audit.log(
+                            &actor_for_task,
+                            AuditAction::Update,
+                            T::RESOURCE_NAME,
+                            id_for_task.to_string(),
+                            format!("Rolled back: {error}"),
+                            status,
                         );
-                    } else {
-                        toaster.error(
-                            format!("Failed to save #{}", id_for_task),
-                            format!("{error} — view kept in sync with the current data source."),
-                        );
+                        if same_source {
+                            toaster.error(
+                                format!("Rollback: failed to save #{}", id_for_task),
+                                format!("{error} — UI restored."),
+                            );
+                        } else {
+                            toaster.error(
+                                format!("Failed to save #{}", id_for_task),
+                                format!(
+                                    "{error} — view kept in sync with the current data source."
+                                ),
+                            );
+                        }
                     }
                 }
-            }
-        });
-    });
+            });
+        },
+    );
 
     // ---- Inline cell / Kanban / Calendar commit -------------------------
     let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
         let expected_gen = current_source_generation();
-        let edit_key = (id.clone(), expected_gen.source_epoch, expected_gen.revision);
-        if in_flight_edits.with_value(|set| set.contains(&edit_key)) {
+        let epoch = expected_gen.source_epoch;
+        if in_flight_edits.with_value(|edits| edits.contains(&id, epoch)) {
             toaster.info(
                 format!("Update pending on #{id}"),
                 "Wait for the current change to finish before editing again.",
@@ -770,9 +1097,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         };
 
-        in_flight_edits.update_value(|set| {
-            set.insert(edit_key.clone());
-        });
+        in_flight_edits.update_value(|edits| edits.insert(id.clone(), epoch));
 
         let my_seq = next_mutation_seq();
         reserve_undo(expected_gen, my_seq);
@@ -794,8 +1119,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             let result = provider
                 .update::<T>(T::RESOURCE_NAME, &id_for_task, &after)
                 .await;
-            let _ = in_flight_edits.try_update_value(|set| {
-                set.remove(&edit_key);
+            let _ = in_flight_edits.try_update_value(|edits| {
+                edits.remove(&id_for_task, epoch);
             });
             let same_source = invalidation_revision.try_get_untracked()
                 == Some(expected_gen.revision)
@@ -881,7 +1206,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let expected_gen = current_source_generation();
+        let epoch = expected_gen.source_epoch;
         let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
+        let Some(reserved_ids) = in_flight_edits
+            .try_update_value(|edits| edits.try_reserve_all(&id_set, epoch))
+            .flatten()
+        else {
+            toaster.info(
+                "Update pending on selected rows",
+                "Wait for the current change to finish before running a bulk update.",
+            );
+            return;
+        };
         let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
         let my_seq = next_mutation_seq();
         let captured = RwSignal::new(Vec::<(T, T)>::new());
@@ -929,6 +1265,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
         leptos::task::spawn_local(async move {
             let result = provider.update_many(T::RESOURCE_NAME, &request).await;
+            let _ = in_flight_edits.try_update_value(|edits| {
+                edits.release_all(&reserved_ids, epoch);
+            });
             let same_source = invalidation_revision.try_get_untracked()
                 == Some(expected_gen.revision)
                 && provider.source_epoch() == expected_gen.source_epoch;
@@ -1077,7 +1416,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 );
                 return;
             }
+            let epoch = expected_gen.source_epoch;
             let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
+            let Some(reserved_ids) = in_flight_edits
+                .try_update_value(|edits| edits.try_reserve_all(&id_set, epoch))
+                .flatten()
+            else {
+                toaster.info(
+                    "Update pending on selected rows",
+                    "Wait for the current change to finish before deleting.",
+                );
+                return;
+            };
             let cache_snapshot =
                 query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
             let captured = RwSignal::new(Vec::<T>::new());
@@ -1120,10 +1470,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             let refetch_list = refetch;
 
             leptos::task::spawn_local(async move {
-                match provider
-                    .delete_many_in_epoch(T::RESOURCE_NAME, &request, expected_gen.source_epoch)
-                    .await
-                {
+                let result = provider
+                    .delete_many_in_epoch(T::RESOURCE_NAME, &request, epoch)
+                    .await;
+                let _ = in_flight_edits.try_update_value(|edits| {
+                    edits.release_all(&reserved_ids, epoch);
+                });
+                match result {
                     Ok(_) => {
                         let same_source = invalidation_revision.try_get_untracked()
                             == Some(expected_gen.revision)
@@ -1272,7 +1625,232 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     });
 
     let on_clear_selection = Callback::new(move |_| selection.clear());
-    let close_drawer = Callback::new(move |_| editing.set(None));
+    let session_for_drawer = active_drawer_session.clone();
+    let apply_drawer_action = Callback::new(
+        move |(action, confirmed_discard): (PendingDrawerAction<T>, bool)| {
+            let discard_current_draft = || {
+                if autosave_config.mode == AutoSaveMode::Off {
+                    return;
+                }
+                let Some((active_session, id)) = editing
+                    .try_with_untracked(|slot| {
+                        slot.as_ref()
+                            .map(|(session_id, _, record)| (*session_id, record.record_id()))
+                    })
+                    .flatten()
+                else {
+                    return;
+                };
+                let Some(drafts) = active_drawer_drafts
+                    .try_with_value(|slot| {
+                        slot.as_ref()
+                            .filter(|drafts| drafts.session_id == active_session)
+                            .cloned()
+                    })
+                    .flatten()
+                else {
+                    return;
+                };
+                let scope = auth
+                    .user
+                    .try_with_untracked(|user| user.as_ref().map(|identity| identity.id.clone()))
+                    .flatten();
+                let key = form_draft_key(T::RESOURCE_NAME, &id, scope.as_deref());
+                clear_matching_drafts(&key, &[drafts.written.as_ref(), drafts.restored.as_ref()]);
+            };
+            let reject_if_stale_generation =
+                |expected: ListGeneration, require_loaded_match: bool, title: &str| -> bool {
+                    let current = current_source_generation();
+                    let stale = expected != current
+                        || (require_loaded_match
+                            && data_generation.get_untracked() != Some(expected));
+                    if stale {
+                        if expected.source_epoch != current.source_epoch
+                            && expected.revision == current.revision
+                        {
+                            query_client.with_value(QueryClient::invalidate_all);
+                        }
+                        toaster.warning(
+                            title,
+                            "The data source changed — please refresh and try again.",
+                        );
+                    }
+                    stale
+                };
+
+            match action {
+                PendingDrawerAction::Close => {
+                    if confirmed_discard {
+                        discard_current_draft();
+                    }
+                    session_for_drawer.fetch_add(1, Ordering::SeqCst);
+                    active_drawer_drafts.set_value(None);
+                    editing.set(None);
+                }
+                PendingDrawerAction::Open {
+                    record_id,
+                    generation,
+                } => {
+                    if reject_if_stale_generation(generation, true, "Action cancelled") {
+                        return;
+                    }
+                    if in_flight_edits
+                        .with_value(|edits| edits.contains(&record_id, generation.source_epoch))
+                    {
+                        toaster.info(
+                            format!("Update pending on #{record_id}"),
+                            "Wait for the current change to finish before editing again.",
+                        );
+                        return;
+                    }
+                    // Re-read the latest row from `data` rather than reusing the
+                    // pre-prompt snapshot so a same-store live update during the
+                    // confirmation window is not overwritten, and keep current
+                    // unsaved edits intact if the destination row disappeared.
+                    let Some(record) = data.with_untracked(|rows| {
+                        rows.iter()
+                            .find(|row| row.record_id() == record_id)
+                            .cloned()
+                    }) else {
+                        toaster.warning(
+                            "Record unavailable",
+                            if confirmed_discard {
+                                "This record is no longer in the current list — your unsaved edits were kept."
+                            } else {
+                                "This record is no longer in the current list."
+                            },
+                        );
+                        return;
+                    };
+                    if confirmed_discard {
+                        discard_current_draft();
+                    }
+                    let next_session = session_for_drawer
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
+                    active_drawer_drafts.set_value(Some(ActiveDrawerDrafts::new(next_session)));
+                    drawer_tab.set(0);
+                    editing.set(Some((next_session, generation, record)));
+                }
+                PendingDrawerAction::Restore {
+                    snapshot,
+                    generation,
+                } => {
+                    if reject_if_stale_generation(generation, false, "Restore cancelled") {
+                        return;
+                    }
+                    let record_id = snapshot.record_id();
+                    if in_flight_edits
+                        .with_value(|edits| edits.contains(&record_id, generation.source_epoch))
+                    {
+                        toaster.info(
+                            format!("Update pending on #{record_id}"),
+                            "Wait for the current change to finish before editing again.",
+                        );
+                        return;
+                    }
+                    if confirmed_discard {
+                        discard_current_draft();
+                    }
+                    save_record.run((snapshot, generation, None, None));
+                }
+            }
+        },
+    );
+    let confirm_drawer_discard = Callback::new(move |_| {
+        if let Some(action) = pending_drawer_action
+            .try_update_value(Option::take)
+            .flatten()
+        {
+            apply_drawer_action.run((action, true));
+        }
+    });
+    let cancel_drawer_discard = Callback::new(move |_| {
+        let _ = pending_drawer_action.try_update_value(Option::take);
+    });
+    let drawer_prompt_open = drawer_guard.prompt_open_signal();
+    let app_prompt_open = unsaved_guard.map(|guard| guard.prompt_open_signal());
+    let request_drawer_action = Callback::new(move |action: PendingDrawerAction<T>| {
+        if drawer_prompt_open.get_untracked()
+            || app_prompt_open.is_some_and(|sig| sig.get_untracked())
+        {
+            return;
+        }
+        if let PendingDrawerAction::Open {
+            ref record_id,
+            generation,
+        } = action
+        {
+            let already_open = editing.with_untracked(|slot| {
+                slot.as_ref().is_some_and(|(_, open_gen, current)| {
+                    *open_gen == generation && current.record_id() == *record_id
+                })
+            });
+            if already_open {
+                return;
+            }
+        }
+        if !drawer_guard.is_dirty_untracked() {
+            apply_drawer_action.run((action, false));
+            return;
+        }
+        pending_drawer_action.set_value(Some(action));
+        drawer_guard.confirm_or_run(confirm_drawer_discard, Some(cancel_drawer_discard));
+    });
+    let close_drawer = Callback::new(move |_| {
+        request_drawer_action.run(PendingDrawerAction::Close);
+    });
+    let open_drawer = Callback::new(move |record: T| {
+        let current_gen = current_source_generation();
+        let loaded = data_generation.get_untracked();
+        let Some(generation) = loaded.filter(|gen| *gen == current_gen) else {
+            if let Some(gen) = loaded {
+                if gen.source_epoch != current_gen.source_epoch
+                    && gen.revision == current_gen.revision
+                {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+            }
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before opening a record.",
+            );
+            return;
+        };
+        let record_id = record.record_id();
+        if in_flight_edits.with_value(|edits| edits.contains(&record_id, generation.source_epoch)) {
+            toaster.info(
+                format!("Update pending on #{record_id}"),
+                "Wait for the current change to finish before editing again.",
+            );
+            return;
+        }
+        request_drawer_action.run(PendingDrawerAction::Open {
+            record_id,
+            generation,
+        });
+    });
+    let restore_revision = Callback::new(move |(snapshot, origin_gen): (T, ListGeneration)| {
+        let current_gen = current_source_generation();
+        let Some(generation) = resolve_restore_generation(origin_gen.source_epoch, current_gen)
+        else {
+            revisions.set(Vec::new());
+            if origin_gen.revision == current_gen.revision {
+                query_client.with_value(QueryClient::invalidate_all);
+            }
+            toaster.warning(
+                "Restore cancelled",
+                "The data source changed — please refresh and try again.",
+            );
+            return;
+        };
+        request_drawer_action.run(PendingDrawerAction::Restore {
+            snapshot,
+            generation,
+        });
+    });
+    let drawer_is_open = Memo::new(move |_| editing.with(Option::is_some));
+    let session_for_sheet = StoredValue::new(active_drawer_session);
     let has_active_query = bool_signal(move || query_text.with(|q| !q.trim().is_empty()));
     let on_retry_list = Callback::new(move |_| {
         refetch.dispatch(());
@@ -1428,6 +2006,28 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
             }
+        }
+        if let Some(pending_gen) = pending_drawer_action
+            .try_with_value(|slot| {
+                slot.as_ref()
+                    .and_then(PendingDrawerAction::source_generation)
+            })
+            .flatten()
+        {
+            if current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch {
+                drawer_guard.cancel();
+                toaster.warning(
+                    "Action cancelled",
+                    "The data source changed — please review and try again.",
+                );
+            }
+        }
+        let epoch_changed = prev.is_some_and(|(_, prior_epoch, _)| prior_epoch != current_epoch)
+            || last_loaded.is_some_and(|prior| {
+                loaded_gen.is_some_and(|loaded| loaded.source_epoch != prior.source_epoch)
+            });
+        if epoch_changed {
+            revisions.set(Vec::new());
         }
         if source_changed {
             clear_undo_history();
@@ -1915,7 +2515,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             Callback::new(move |(id, field, value)| {
                                 commit_field.run((id, field, value));
                             }),
-                            Callback::new(move |record: T| editing.set(Some(record))),
+                            open_drawer,
                         )}
                     </div>
                 }
@@ -1925,7 +2525,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         {virtual_tree_grid::<T>(
                             filtered,
                             selection,
-                            Callback::new(move |record: T| editing.set(Some(record))),
+                            open_drawer,
                             expanded,
                             Signal::derive(move || loading.get()),
                             520.0,
@@ -1944,7 +2544,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     date_field,
                                     can_reschedule,
                                     on_reschedule,
-                                    Callback::new(move |record: T| editing.set(Some(record))),
+                                    open_drawer,
                                 )}
                             </div>
                         }
@@ -1959,7 +2559,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             filtered,
                             Signal::derive(move || sorts.get()),
                             Callback::new(move |next_sorts| set_sorts.set(next_sorts)),
-                            Callback::new(move |record: T| editing.set(Some(record))),
+                            open_drawer,
                             can_edit,
                             Signal::derive(move || loading.get()),
                             role,
@@ -2030,36 +2630,637 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             )}
 
             <Sheet
-                is_open=Signal::derive(move || editing.get().is_some())
+                is_open=drawer_is_open
                 on_close=close_drawer
                 title=format!("Edit {}", T::RESOURCE_LABEL)
                 description="Every mutation is validated, audited and optimistically applied."
             >
-                {move || editing.get().map(|record| {
+                {move || editing.get().map(|(session_id, open_gen, record)| {
                     let record_id = record.record_id();
                     let engine = use_form(record.clone(), Some(T::validate));
                     let form = engine.form;
                     let is_dirty = form.is_dirty;
                     let is_submitting = form.is_submitting;
                     let submit = engine.handle_submit;
-                    let on_valid = save_record;
                     let record_for_history = record_id.clone();
+
+                    let draft_scope = auth
+                        .user
+                        .with_untracked(|user| user.as_ref().map(|identity| identity.id.clone()));
+                    let draft_key = StoredValue::new(form_draft_key(
+                        T::RESOURCE_NAME,
+                        &record_id,
+                        draft_scope.as_deref(),
+                    ));
+                    let write_in_flight = in_flight_edits
+                        .try_with_value(|edits| edits.contains(&record_id, open_gen.source_epoch))
+                        .unwrap_or(false);
+                    let mut warned_unsupported = false;
+                    let initial_draft = if autosave_config.mode == AutoSaveMode::Off {
+                        None
+                    } else {
+                        match load_form_draft::<T>(&draft_key.get_value()) {
+                            Some(DecodedDraft::Loaded(envelope)) => {
+                                match classify_loaded_draft(
+                                    &envelope.value,
+                                    &record,
+                                    write_in_flight,
+                                ) {
+                                    LoadedDraftAction::Offer => Some(envelope),
+                                    LoadedDraftAction::ClearMatching => {
+                                        let _ = clear_form_draft_if_matches(
+                                            &draft_key.get_value(),
+                                            &envelope.value,
+                                        );
+                                        None
+                                    }
+                                    LoadedDraftAction::KeepHidden => None,
+                                }
+                            }
+                            Some(DecodedDraft::UnsupportedVersion(version)) => {
+                                warned_unsupported = true;
+                                toaster.warning(
+                                    "Draft skipped",
+                                    format!(
+                                        "Stored draft uses unsupported schema v{version} and was left intact. New edits will not be saved as a local draft — save manually."
+                                    ),
+                                );
+                                None
+                            }
+                            Some(DecodedDraft::Invalid) => {
+                                clear_form_draft(&draft_key.get_value());
+                                None
+                            }
+                            None => None,
+                        }
+                    };
+                    let pending_draft = RwSignal::new(Option::<FormDraftEnvelope<T>>::None);
+                    pending_draft.set(initial_draft);
+
+                    let autosave_status = RwSignal::new(AutoSaveStatus::Idle);
+                    let auto_saving = RwSignal::new(false);
+                    let in_flight_snapshot = RwSignal::new(Option::<T>::None);
+                    let schedule_tick = RwSignal::new(0u64);
+                    let just_restored_at = StoredValue::new(Option::<String>::None);
+                    let on_valid = Callback::new(move |updated: T| {
+                        let (written, restored) = active_drawer_drafts
+                            .try_with_value(|slot| {
+                                slot.as_ref()
+                                    .filter(|drafts| drafts.session_id == session_id)
+                                    .map(|drafts| (drafts.written.clone(), drafts.restored.clone()))
+                            })
+                            .flatten()
+                            .unwrap_or((None, None));
+                        save_record.run((updated, open_gen, written, restored));
+                    });
+                    let warned_unsupported_draft = StoredValue::new(warned_unsupported);
+                    let needs_autosave = StoredValue::new(false);
+                    let debounce_gen = Arc::new(AtomicU64::new(0));
+                    let debounce_for_cleanup = debounce_gen.clone();
+                    on_cleanup(move || {
+                        debounce_for_cleanup.fetch_add(1, Ordering::SeqCst);
+                    });
+
+                    let any_prompt_open = move || {
+                        drawer_prompt_open.try_get().unwrap_or(false)
+                            || app_prompt_open.is_some_and(|sig| sig.try_get().unwrap_or(false))
+                    };
+                    let any_prompt_open_untracked = move || {
+                        drawer_prompt_open.try_get_untracked().unwrap_or(false)
+                            || app_prompt_open
+                                .is_some_and(|sig| sig.try_get_untracked().unwrap_or(false))
+                    };
+
+                    // Track dirtiness scoped to this drawer session so
+                    // closing or saving clears the guard synchronously before
+                    // reactive disposal runs, and stay dirty while an
+                    // in-flight `AutoCommit` snapshot differs from the current
+                    // form values (e.g. `A -> B (in flight) -> A`).
+                    let values_for_dirty = form.values;
+                    let active_dirty = Signal::derive(move || {
+                        let still_active = editing
+                            .try_with(|slot| {
+                                slot.as_ref().map(|(id, _, _)| *id) == Some(session_id)
+                            })
+                            .unwrap_or(false);
+                        if !still_active {
+                            return false;
+                        }
+                        let dirty = is_dirty.get();
+                        if dirty {
+                            return true;
+                        }
+                        in_flight_snapshot
+                            .try_with(|submitted| {
+                                submitted.as_ref().is_some_and(|snapshot| {
+                                    values_for_dirty
+                                        .try_with(|current| {
+                                            is_dirty_or_diverged(dirty, current, Some(snapshot))
+                                        })
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    drawer_guard.track(active_dirty);
+                    if let Some(app_guard) = unsaved_guard {
+                        app_guard.track(active_dirty);
+                    }
+
+                    let session_counter = session_for_sheet.get_value();
+                    let form_for_autosave = form.clone();
+                    let id_for_autosave = record_id.clone();
+                    let run_autosave = Callback::new(move |_| {
+                        if session_counter.load(Ordering::SeqCst) != session_id
+                            || any_prompt_open_untracked()
+                        {
+                            return;
+                        }
+                        let dirty = is_dirty.try_get_untracked().unwrap_or(false);
+                        let busy = is_submitting.try_get_untracked().unwrap_or(false)
+                            || auto_saving.try_get_untracked().unwrap_or(false);
+                        let editable = auth
+                            .role
+                            .try_get_untracked()
+                            .is_some_and(|current_role| current_role.can_edit());
+                        let valid = if autosave_config.mode == AutoSaveMode::AutoCommit {
+                            form_for_autosave.check_valid()
+                        } else {
+                            true
+                        };
+                        match decide_autosave(
+                            autosave_config.mode,
+                            dirty,
+                            valid,
+                            editable,
+                            busy,
+                        ) {
+                            AutoSaveDecision::Skip => {
+                                if !dirty || autosave_config.mode == AutoSaveMode::Off {
+                                    let _ = needs_autosave.try_set_value(false);
+                                }
+                            }
+                            AutoSaveDecision::WaitForValid => {
+                                let _ = needs_autosave.try_set_value(false);
+                                let _ = autosave_status.try_set(AutoSaveStatus::Invalid);
+                            }
+                            AutoSaveDecision::SaveDraft => {
+                                let _ = needs_autosave.try_set_value(false);
+                                let saved_at = admin_core::auth::timestamp_now();
+                                let key = draft_key.get_value();
+                                let snapshot = form_for_autosave.values.try_get_untracked();
+                                let wrote = snapshot
+                                    .as_ref()
+                                    .is_some_and(|value| save_form_draft(&key, value, &saved_at));
+                                if wrote {
+                                    let _ = active_drawer_drafts.try_update_value(|slot| {
+                                        if let Some(drafts) = slot
+                                            .as_mut()
+                                            .filter(|drafts| drafts.session_id == session_id)
+                                        {
+                                            drafts.written = snapshot;
+                                        }
+                                    });
+                                    let _ = autosave_status
+                                        .try_set(AutoSaveStatus::SavedDraft { saved_at });
+                                } else {
+                                    let _ = autosave_status
+                                        .try_set(AutoSaveStatus::StorageUnavailable);
+                                    if !warned_unsupported_draft.try_get_value().unwrap_or(true) {
+                                        if let Some(DecodedDraft::UnsupportedVersion(version)) =
+                                            load_form_draft::<serde::de::IgnoredAny>(&key)
+                                        {
+                                            let _ = warned_unsupported_draft.try_set_value(true);
+                                            toaster.warning(
+                                                "Draft not saved",
+                                                format!(
+                                                    "A stored draft uses unsupported schema v{version} and was left intact. Save your changes manually."
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            AutoSaveDecision::Commit => {
+                                let _ = needs_autosave.try_set_value(false);
+                                let expected_gen = current_source_generation();
+                                if expected_gen != open_gen {
+                                    let message = if expected_gen.source_epoch
+                                        != open_gen.source_epoch
+                                    {
+                                        if open_gen.revision == expected_gen.revision {
+                                            query_client.with_value(QueryClient::invalidate_all);
+                                        }
+                                        "Data source changed — reopen this record from the updated list before saving."
+                                    } else {
+                                        "List refreshed — review and save manually."
+                                    };
+                                    let _ = autosave_status
+                                        .try_set(AutoSaveStatus::Error(message.to_string()));
+                                    return;
+                                }
+                                let epoch = expected_gen.source_epoch;
+                                if in_flight_edits
+                                    .try_with_value(|edits| edits.contains(&id_for_autosave, epoch))
+                                    .unwrap_or(true)
+                                {
+                                    let _ = autosave_status.try_set(AutoSaveStatus::Error(
+                                        "Another update is in progress for this record."
+                                            .to_string(),
+                                    ));
+                                    return;
+                                }
+                                let Some(snapshot) =
+                                    form_for_autosave.values.try_get_untracked()
+                                else {
+                                    return;
+                                };
+                                in_flight_edits.update_value(|edits| {
+                                    edits.insert(id_for_autosave.clone(), epoch);
+                                });
+                                let (written_draft, restored_draft) = active_drawer_drafts
+                                    .try_with_value(|slot| {
+                                        slot.as_ref()
+                                            .filter(|drafts| drafts.session_id == session_id)
+                                            .map(|drafts| {
+                                                (drafts.written.clone(), drafts.restored.clone())
+                                            })
+                                    })
+                                    .flatten()
+                                    .unwrap_or((None, None));
+                                let previous = data
+                                    .try_with_untracked(|rows| {
+                                        rows.iter()
+                                            .find(|row| row.record_id() == id_for_autosave)
+                                            .cloned()
+                                    })
+                                    .flatten();
+                                let my_seq = next_mutation_seq();
+                                if previous.is_some() {
+                                    reserve_undo(expected_gen, my_seq);
+                                }
+                                let _ = auto_saving.try_set(true);
+                                let _ = in_flight_snapshot.try_set(Some(snapshot.clone()));
+                                let _ = autosave_status.try_set(AutoSaveStatus::Saving);
+
+                                let actor = auth.current_or_viewer();
+                                let key = draft_key.get_value();
+                                let id_for_task = id_for_autosave.clone();
+                                let provider = provider.get_value();
+                                let query_client = query_client.get_value();
+                                let form_for_task = form_for_autosave.clone();
+                                let session_for_task = session_counter.clone();
+
+                                leptos::task::spawn_local(async move {
+                                    let result = provider
+                                        .update::<T>(
+                                            T::RESOURCE_NAME,
+                                            &id_for_task,
+                                            &snapshot,
+                                        )
+                                        .await;
+                                    let _ = in_flight_edits.try_update_value(|edits| {
+                                        edits.remove(&id_for_task, epoch);
+                                    });
+                                    let same_session = session_for_task.load(Ordering::SeqCst)
+                                        == session_id;
+                                    if same_session {
+                                        let _ = auto_saving.try_set(false);
+                                    }
+                                    let current_epoch = provider.source_epoch();
+                                    let same_epoch = current_epoch == expected_gen.source_epoch;
+                                    let same_source = invalidation_revision.try_get_untracked()
+                                        == Some(expected_gen.revision)
+                                        && same_epoch;
+
+                                    match result {
+                                        Ok(saved) => {
+                                            let audit_message = if same_epoch {
+                                                format!(
+                                                    "Autosaved {} #{}",
+                                                    T::RESOURCE_LABEL,
+                                                    id_for_task
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Autosave for {} #{} accepted after data source epoch changed ({} -> {}); active store may differ",
+                                                    T::RESOURCE_LABEL,
+                                                    id_for_task,
+                                                    expected_gen.source_epoch,
+                                                    current_epoch
+                                                )
+                                            };
+                                            audit.log(
+                                                &actor,
+                                                AuditAction::Update,
+                                                T::RESOURCE_NAME,
+                                                id_for_task.to_string(),
+                                                audit_message,
+                                                AuditStatus::Committed,
+                                            );
+                                            if same_source {
+                                                let _ = set_data.try_update(|rows| {
+                                                    if let Some(position) = rows.iter().position(
+                                                        |row| row.record_id() == id_for_task,
+                                                    ) {
+                                                        rows[position] = saved.clone();
+                                                    }
+                                                });
+                                                query_client.patch_record_in_epoch(
+                                                    T::RESOURCE_NAME,
+                                                    &saved,
+                                                    epoch,
+                                                );
+                                                let undo_cmd = previous.map(|before| {
+                                                    let diffs =
+                                                        compute_record_diff(&before, &saved);
+                                                    if !diffs.is_empty() {
+                                                        if let Some(sequence) =
+                                                            revision_seq.try_get_untracked()
+                                                        {
+                                                            let _ = revision_seq
+                                                                .try_set(sequence + 1);
+                                                            let _ = revisions.try_update(|list| {
+                                                                list.insert(
+                                                                    0,
+                                                                    (
+                                                                        expected_gen.source_epoch,
+                                                                        RecordRevision::new(
+                                                                            sequence,
+                                                                            id_for_task.clone(),
+                                                                            actor.name.clone(),
+                                                                            actor.role.as_str(),
+                                                                            format!(
+                                                                                "Autosaved {} #{}",
+                                                                                T::RESOURCE_LABEL,
+                                                                                id_for_task
+                                                                            ),
+                                                                            diffs,
+                                                                            saved.clone(),
+                                                                        ),
+                                                                    ),
+                                                                );
+                                                            });
+                                                        }
+                                                    }
+                                                    UndoCommand {
+                                                        label: format!(
+                                                            "Autosave {} #{}",
+                                                            T::RESOURCE_LABEL,
+                                                            id_for_task
+                                                        ),
+                                                        before_rows: vec![before],
+                                                        after_rows: vec![saved.clone()],
+                                                        affected_ids: vec![id_for_task.clone()],
+                                                    }
+                                                });
+                                                if let Some(cmd) = undo_cmd {
+                                                    settle_undo(
+                                                        expected_gen,
+                                                        my_seq,
+                                                        true,
+                                                        Some(cmd),
+                                                    );
+                                                }
+                                            } else {
+                                                if previous.is_some() {
+                                                    settle_undo(expected_gen, my_seq, false, None);
+                                                }
+                                                if same_epoch {
+                                                    // Same backing store accepted the write after
+                                                    // a cache invalidation — invalidate the
+                                                    // resource cache and refresh if still mounted.
+                                                    query_client
+                                                        .invalidate_resource(T::RESOURCE_NAME);
+                                                    if data_generation
+                                                        .try_get_untracked()
+                                                        .is_some()
+                                                    {
+                                                        refetch.dispatch(());
+                                                    }
+                                                }
+                                            }
+                                            if same_epoch {
+                                                clear_matching_drafts(
+                                                    &key,
+                                                    &[
+                                                        Some(&snapshot),
+                                                        Some(&saved),
+                                                        written_draft.as_ref(),
+                                                        restored_draft.as_ref(),
+                                                    ],
+                                                );
+                                                let _ = active_drawer_drafts.try_update_value(
+                                                    |slot| {
+                                                        if let Some(drafts) = slot.as_mut().filter(
+                                                            |drafts| {
+                                                                drafts.session_id == session_id
+                                                            },
+                                                        ) {
+                                                            if drafts.written == written_draft {
+                                                                drafts.written = None;
+                                                            }
+                                                            if drafts.restored == restored_draft {
+                                                                drafts.restored = None;
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                                if same_session {
+                                                    // Advance baseline to the submitted form snapshot
+                                                    // rather than `saved` so server-populated fields
+                                                    // cannot keep `is_dirty` stuck true. Clear
+                                                    // `in_flight_snapshot` afterwards so `active_dirty`
+                                                    // cannot briefly drop on `A -> B -> A`.
+                                                    form_for_task.mark_clean(snapshot);
+                                                    let _ = in_flight_snapshot.try_set(None);
+                                                    if is_dirty
+                                                        .try_get_untracked()
+                                                        .unwrap_or(false)
+                                                    {
+                                                        let _ = autosave_status
+                                                            .try_set(AutoSaveStatus::Dirty);
+                                                        let _ = schedule_tick.try_update(|tick| {
+                                                            *tick = tick.wrapping_add(1);
+                                                        });
+                                                    } else {
+                                                        let saved_at =
+                                                            admin_core::auth::timestamp_now();
+                                                        let _ = autosave_status.try_set(
+                                                            AutoSaveStatus::Saved { saved_at },
+                                                        );
+                                                    }
+                                                }
+                                            } else if same_session {
+                                                let _ = in_flight_snapshot.try_set(None);
+                                                let _ = autosave_status.try_set(
+                                                    AutoSaveStatus::Error(
+                                                        "Data source changed while saving — reopen this record from the updated list to check its state."
+                                                            .to_string(),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        Err(error) => {
+                                            if previous.is_some() {
+                                                settle_undo(
+                                                    expected_gen,
+                                                    my_seq,
+                                                    same_source,
+                                                    None,
+                                                );
+                                            }
+                                            let status = if error.is_unauthorized() {
+                                                AuditStatus::Denied
+                                            } else {
+                                                AuditStatus::RolledBack
+                                            };
+                                            audit.log(
+                                                &actor,
+                                                AuditAction::Update,
+                                                T::RESOURCE_NAME,
+                                                id_for_task.to_string(),
+                                                format!("Autosave failed: {error}"),
+                                                status,
+                                            );
+                                            if same_session {
+                                                let _ = in_flight_snapshot.try_set(None);
+                                                if is_dirty.try_get_untracked().unwrap_or(false) {
+                                                    let _ = autosave_status.try_set(
+                                                        AutoSaveStatus::Error(error.to_string()),
+                                                    );
+                                                } else {
+                                                    let _ =
+                                                        autosave_status.try_set(AutoSaveStatus::Idle);
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+
+                    let debounce_for_retry = debounce_gen.clone();
+                    let retry_autosave = Callback::new(move |_| {
+                        if any_prompt_open_untracked() {
+                            return;
+                        }
+                        debounce_for_retry.fetch_add(1, Ordering::SeqCst);
+                        let _ = run_autosave.try_run(());
+                    });
+
+                    let debounce_for_effect = debounce_gen.clone();
+                    let session_for_effect = session_for_sheet.get_value();
+                    let values_signal = form.values;
+                    let values_rev = Memo::new(move |prev: Option<&u64>| {
+                        values_signal.track();
+                        prev.map_or(0, |count| count.wrapping_add(1))
+                    });
+                    Effect::new(move |prev: Option<AutoSaveInputs>| {
+                        let inputs = AutoSaveInputs {
+                            values_rev: values_rev.get(),
+                            is_dirty: is_dirty.get(),
+                            can_edit: can_edit.get(),
+                            schedule_tick: schedule_tick.get(),
+                            prompt_open: any_prompt_open(),
+                        };
+                        let saving_now = auto_saving.try_get_untracked().unwrap_or(false);
+                        let restored_at = just_restored_at
+                            .try_update_value(Option::take)
+                            .flatten();
+
+                        let became_clean =
+                            prev.is_some_and(|prior| prior.is_dirty) && !inputs.is_dirty;
+                        if became_clean
+                            && autosave_config.mode != AutoSaveMode::Off
+                            && !saving_now
+                        {
+                            if let Some(last_written) = active_drawer_drafts
+                                .try_update_value(|slot| {
+                                    slot.as_mut()
+                                        .filter(|drafts| drafts.session_id == session_id)
+                                        .and_then(|drafts| drafts.written.take())
+                                })
+                                .flatten()
+                            {
+                                let _ = clear_form_draft_if_matches(
+                                    &draft_key.get_value(),
+                                    &last_written,
+                                );
+                            }
+                        }
+
+                        if inputs.is_dirty
+                            && pending_draft.try_with_untracked(Option::is_some) == Some(true)
+                        {
+                            let _ = pending_draft.try_set(None);
+                        }
+
+                        let only_prompt_toggled = inputs.only_prompt_toggled(prev);
+                        if !only_prompt_toggled {
+                            if let Some(next_status) = autosave_status
+                                .try_with_untracked(|current| {
+                                    next_status_on_change(
+                                        current,
+                                        autosave_config.mode,
+                                        inputs.is_dirty,
+                                        saving_now,
+                                        restored_at.as_deref(),
+                                    )
+                                })
+                                .flatten()
+                            {
+                                let _ = autosave_status.try_set(next_status);
+                            }
+                        }
+
+                        let token = debounce_for_effect
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
+                        let skip_restored_draft =
+                            restored_at.is_some() && autosave_config.mode == AutoSaveMode::Draft;
+                        let prev_needs = needs_autosave.try_get_value().unwrap_or(false);
+                        let next_needs = next_needs_autosave(
+                            prev_needs,
+                            autosave_config.mode,
+                            inputs,
+                            only_prompt_toggled,
+                            saving_now,
+                            skip_restored_draft,
+                        );
+                        let _ = needs_autosave.try_set_value(next_needs);
+                        if inputs.prompt_open || !inputs.can_edit || saving_now || !next_needs {
+                            return inputs;
+                        }
+
+                        let delay_ms = autosave_config.effective_debounce_ms();
+                        let debounce_counter = debounce_for_effect.clone();
+                        let active_session = session_for_effect.clone();
+                        leptos::task::spawn_local(async move {
+                            TimeoutFuture::new(delay_ms).await;
+                            if debounce_counter.load(Ordering::SeqCst) == token
+                                && active_session.load(Ordering::SeqCst) == session_id
+                            {
+                                let _ = run_autosave.try_run(());
+                            }
+                        });
+                        inputs
+                    });
+
+                    let form_for_restore = form.clone();
 
                     view! {
                         <div class="space-y-5">
-                            <div class="flex items-center justify-between">
-                                <div class="flex items-center gap-2">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex flex-wrap items-center gap-2">
                                     <Badge variant=BadgeVariant::Info>
                                         {format!("{} #{}", T::RESOURCE_LABEL, record_id)}
                                     </Badge>
-                                    {move || {
-                                        if is_dirty.get() {
-                                            view! { <Badge variant=BadgeVariant::Warning>"Unsaved"</Badge> }
-                                                .into_any()
-                                        } else {
-                                            view! { <span class="hidden" /> }.into_any()
-                                        }
-                                    }}
+                                    <AutoSaveIndicator
+                                        status=Signal::derive(move || autosave_status.get())
+                                        on_retry=retry_autosave
+                                    />
                                 </div>
                                 <div class="flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
                                     {["Fields", "History"]
@@ -2089,6 +3290,124 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             </div>
 
                             {move || {
+                                let form_for_restore = form_for_restore.clone();
+                                pending_draft.get().map(|envelope| {
+                                    let saved_at = envelope.saved_at.trim().to_string();
+                                    let message = if saved_at.is_empty() {
+                                        "Unsaved draft found. Restore it or discard to keep the current record."
+                                            .to_string()
+                                    } else {
+                                        format!(
+                                            "Unsaved draft found (saved at {saved_at}). Restore it or discard to keep the current record."
+                                        )
+                                    };
+                                    let restored_value = StoredValue::new(envelope.value);
+                                    let restored_at = StoredValue::new(envelope.saved_at);
+                                    view! {
+                                        <div
+                                            role="region"
+                                            aria-label="Recovered draft"
+                                            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2.5 text-xs text-sky-900 dark:text-sky-200"
+                                        >
+                                            <span class="min-w-0 flex-1">{message}</span>
+                                            <div class="flex items-center gap-1.5">
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    size=ButtonSize::Sm
+                                                    on_click=Callback::new(move |_| {
+                                                        let key = draft_key.get_value();
+                                                        let displayed = restored_value.get_value();
+                                                        if clear_form_draft_if_matches(
+                                                            &key, &displayed,
+                                                        ) {
+                                                            pending_draft.set(None);
+                                                            return;
+                                                        }
+                                                        match load_form_draft::<T>(&key) {
+                                                            Some(DecodedDraft::Loaded(
+                                                                replacement,
+                                                            )) => {
+                                                                if replacement.value == displayed {
+                                                                    toaster.warning(
+                                                                        "Could not discard draft",
+                                                                        "Browser storage could not be cleared.",
+                                                                    );
+                                                                } else {
+                                                                    pending_draft
+                                                                        .set(Some(replacement));
+                                                                    toaster.info(
+                                                                        "Newer draft detected",
+                                                                        "A newer draft was saved in another tab — review before discarding.",
+                                                                    );
+                                                                }
+                                                            }
+                                                            Some(
+                                                                DecodedDraft::UnsupportedVersion(
+                                                                    version,
+                                                                ),
+                                                            ) => {
+                                                                pending_draft.set(None);
+                                                                if !warned_unsupported_draft
+                                                                    .try_get_value()
+                                                                    .unwrap_or(true)
+                                                                {
+                                                                    let _ = warned_unsupported_draft
+                                                                        .try_set_value(true);
+                                                                    toaster.warning(
+                                                                        "Draft skipped",
+                                                                        format!(
+                                                                            "A stored draft uses unsupported schema v{version} and was left intact. New edits will not be saved as a local draft — save manually."
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            Some(DecodedDraft::Invalid) => {
+                                                                clear_form_draft(&key);
+                                                                pending_draft.set(None);
+                                                            }
+                                                            None => {
+                                                                pending_draft.set(None);
+                                                            }
+                                                        }
+                                                    })
+                                                >
+                                                    "Discard"
+                                                </Button>
+                                                <Button
+                                                    variant=ButtonVariant::Outline
+                                                    size=ButtonSize::Sm
+                                                    on_click=Callback::new(move |_| {
+                                                        let value = restored_value.get_value();
+                                                        pending_draft.set(None);
+                                                        drawer_tab.set(0);
+                                                        let _ = active_drawer_drafts
+                                                            .try_update_value(|slot| {
+                                                                if let Some(drafts) = slot
+                                                                    .as_mut()
+                                                                    .filter(|drafts| {
+                                                                        drafts.session_id
+                                                                            == session_id
+                                                                    })
+                                                                {
+                                                                    drafts.restored =
+                                                                        Some(value.clone());
+                                                                }
+                                                            });
+                                                        just_restored_at.set_value(Some(
+                                                            restored_at.get_value(),
+                                                        ));
+                                                        form_for_restore.replace_values(value);
+                                                    })
+                                                >
+                                                    "Restore"
+                                                </Button>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }}
+
+                            {move || {
                                 if drawer_tab.get() == 0 {
                                     let form = form.clone();
                                     let submit = submit;
@@ -2099,6 +3418,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                             class="space-y-4"
                                             on:submit=move |event| {
                                                 event.prevent_default();
+                                                if is_submitting.get_untracked()
+                                                    || auto_saving.get_untracked()
+                                                {
+                                                    return;
+                                                }
                                                 submit.run(on_valid);
                                             }
                                         >
@@ -2129,10 +3453,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                 <Button
                                                     variant=ButtonVariant::Primary
                                                     size=ButtonSize::Sm
-                                                    disabled=bool_signal(move || is_submitting.get())
+                                                    kind="submit"
+                                                    disabled=bool_signal(move || {
+                                                        is_submitting.get() || auto_saving.get()
+                                                    })
                                                 >
                                                     {move || {
-                                                        if is_submitting.get() {
+                                                        if is_submitting.get() || auto_saving.get() {
                                                             "Saving…"
                                                         } else {
                                                             "Save changes"
@@ -2149,7 +3476,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                         revisions
                                             .get()
                                             .into_iter()
-                                            .filter(|revision| revision.record_id == target)
+                                            .filter_map(|(rev_epoch, revision)| {
+                                                (rev_epoch == open_gen.source_epoch
+                                                    && revision.record_id == target)
+                                                    .then_some(revision)
+                                            })
                                             .collect::<Vec<_>>()
                                     });
 
@@ -2158,7 +3489,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                             {admin_ui::revision_timeline::<T>(
                                                 history,
                                                 Callback::new(move |revision: RecordRevision<T>| {
-                                                    on_valid.run(revision.snapshot_after);
+                                                    restore_revision
+                                                        .run((revision.snapshot_after, open_gen));
                                                 }),
                                             )}
                                         </div>
@@ -2171,6 +3503,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 })}
             </Sheet>
 
+            <UnsavedChangesDialog
+                guard=drawer_guard
+                description="You have unsaved edits in this form. Discard them and continue?"
+                confirm_label="Discard changes"
+                cancel_label="Keep editing"
+            />
+
             <div class="pt-2 text-center font-mono text-[10px] text-zinc-400">
                 "Double-click a cell to edit • ⌘K commands • ⌘Z undo • ⌘⇧Z redo"
             </div>
@@ -2180,7 +3519,318 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_start_calendar_drag, ListGeneration, PendingUndoQueue, ViewMode};
+    use super::{
+        can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
+        next_status_on_change, resolve_restore_generation, AutoSaveInputs, InFlightEdits,
+        ListGeneration, LoadedDraftAction, PendingDrawerAction, PendingUndoQueue, ViewMode,
+    };
+    use admin_forms::{AutoSaveMode, AutoSaveStatus};
+
+    #[test]
+    fn autosave_status_transitions_preserve_saved_and_in_flight_states() {
+        let saved = AutoSaveStatus::Saved {
+            saved_at: "12:00:00 UTC".into(),
+        };
+        let draft = AutoSaveStatus::SavedDraft {
+            saved_at: "11:59:00 UTC".into(),
+        };
+
+        // Clean forms keep Idle / Saved / active Saving, and clear transient flags.
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Idle,
+                AutoSaveMode::Draft,
+                false,
+                false,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            next_status_on_change(&saved, AutoSaveMode::AutoCommit, false, false, None),
+            None
+        );
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Saving,
+                AutoSaveMode::AutoCommit,
+                false,
+                true,
+                None,
+            ),
+            None
+        );
+        for transient in [
+            AutoSaveStatus::Dirty,
+            AutoSaveStatus::Invalid,
+            AutoSaveStatus::StorageUnavailable,
+            AutoSaveStatus::Error("boom".into()),
+            draft.clone(),
+        ] {
+            assert_eq!(
+                next_status_on_change(&transient, AutoSaveMode::Draft, false, false, None),
+                Some(AutoSaveStatus::Idle)
+            );
+        }
+
+        // Dirty while auto-saving leaves `Saving` visible until settled.
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Saving,
+                AutoSaveMode::AutoCommit,
+                true,
+                true,
+                None,
+            ),
+            None
+        );
+
+        // Restoring a draft preserves `SavedDraft` in Draft mode, but marks Dirty in AutoCommit/Off.
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Idle,
+                AutoSaveMode::Draft,
+                true,
+                false,
+                Some("11:59:00 UTC"),
+            ),
+            Some(draft.clone())
+        );
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Idle,
+                AutoSaveMode::AutoCommit,
+                true,
+                false,
+                Some("11:59:00 UTC"),
+            ),
+            Some(AutoSaveStatus::Dirty)
+        );
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Idle,
+                AutoSaveMode::Off,
+                true,
+                false,
+                Some("11:59:00 UTC"),
+            ),
+            Some(AutoSaveStatus::Dirty)
+        );
+
+        // Subsequent edits move SavedDraft/Error/Idle back to Dirty; already-Dirty is a no-op.
+        assert_eq!(
+            next_status_on_change(&draft, AutoSaveMode::Draft, true, false, None),
+            Some(AutoSaveStatus::Dirty)
+        );
+        assert_eq!(
+            next_status_on_change(
+                &AutoSaveStatus::Dirty,
+                AutoSaveMode::Draft,
+                true,
+                false,
+                None,
+            ),
+            None
+        );
+
+        assert_eq!(
+            classify_loaded_draft(&"draft", &"current", false),
+            LoadedDraftAction::Offer
+        );
+        assert_eq!(
+            classify_loaded_draft(&"draft", &"current", true),
+            LoadedDraftAction::Offer
+        );
+        assert_eq!(
+            classify_loaded_draft(&"same", &"same", false),
+            LoadedDraftAction::ClearMatching
+        );
+        assert_eq!(
+            classify_loaded_draft(&"same", &"same", true),
+            LoadedDraftAction::KeepHidden
+        );
+    }
+
+    #[test]
+    fn dirty_guard_detects_revert_while_autocommit_is_in_flight() {
+        // Baseline A, edited to B (in flight), reverted back to A: `is_dirty`
+        // is false relative to baseline A, yet values diverge from B.
+        assert!(is_dirty_or_diverged(false, &"A", Some(&"B")));
+        // Still equal to the in-flight snapshot and not dirty.
+        assert!(!is_dirty_or_diverged(false, &"B", Some(&"B")));
+        // Dirty relative to baseline even if snapshot matches or is absent.
+        assert!(is_dirty_or_diverged(true, &"B", Some(&"B")));
+        assert!(is_dirty_or_diverged(true, &"B", None));
+        assert!(!is_dirty_or_diverged(false, &"A", None));
+    }
+
+    #[test]
+    fn autosave_prompt_toggle_pauses_without_spurious_resave() {
+        let base = AutoSaveInputs {
+            values_rev: 1,
+            is_dirty: true,
+            can_edit: true,
+            schedule_tick: 0,
+            prompt_open: false,
+        };
+        let opened = AutoSaveInputs {
+            prompt_open: true,
+            ..base
+        };
+        let edited_while_open = AutoSaveInputs {
+            values_rev: 2,
+            ..opened
+        };
+        assert!(opened.only_prompt_toggled(Some(base)));
+        assert!(!opened.only_prompt_toggled(None));
+        assert!(!edited_while_open.only_prompt_toggled(Some(opened)));
+
+        // Unsaved pending edit stays queued across prompt open -> cancel.
+        assert!(next_needs_autosave(
+            false,
+            AutoSaveMode::AutoCommit,
+            base,
+            false,
+            false,
+            false
+        ));
+        assert!(next_needs_autosave(
+            true,
+            AutoSaveMode::AutoCommit,
+            opened,
+            true,
+            false,
+            false
+        ));
+        assert!(next_needs_autosave(
+            true,
+            AutoSaveMode::AutoCommit,
+            base,
+            true,
+            false,
+            false
+        ));
+        // Already-saved draft (prev_needs = false) stays false when prompt closes.
+        assert!(!next_needs_autosave(
+            false,
+            AutoSaveMode::Draft,
+            base,
+            true,
+            false,
+            false
+        ));
+        // Clean, Off mode, or restored draft resets needs_autosave.
+        let clean = AutoSaveInputs {
+            is_dirty: false,
+            ..base
+        };
+        assert!(!next_needs_autosave(
+            true,
+            AutoSaveMode::Draft,
+            clean,
+            false,
+            false,
+            false
+        ));
+        assert!(!next_needs_autosave(
+            true,
+            AutoSaveMode::Off,
+            base,
+            false,
+            false,
+            false
+        ));
+        assert!(!next_needs_autosave(
+            true,
+            AutoSaveMode::Draft,
+            base,
+            false,
+            false,
+            true
+        ));
+        // While saving, keep previous flag untouched until settlement bumps schedule_tick.
+        assert!(!next_needs_autosave(
+            false,
+            AutoSaveMode::AutoCommit,
+            base,
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn pending_drawer_action_exposes_captured_generation() {
+        let generation = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+        assert_eq!(PendingDrawerAction::<i32>::Close.source_generation(), None);
+        assert_eq!(
+            PendingDrawerAction::<i32>::Open {
+                record_id: admin_core::RecordId::Number(1),
+                generation,
+            }
+            .source_generation(),
+            Some(generation)
+        );
+        assert_eq!(
+            PendingDrawerAction::Restore {
+                snapshot: 2,
+                generation,
+            }
+            .source_generation(),
+            Some(generation)
+        );
+    }
+
+    #[test]
+    fn restore_generation_allows_same_epoch_refresh_and_rejects_epoch_switch() {
+        let refreshed = ListGeneration {
+            source_epoch: 1,
+            revision: 9,
+        };
+        assert_eq!(resolve_restore_generation(1, refreshed), Some(refreshed));
+        let switched = ListGeneration {
+            source_epoch: 2,
+            revision: 1,
+        };
+        assert_eq!(resolve_restore_generation(1, switched), None);
+    }
+
+    #[test]
+    fn bulk_in_flight_reservation_is_atomic_per_epoch_and_releases_cleanly() {
+        use admin_core::RecordId;
+
+        let mut in_flight = InFlightEdits::default();
+        let batch_a = [
+            RecordId::Number(1),
+            RecordId::Number(2),
+            RecordId::Number(1),
+        ];
+        let batch_overlap = [RecordId::Number(2), RecordId::String("three".into())];
+
+        let keys_a = in_flight
+            .try_reserve_all(&batch_a, 0)
+            .expect("empty set should accept reservation");
+        assert_eq!(keys_a.len(), 2);
+
+        // Overlapping batch in same epoch fails without partially inserting "three".
+        assert!(in_flight.try_reserve_all(&batch_overlap, 0).is_none());
+        assert!(!in_flight.contains(&RecordId::String("three".into()), 0));
+
+        // Different epoch is independent.
+        let keys_other_epoch = in_flight
+            .try_reserve_all(&batch_overlap, 1)
+            .expect("different epoch should not collide");
+        assert_eq!(keys_other_epoch.len(), 2);
+
+        // Releasing epoch-0 batch frees #1 and #2, prunes epoch 0, and keeps epoch 1 intact.
+        in_flight.release_all(&keys_a, 0);
+        assert!(!in_flight.by_epoch.contains_key(&0));
+        assert!(in_flight.contains(&RecordId::Number(2), 1));
+        assert!(in_flight.try_reserve_all(&batch_overlap, 0).is_some());
+    }
 
     #[test]
     fn view_mode_round_trips_storage_keys_and_falls_back_when_unsupported() {
