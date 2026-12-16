@@ -10,6 +10,7 @@ pub mod use_list;
 
 pub use admin_macros::AdminResource;
 pub use auth_context::*;
+pub use calendar_view::*;
 pub use keyboard::*;
 pub use realtime::*;
 pub use resource_page::*;

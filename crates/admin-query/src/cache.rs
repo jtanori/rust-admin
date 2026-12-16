@@ -214,6 +214,66 @@ impl QueryClient {
         }
     }
 
+    /// Restores a single cached row from `expected` back to `before` across
+    /// cached pages of `resource` in `expected_source_epoch`, and bumps the
+    /// rollback gauge when at least one page is updated.
+    ///
+    /// Returns `true` if any cached row was restored. Calls targeting an older
+    /// [`Self::invalidation_revision`] or another source epoch are ignored, and
+    /// rows that no longer equal `expected` are left untouched so concurrent
+    /// sibling rollbacks or newer writes to the same row are never overwritten.
+    pub fn rollback_row<T: AdminResource + PartialEq + Serialize + DeserializeOwned>(
+        &self,
+        resource: &str,
+        before: &T,
+        expected: &T,
+        expected_revision: u64,
+        expected_source_epoch: u64,
+    ) -> bool {
+        let target_id = before.record_id();
+        if target_id != expected.record_id() {
+            return false;
+        }
+        if self.invalidation_revision.try_get_untracked() != Some(expected_revision) {
+            return false;
+        }
+
+        let mut entries = lock(&self.entries);
+        let mut restored_any = false;
+
+        for (key, stored) in entries.iter_mut() {
+            if key.resource != resource || stored.source_epoch != expected_source_epoch {
+                continue;
+            }
+            let entry = &mut stored.entry;
+
+            let Ok(mut rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
+                continue;
+            };
+
+            let mut changed = false;
+            for row in rows.iter_mut() {
+                if row.record_id() == target_id && row == expected {
+                    *row = before.clone();
+                    changed = true;
+                }
+            }
+
+            if changed {
+                if let Ok(payload) = serde_json::to_value(&rows) {
+                    entry.payload = payload;
+                    restored_any = true;
+                }
+            }
+        }
+
+        drop(entries);
+        if restored_any {
+            let _ = self.set_rollbacks.try_update(|count| *count += 1);
+        }
+        restored_any
+    }
+
     /// Applies an in-place mutation to every cached page of a resource.
     pub fn optimistic_update<T: AdminResource + Serialize + DeserializeOwned>(
         &self,
@@ -546,5 +606,119 @@ mod tests {
             client.invalidation_revision.get_untracked(),
             before.wrapping_add(1)
         );
+    }
+
+    #[test]
+    fn rollback_row_preserves_sibling_rollback_and_committed_edits() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let key_main = QueryKey::new("items", &GetListParams::default());
+        let mut alt_params = GetListParams::default();
+        alt_params.filter.search = Some("a".into());
+        let key_alt = QueryKey::new("items", &alt_params);
+
+        let a_before = Item {
+            id: 1,
+            name: "a0".into(),
+        };
+        let b_before = Item {
+            id: 2,
+            name: "b0".into(),
+        };
+        let c_before = Item {
+            id: 3,
+            name: "c0".into(),
+        };
+        client.set_cached_list(
+            key_main.clone(),
+            &[a_before.clone(), b_before.clone(), c_before.clone()],
+            3,
+        );
+        client.set_cached_list(key_alt.clone(), std::slice::from_ref(&a_before), 1);
+
+        let a_after = Item {
+            id: 1,
+            name: "a1".into(),
+        };
+        let b_after = Item {
+            id: 2,
+            name: "b1".into(),
+        };
+        let c_after = Item {
+            id: 3,
+            name: "c1".into(),
+        };
+        let _ = client.optimistic_update("items", &a_after);
+        let _ = client.optimistic_update("items", &b_after);
+        let _ = client.optimistic_update("items", &c_after);
+
+        // A fails first, then B fails second while C stays committed.
+        // Rolling back B must not reintroduce rejected A (and multi-page
+        // restoration counts as a single rollback).
+        assert!(client.rollback_row("items", &a_before, &a_after, 0, 0));
+        assert_eq!(client.rollbacks.get_untracked(), 1);
+        assert!(client.rollback_row("items", &b_before, &b_after, 0, 0));
+        assert_eq!(client.rollbacks.get_untracked(), 2);
+
+        let main = client.get_cached_list::<Item>(&key_main).unwrap();
+        assert_eq!(main.data, vec![a_before.clone(), b_before, c_after]);
+        let alt = client.get_cached_list::<Item>(&key_alt).unwrap();
+        assert_eq!(alt.data, vec![a_before]);
+    }
+
+    #[test]
+    fn rollback_row_ignores_stale_revision_epoch_and_diverged_row() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let key = QueryKey::new("items", &GetListParams::default());
+        let before = Item {
+            id: 1,
+            name: "v0".into(),
+        };
+        let expected = Item {
+            id: 1,
+            name: "v1".into(),
+        };
+        let newer = Item {
+            id: 1,
+            name: "v2".into(),
+        };
+        let other = Item {
+            id: 2,
+            name: "v1".into(),
+        };
+
+        client.set_cached_list_in_epoch(key.clone(), std::slice::from_ref(&expected), 1, 2);
+
+        // Mismatched ids, wrong revision, or wrong source epoch are ignored.
+        assert!(!client.rollback_row("items", &before, &other, 0, 2));
+        assert!(!client.rollback_row("items", &before, &expected, 1, 2));
+        assert!(!client.rollback_row("items", &before, &expected, 0, 1));
+        assert_eq!(client.rollbacks.get_untracked(), 0);
+
+        // A newer value in the cache is not overwritten with the stale row.
+        client.set_cached_list_in_epoch(key.clone(), std::slice::from_ref(&newer), 1, 2);
+        assert!(!client.rollback_row("items", &before, &expected, 0, 2));
+        assert_eq!(
+            client
+                .get_cached_list_in_epoch::<Item>(&key, 2)
+                .unwrap()
+                .data,
+            vec![newer]
+        );
+        assert_eq!(client.rollbacks.get_untracked(), 0);
+
+        // After invalidate_all, a rollback targeting revision 0 is ignored.
+        client.invalidate_all();
+        client.set_cached_list_in_epoch(key.clone(), std::slice::from_ref(&expected), 1, 2);
+        assert!(!client.rollback_row("items", &before, &expected, 0, 2));
+        assert_eq!(
+            client
+                .get_cached_list_in_epoch::<Item>(&key, 2)
+                .unwrap()
+                .data,
+            vec![expected]
+        );
+        assert_eq!(client.rollbacks.get_untracked(), 0);
     }
 }

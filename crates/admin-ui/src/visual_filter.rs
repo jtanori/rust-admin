@@ -56,9 +56,19 @@ pub fn VisualFilterBuilder(
 
     view! {
         <div class="flex flex-wrap items-center gap-1.5">
-            <div class="relative">
+            <div
+                class="relative"
+                on:keydown=move |event| {
+                    if event.key() == "Escape" && open.get_untracked() {
+                        event.prevent_default();
+                        set_open.set(false);
+                    }
+                }
+            >
                 <button
                     type="button"
+                    aria-expanded=move || if open.get() { "true" } else { "false" }
+                    aria-haspopup="true"
                     class="cursor-pointer rounded-md border border-zinc-200 px-2 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100"
                     on:click=move |_| set_open.update(|open| *open = !*open)
                 >
@@ -75,6 +85,7 @@ pub fn VisualFilterBuilder(
                     }
                 >
                     <select
+                        aria-label="Filter field"
                         class="w-full rounded border border-zinc-200 bg-white px-1.5 py-1 dark:border-zinc-700 dark:bg-zinc-900"
                         prop:value=move || field.get()
                         on:change=move |event| field.set(event_target_value(&event))
@@ -123,6 +134,7 @@ pub fn VisualFilterBuilder(
 
                     <input
                         type="text"
+                        aria-label="Filter value"
                         class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
                         placeholder="Value"
                         prop:value=move || value.get()
@@ -167,6 +179,7 @@ pub fn VisualFilterBuilder(
                             op_symbol(&predicate.op),
                             predicate.value
                         );
+                        let remove_label = format!("Remove filter {label}");
                         view! {
                             <span class="inline-flex items-center gap-1 rounded-full border border-indigo-500/20 bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-700 dark:text-indigo-300">
                                 <span class="font-mono">{label}</span>
@@ -174,6 +187,7 @@ pub fn VisualFilterBuilder(
                                     type="button"
                                     class="cursor-pointer text-indigo-500 hover:text-rose-500"
                                     title="Remove this filter"
+                                    aria-label=remove_label
                                     on:click=move |_| {
                                         query.update(|current| *current = remove_predicate_at(current, index));
                                     }

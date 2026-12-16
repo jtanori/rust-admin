@@ -1,9 +1,11 @@
 //! The turnkey `<ResourcePage<T> />` view.
 //!
-//! One call gives you: live search with a structured DSL, saved views, a 100k
-//! row virtual grid, inline-editable cells, a Kanban board, a hierarchical tree
-//! view, bulk actions, streaming CSV/JSON export, an optimistic slide-over
-//! editor with revision history, and audit logging.
+//! One call gives you: live search with a structured DSL, a visual filter
+//! builder, saved views, a 100k row virtual grid, inline-editable cells, a
+//! Kanban board, a hierarchical tree view, a month calendar view with
+//! drag-and-drop rescheduling (when `#[admin(calendar = "...")]` is set), bulk
+//! actions, streaming CSV/JSON export, an optimistic slide-over editor with
+//! revision history, and audit logging.
 
 use admin_core::aggregation::AggregationKind;
 use admin_core::config::GridDensity;
@@ -20,13 +22,16 @@ use admin_ui::{
     trigger_browser_export, AccessDeniedState, Badge, BadgeVariant, BulkActionToolbar, Button,
     ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
     FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, SavedViewsBar, Sheet,
-    ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
+    ToastController, ToastVariant, TopLoadingBar, UnauthorizedState, VisualFilterBuilder,
 };
 use leptos::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::auth_context::{AuditController, AuthController};
+use crate::calendar_view::calendar_view;
 use crate::undo_stack::{UndoCommand, UndoRedoController};
 use crate::use_list::{use_list, ListGeneration};
 
@@ -35,28 +40,52 @@ pub trait AdminResourceView: AdminResource + PartialEq + Serialize + Deserialize
     fn render_form(form: FormContext<Self>) -> AnyView;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewMode {
     Grid,
     Kanban,
     Tree,
+    Calendar,
 }
 
 impl ViewMode {
-    fn storage_key(&self) -> &'static str {
+    fn storage_key(self) -> &'static str {
         match self {
             ViewMode::Grid => "grid",
             ViewMode::Kanban => "kanban",
             ViewMode::Tree => "tree",
+            ViewMode::Calendar => "calendar",
         }
     }
 
-    fn label(&self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             ViewMode::Grid => "Grid",
             ViewMode::Kanban => "Kanban",
             ViewMode::Tree => "Tree",
+            ViewMode::Calendar => "Calendar",
         }
+    }
+
+    fn from_storage(key: &str, has_kanban: bool, has_calendar: bool) -> Self {
+        match key {
+            "kanban" if has_kanban => ViewMode::Kanban,
+            "tree" => ViewMode::Tree,
+            "calendar" if has_calendar => ViewMode::Calendar,
+            _ => ViewMode::Grid,
+        }
+    }
+
+    fn available(has_kanban: bool, has_calendar: bool) -> Vec<Self> {
+        let mut modes = vec![ViewMode::Grid];
+        if has_kanban {
+            modes.push(ViewMode::Kanban);
+        }
+        modes.push(ViewMode::Tree);
+        if has_calendar {
+            modes.push(ViewMode::Calendar);
+        }
+        modes
     }
 }
 
@@ -74,6 +103,111 @@ fn bool_signal(f: impl Fn() -> bool + Send + Sync + 'static) -> Signal<bool> {
     Signal::derive(f)
 }
 
+/// Gates calendar drag-and-drop on edit permission and the latest known
+/// invalidation revision.
+///
+/// Unhooked `source_epoch` drift (where a provider advances its epoch without
+/// triggering `QueryClient::invalidate_all`) is intentionally left to
+/// `on_reschedule` so a drop attempt triggers `invalidate_all()` recovery
+/// instead of deadlocking the calendar until a manual refetch.
+fn can_start_calendar_drag(
+    can_edit: bool,
+    loaded: Option<ListGeneration>,
+    invalidation_revision: u64,
+) -> bool {
+    can_edit && loaded.is_some_and(|gen| gen.revision == invalidation_revision)
+}
+
+/// Buffers accepted undo commands until all earlier in-flight mutations in the
+/// same [`ListGeneration`] have settled, so `UndoRedoController` receives
+/// commands in user-action initiation order while omitting failed or stale
+/// edits.
+#[derive(Debug)]
+struct PendingUndoQueue<C> {
+    generation: Option<ListGeneration>,
+    /// Reserved slots keyed by monotonic initiation sequence (`None` while in
+    /// flight, `Some(command)` once accepted and waiting for earlier slots).
+    slots: BTreeMap<u64, Option<C>>,
+}
+
+impl<C> PendingUndoQueue<C> {
+    fn new() -> Self {
+        Self {
+            generation: None,
+            slots: BTreeMap::new(),
+        }
+    }
+
+    fn generation(&self) -> Option<ListGeneration> {
+        self.generation
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    fn reserve(&mut self, generation: ListGeneration, seq: u64) {
+        if self.generation != Some(generation) {
+            self.slots.clear();
+            self.generation = Some(generation);
+        }
+        self.slots.insert(seq, None);
+    }
+
+    fn complete(&mut self, generation: ListGeneration, seq: u64, command: C) -> Vec<C> {
+        if self.generation != Some(generation) {
+            return Vec::new();
+        }
+        let Some(slot) = self.slots.get_mut(&seq) else {
+            return Vec::new();
+        };
+        *slot = Some(command);
+        self.drain_ready()
+    }
+
+    fn cancel(&mut self, generation: ListGeneration, seq: u64) -> Vec<C> {
+        if self.generation != Some(generation) {
+            return Vec::new();
+        }
+        if self.slots.remove(&seq).is_none() {
+            return Vec::new();
+        }
+        self.drain_ready()
+    }
+
+    /// Drops buffered slots only if the queue is still on `generation`,
+    /// returning `true` when it matched so stale completions from an older
+    /// source never clear a newer generation's queue.
+    fn clear_if_generation(&mut self, generation: ListGeneration) -> bool {
+        if self.generation == Some(generation) {
+            self.slots.clear();
+            self.generation = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.generation = None;
+    }
+
+    fn drain_ready(&mut self) -> Vec<C> {
+        let mut ready = Vec::new();
+        while self
+            .slots
+            .first_key_value()
+            .is_some_and(|(_, entry)| entry.is_some())
+        {
+            if let Some((_, Some(command))) = self.slots.pop_first() {
+                ready.push(command);
+            }
+        }
+        ready
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let controller = use_list::<T>(T::RESOURCE_NAME, 100_000);
@@ -82,6 +216,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let total = controller.total;
     let sort = controller.sort;
     let set_sort = controller.set_sort;
+    let search = controller.search;
     let set_search = controller.set_search;
     let is_revalidating = controller.is_revalidating;
     let loading = controller.loading;
@@ -122,11 +257,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let pending_delete = RwSignal::new(Option::<(ListGeneration, Vec<RecordId>)>::None);
     let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
-    let initial_view = match preferences.get_value().view_for(T::RESOURCE_NAME) {
-        "kanban" => ViewMode::Kanban,
-        "tree" => ViewMode::Tree,
-        _ => ViewMode::Grid,
-    };
+    let select_fields = T::editable_select_fields();
+    let kanban_fields = select_fields.clone();
+    let has_kanban = !select_fields.is_empty();
+    let calendar_field = T::calendar_field();
+    let has_calendar = calendar_field.is_some();
+
+    let initial_view = ViewMode::from_storage(
+        preferences.get_value().view_for(T::RESOURCE_NAME),
+        has_kanban,
+        has_calendar,
+    );
     let view_mode = RwSignal::new(initial_view);
 
     // Persist every presentation change so a reload restores it.
@@ -155,17 +296,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             format!("Stored saved views use unsupported schema v{version}; using defaults."),
         );
     }
-    let (query_text, set_query_text) = signal(String::new());
+    let query_text = RwSignal::new(String::new());
+    let set_query_text = query_text.write_only();
     let (views, set_views) = signal(initial_views);
 
-    let select_fields = T::editable_select_fields();
-    let kanban_fields = select_fields.clone();
-    let has_kanban = !select_fields.is_empty();
-
-    // Push the free-text portion of the DSL to the data provider.
+    // Push the free-text portion of the DSL to the data provider only when it
+    // changes, so toggling structured filter chips does not trigger a refetch.
     Effect::new(move |_| {
         let parsed = ParsedSmartQuery::parse(&query_text.get());
-        set_search.set(parsed.free_text_terms.join(" "));
+        let next_search = parsed.free_text_terms.join(" ");
+        if search.get_untracked() != next_search {
+            set_search.set(next_search);
+        }
     });
 
     let filtered = Signal::derive(move || {
@@ -219,28 +361,95 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let role = Signal::derive(move || auth.role.get());
 
     // ---- Global undo / redo registration --------------------------------
+    let in_flight_edits = StoredValue::new(HashSet::<(RecordId, u64, u64)>::new());
+    let mutation_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
+    let next_mutation_seq = move || {
+        mutation_seq.with_value(|counter| counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1))
+    };
+
     let undo_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let pending_undo = StoredValue::new(PendingUndoQueue::<UndoCommand<T>>::new());
+    let has_pending_undo = RwSignal::new(false);
     let current_source_generation = move || ListGeneration {
         source_epoch: provider.with_value(|client| client.source_epoch()),
         revision: invalidation_revision.get_untracked(),
     };
-    let push_undo = move |command: UndoCommand<T>| {
-        let current = current_source_generation();
+    let clear_undo_history = move || {
+        undo.with_value(UndoRedoController::clear);
+        undo_generation.set(None);
+        pending_undo.update_value(PendingUndoQueue::clear);
+        has_pending_undo.set(false);
+    };
+    let reserve_undo = move |expected_gen: ListGeneration, seq: u64| {
         let controller = undo.get_value();
-        if undo_generation.get_untracked() != Some(current) {
+        if undo_generation.get_untracked() != Some(expected_gen) {
             controller.clear();
-            undo_generation.set(Some(current));
+            undo_generation.set(Some(expected_gen));
         }
-        controller.push(command);
+        pending_undo.update_value(|queue| queue.reserve(expected_gen, seq));
+        has_pending_undo.set(true);
+    };
+    let settle_undo = move |expected_gen: ListGeneration,
+                            seq: u64,
+                            same_source: bool,
+                            command: Option<UndoCommand<T>>| {
+        if !same_source {
+            let cleared = pending_undo
+                .try_update_value(|queue| queue.clear_if_generation(expected_gen))
+                .unwrap_or(false);
+            if cleared {
+                if undo_generation.try_get_untracked() == Some(Some(expected_gen)) {
+                    if let Some(controller) = undo.try_get_value() {
+                        controller.clear();
+                    }
+                    let _ = undo_generation.try_set(None);
+                }
+                let _ = has_pending_undo.try_set(false);
+            }
+            return;
+        }
+        let Some((ready, still_pending)) = pending_undo.try_update_value(|queue| {
+            let ready = match command {
+                Some(cmd) => queue.complete(expected_gen, seq, cmd),
+                None => queue.cancel(expected_gen, seq),
+            };
+            (ready, queue.has_pending())
+        }) else {
+            return;
+        };
+        if !ready.is_empty() {
+            if let (Some(controller), Some(recorded_gen)) =
+                (undo.try_get_value(), undo_generation.try_get_untracked())
+            {
+                if recorded_gen == Some(expected_gen) {
+                    for cmd in ready {
+                        controller.push(cmd);
+                    }
+                }
+            }
+        }
+        let _ = has_pending_undo.try_set(still_pending);
     };
     let run_undo = move |redo: bool| -> Option<String> {
         let current = current_source_generation();
-        let controller = undo.get_value();
-        if undo_generation.get_untracked() != Some(current) {
-            controller.clear();
-            undo_generation.set(None);
+        let stale_queue =
+            pending_undo.with_value(|queue| queue.generation().is_some_and(|gen| gen != current));
+        if stale_queue || undo_generation.get_untracked() != Some(current) {
+            clear_undo_history();
             return None;
         }
+        if pending_undo.with_value(PendingUndoQueue::has_pending) {
+            toaster.info(
+                "Edits still syncing",
+                if redo {
+                    "Wait for pending changes to finish before redoing."
+                } else {
+                    "Wait for pending changes to finish before undoing."
+                },
+            );
+            return None;
+        }
+        let controller = undo.get_value();
         // Bump after each compensating write commits: the local rows change
         // immediately, but revision-keyed caches read the provider and must
         // not settle on pre-write rows fetched during the window. Snapshot
@@ -249,11 +458,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         // `StoredValue` would panic inside `with_value`.
         let client = query_client.get_value();
         let on_committed = move || client.bump_resource(T::RESOURCE_NAME);
-        if redo {
+        let outcome = if redo {
             controller.redo(set_data, provider.get_value(), on_committed)
         } else {
             controller.undo(set_data, provider.get_value(), on_committed)
+        };
+        if outcome.is_some() {
+            next_mutation_seq();
         }
+        outcome
     };
 
     if let Some(shortcuts) = shortcuts {
@@ -282,6 +495,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let save_record = Callback::new(move |updated: T| {
         let id = updated.record_id();
         let actor = auth.current_or_viewer();
+        let expected_gen = current_source_generation();
         let previous = data.with(|rows| rows.iter().find(|row| row.record_id() == id).cloned());
         let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
 
@@ -290,10 +504,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 rows[position] = updated.clone();
             }
         });
+        let my_seq = next_mutation_seq();
         query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &updated));
         editing.set(None);
 
-        if let Some(before) = previous.clone() {
+        let undo_command = if let Some(before) = previous.clone() {
             let diffs = compute_record_diff(&before, &updated);
             if !diffs.is_empty() {
                 let sequence = revision_seq.get_untracked();
@@ -314,13 +529,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 });
             }
 
-            push_undo(UndoCommand {
+            reserve_undo(expected_gen, my_seq);
+            Some(UndoCommand {
                 label: format!("Update {} #{}", T::RESOURCE_LABEL, id),
                 before_rows: vec![before],
                 after_rows: vec![updated.clone()],
                 affected_ids: vec![id.clone()],
-            });
-        }
+            })
+        } else {
+            None
+        };
 
         toaster.push(
             format!("Optimistically updated #{}", id),
@@ -333,14 +551,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let record_for_task = updated.clone();
         let provider = provider.get_value();
         let query_client = query_client.get_value();
-        let expected_rev = invalidation_revision.get_untracked();
-        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
-            match provider
+            let result = provider
                 .update::<T>(T::RESOURCE_NAME, &id_for_task, &record_for_task)
-                .await
-            {
+                .await;
+            let same_source = invalidation_revision.try_get_untracked()
+                == Some(expected_gen.revision)
+                && provider.source_epoch() == expected_gen.source_epoch;
+
+            match result {
                 Ok(saved) => {
                     audit.log(
                         &actor_for_task,
@@ -353,6 +573,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     // Authoritative commit: bump so reference caches that
                     // revalidated during the optimistic window refetch.
                     query_client.bump_resource(T::RESOURCE_NAME);
+                    if let Some(command) = undo_command {
+                        settle_undo(expected_gen, my_seq, same_source, Some(command));
+                    }
                     toaster.success(
                         format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
                         format!(
@@ -363,9 +586,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
                 Err(error) => {
-                    let same_source = invalidation_revision.try_get_untracked()
-                        == Some(expected_rev)
-                        && provider.source_epoch() == expected_epoch;
                     if same_source {
                         if let Some(before) = previous {
                             let _ = set_data.try_update(|rows| {
@@ -377,6 +597,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             });
                         }
                         query_client.rollback(cache_snapshot);
+                    }
+                    if undo_command.is_some() {
+                        settle_undo(expected_gen, my_seq, same_source, None);
                     }
 
                     let status = if error.is_unauthorized() {
@@ -408,8 +631,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         });
     });
 
-    // ---- Inline cell / Kanban commit ------------------------------------
+    // ---- Inline cell / Kanban / Calendar commit -------------------------
     let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
+        let expected_gen = current_source_generation();
+        let edit_key = (id.clone(), expected_gen.source_epoch, expected_gen.revision);
+        if in_flight_edits.with_value(|set| set.contains(&edit_key)) {
+            toaster.info(
+                format!("Update pending on #{id}"),
+                "Wait for the current change to finish before editing again.",
+            );
+            return;
+        }
+
         let captured = RwSignal::new(Option::<(T, T)>::None);
 
         set_data.update(|rows| {
@@ -425,16 +658,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         };
 
-        let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
-        query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
-        let actor = auth.current_or_viewer();
-
-        push_undo(UndoCommand {
-            label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id),
-            before_rows: vec![before.clone()],
-            after_rows: vec![after.clone()],
-            affected_ids: vec![id.clone()],
+        in_flight_edits.update_value(|set| {
+            set.insert(edit_key.clone());
         });
+
+        let my_seq = next_mutation_seq();
+        reserve_undo(expected_gen, my_seq);
+        let _ =
+            query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
+        let actor = auth.current_or_viewer();
 
         toaster.info(
             format!("{} #{id} updated", T::RESOURCE_LABEL),
@@ -444,14 +676,20 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let provider = provider.get_value();
         let query_client = query_client.get_value();
         let id_for_task = id.clone();
-        let expected_rev = invalidation_revision.get_untracked();
-        let expected_epoch = provider.source_epoch();
+        let refetch_list = refetch;
 
         leptos::task::spawn_local(async move {
-            match provider
+            let result = provider
                 .update::<T>(T::RESOURCE_NAME, &id_for_task, &after)
-                .await
-            {
+                .await;
+            let _ = in_flight_edits.try_update_value(|set| {
+                set.remove(&edit_key);
+            });
+            let same_source = invalidation_revision.try_get_untracked()
+                == Some(expected_gen.revision)
+                && provider.source_epoch() == expected_gen.source_epoch;
+
+            match result {
                 Ok(_) => {
                     audit.log(
                         &actor,
@@ -465,30 +703,60 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     // (reference sub-tables) that revalidated during the
                     // optimistic window refetch against the committed store.
                     query_client.bump_resource(T::RESOURCE_NAME);
+                    settle_undo(
+                        expected_gen,
+                        my_seq,
+                        same_source,
+                        Some(UndoCommand {
+                            label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id_for_task),
+                            before_rows: vec![before],
+                            after_rows: vec![after],
+                            affected_ids: vec![id_for_task],
+                        }),
+                    );
                 }
                 Err(error) => {
-                    let same_source = invalidation_revision.try_get_untracked()
-                        == Some(expected_rev)
-                        && provider.source_epoch() == expected_epoch;
                     if same_source {
+                        let mut restored = false;
                         let _ = set_data.try_update(|rows| {
                             if let Some(position) =
                                 rows.iter().position(|row| row.record_id() == id_for_task)
                             {
-                                rows[position] = before;
+                                if rows[position] == after {
+                                    rows[position] = before.clone();
+                                    restored = true;
+                                }
                             }
                         });
-                        query_client.rollback(cache_snapshot);
-                        toaster.error(
-                            format!("Inline edit rolled back on #{id_for_task}"),
-                            error.to_string(),
-                        );
+                        if restored {
+                            let _ = query_client.rollback_row(
+                                T::RESOURCE_NAME,
+                                &before,
+                                &after,
+                                expected_gen.revision,
+                                expected_gen.source_epoch,
+                            );
+                            toaster.error(
+                                format!("Inline edit rolled back on #{id_for_task}"),
+                                error.to_string(),
+                            );
+                        } else {
+                            query_client.invalidate_resource(T::RESOURCE_NAME);
+                            if data_generation.try_get_untracked().is_some() {
+                                refetch_list.dispatch(());
+                            }
+                            toaster.error(
+                                format!("Inline edit failed on #{id_for_task}"),
+                                format!("{error} — refreshing view from the data source."),
+                            );
+                        }
                     } else {
                         toaster.error(
                             format!("Inline edit failed on #{id_for_task}"),
                             format!("{error} — view kept in sync with the current data source."),
                         );
                     }
+                    settle_undo(expected_gen, my_seq, same_source, None);
                 }
             }
         });
@@ -500,8 +768,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         if ids.is_empty() {
             return;
         }
+        let expected_gen = current_source_generation();
         let id_set: HashSet<RecordId> = ids.iter().cloned().collect();
         let cache_snapshot = query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+        let my_seq = next_mutation_seq();
         let captured = RwSignal::new(Vec::<(T, T)>::new());
 
         set_data.update(|rows| {
@@ -522,12 +792,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             client.optimistic_batch_update::<T>(T::RESOURCE_NAME, &id_set, &field, &value)
         });
 
-        push_undo(UndoCommand {
-            label: format!("Bulk set {field} = '{value}' ({} rows)", pairs.len()),
-            before_rows: pairs.iter().map(|(before, _)| before.clone()).collect(),
-            after_rows: pairs.iter().map(|(_, after)| after.clone()).collect(),
-            affected_ids: ids.clone(),
-        });
+        let undo_command = if pairs.is_empty() {
+            None
+        } else {
+            reserve_undo(expected_gen, my_seq);
+            Some(UndoCommand {
+                label: format!("Bulk set {field} = '{value}' ({} rows)", pairs.len()),
+                before_rows: pairs.iter().map(|(before, _)| before.clone()).collect(),
+                after_rows: pairs.iter().map(|(_, after)| after.clone()).collect(),
+                affected_ids: ids.clone(),
+            })
+        };
 
         let count = ids.len();
         toaster.info(
@@ -539,11 +814,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let query_client = query_client.get_value();
         let actor = auth.current_or_viewer();
         let request = BatchUpdateRequest::new(ids, field.clone(), value.clone());
-        let expected_rev = invalidation_revision.get_untracked();
-        let expected_epoch = provider.source_epoch();
 
         leptos::task::spawn_local(async move {
-            match provider.update_many(T::RESOURCE_NAME, &request).await {
+            let result = provider.update_many(T::RESOURCE_NAME, &request).await;
+            let same_source = invalidation_revision.try_get_untracked()
+                == Some(expected_gen.revision)
+                && provider.source_epoch() == expected_gen.source_epoch;
+
+            match result {
                 Ok(updated_count) => {
                     audit.log(
                         &actor,
@@ -554,15 +832,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         AuditStatus::Committed,
                     );
                     query_client.bump_resource(T::RESOURCE_NAME);
+                    if let Some(command) = undo_command {
+                        settle_undo(expected_gen, my_seq, same_source, Some(command));
+                    }
                     toaster.success(
                         format!("Batch update committed ({updated_count} rows)"),
                         format!("{field} = '{value}'"),
                     );
                 }
                 Err(error) => {
-                    let same_source = invalidation_revision.try_get_untracked()
-                        == Some(expected_rev)
-                        && provider.source_epoch() == expected_epoch;
                     if same_source {
                         let _ = set_data.try_update(|rows| {
                             for (before, _) in &pairs {
@@ -584,6 +862,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             format!("Batch update failed ({count} rows)"),
                             format!("{error} — view kept in sync with the current data source."),
                         );
+                    }
+                    if undo_command.is_some() {
+                        settle_undo(expected_gen, my_seq, same_source, None);
                     }
                 }
             }
@@ -701,6 +982,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
             let deleted = captured.get_untracked();
             let count = deleted.len();
+            next_mutation_seq();
             query_client
                 .with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
             let remaining: HashSet<RecordId> = selection
@@ -910,6 +1192,37 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         loaded.revision == current_rev && loaded.source_epoch == current_epoch
     });
 
+    let can_reschedule = bool_signal(move || {
+        can_start_calendar_drag(
+            can_edit.get(),
+            data_generation.get(),
+            invalidation_revision.get(),
+        )
+    });
+    let on_reschedule = Callback::new(move |(id, field, value): (RecordId, String, String)| {
+        if !can_edit.get_untracked() {
+            return;
+        }
+        let current_rev = invalidation_revision.get_untracked();
+        let current_epoch = provider.with_value(|client| client.source_epoch());
+        let loaded = data_generation.get_untracked();
+        let matches = loaded
+            .is_some_and(|gen| gen.revision == current_rev && gen.source_epoch == current_epoch);
+        if !matches {
+            if let Some(gen) = loaded {
+                if gen.source_epoch != current_epoch && gen.revision == current_rev {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+            }
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before rescheduling.",
+            );
+            return;
+        }
+        commit_field.run((id, field, value));
+    });
+
     let on_request_bulk_delete = Callback::new(move |_| {
         let ids = selection.ids();
         if ids.is_empty() {
@@ -1005,8 +1318,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             }
         }
         if source_changed {
-            undo.with_value(UndoRedoController::clear);
-            undo_generation.set(None);
+            clear_undo_history();
             if !current_ids.is_empty() {
                 selection.clear();
             }
@@ -1110,9 +1422,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     </div>
 
                     <div class="flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
-                        {[ViewMode::Grid, ViewMode::Kanban, ViewMode::Tree]
+                        {ViewMode::available(has_kanban, has_calendar)
                             .into_iter()
-                            .filter(|mode| *mode != ViewMode::Kanban || has_kanban)
                             .map(|mode| {
                                 let is_current = move || view_mode.get() == mode;
                                 view! {
@@ -1273,6 +1584,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 on_delete_view=on_delete_view
             />
 
+            <VisualFilterBuilder columns=T::columns() query=query_text />
+
             {move || {
                 if data.with(Vec::is_empty) {
                     return None;
@@ -1315,7 +1628,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     <Button
                         variant=ButtonVariant::Outline
                         size=ButtonSize::Sm
-                        disabled=bool_signal(move || !undo.get_value().can_undo())
+                        disabled=bool_signal(move || {
+                            has_pending_undo.get() || !undo.get_value().can_undo()
+                        })
                         on_click=Callback::new(move |_| {
                             if let Some(label) = run_undo(false) {
                                 toaster.info("Undo", label);
@@ -1327,7 +1642,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     <Button
                         variant=ButtonVariant::Outline
                         size=ButtonSize::Sm
-                        disabled=bool_signal(move || !undo.get_value().can_redo())
+                        disabled=bool_signal(move || {
+                            has_pending_undo.get() || !undo.get_value().can_redo()
+                        })
                         on_click=Callback::new(move |_| {
                             if let Some(label) = run_undo(true) {
                                 toaster.info("Redo", label);
@@ -1440,6 +1757,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     </div>
                 }
                 .into_any(),
+                BodyState::Content(ViewMode::Calendar) => {
+                    if let Some(date_field) = calendar_field {
+                        view! {
+                            <div>
+                                {calendar_view::<T>(
+                                    filtered,
+                                    date_field,
+                                    can_reschedule,
+                                    on_reschedule,
+                                    Callback::new(move |record: T| editing.set(Some(record))),
+                                )}
+                            </div>
+                        }
+                        .into_any()
+                    } else {
+                        view! { <div /> }.into_any()
+                    }
+                }
                 BodyState::Content(ViewMode::Grid) => view! {
                     <div>
                         {virtual_data_grid::<T>(
@@ -1661,5 +1996,179 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 "Double-click a cell to edit • ⌘K commands • ⌘Z undo • ⌘⇧Z redo"
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{can_start_calendar_drag, ListGeneration, PendingUndoQueue, ViewMode};
+
+    #[test]
+    fn view_mode_round_trips_storage_keys_and_falls_back_when_unsupported() {
+        assert_eq!(ViewMode::from_storage("grid", false, false), ViewMode::Grid);
+        assert_eq!(ViewMode::from_storage("tree", false, false), ViewMode::Tree);
+        assert_eq!(
+            ViewMode::from_storage("kanban", true, false),
+            ViewMode::Kanban
+        );
+        assert_eq!(
+            ViewMode::from_storage("kanban", false, false),
+            ViewMode::Grid
+        );
+        assert_eq!(
+            ViewMode::from_storage("calendar", false, true),
+            ViewMode::Calendar
+        );
+        assert_eq!(
+            ViewMode::from_storage("calendar", true, false),
+            ViewMode::Grid
+        );
+        assert_eq!(
+            ViewMode::from_storage("unknown", true, true),
+            ViewMode::Grid
+        );
+
+        for mode in [
+            ViewMode::Grid,
+            ViewMode::Kanban,
+            ViewMode::Tree,
+            ViewMode::Calendar,
+        ] {
+            assert_eq!(ViewMode::from_storage(mode.storage_key(), true, true), mode);
+            assert!(!mode.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn view_mode_available_gates_kanban_and_calendar() {
+        assert_eq!(
+            ViewMode::available(false, false),
+            vec![ViewMode::Grid, ViewMode::Tree]
+        );
+        assert_eq!(
+            ViewMode::available(true, false),
+            vec![ViewMode::Grid, ViewMode::Kanban, ViewMode::Tree]
+        );
+        assert_eq!(
+            ViewMode::available(false, true),
+            vec![ViewMode::Grid, ViewMode::Tree, ViewMode::Calendar]
+        );
+        assert_eq!(
+            ViewMode::available(true, true),
+            vec![
+                ViewMode::Grid,
+                ViewMode::Kanban,
+                ViewMode::Tree,
+                ViewMode::Calendar
+            ]
+        );
+    }
+
+    #[test]
+    fn calendar_drag_blocks_readonly_and_invalidated_revisions_but_allows_epoch_recovery() {
+        let gen0 = ListGeneration {
+            source_epoch: 0,
+            revision: 0,
+        };
+        assert!(!can_start_calendar_drag(false, Some(gen0), 0));
+        assert!(!can_start_calendar_drag(true, None, 0));
+        // Known cache invalidation blocks drag until the refreshed list arrives.
+        assert!(!can_start_calendar_drag(true, Some(gen0), 1));
+        // Matching revision allows dragging (including unhooked epoch drift) so
+        // `on_reschedule` can trigger `invalidate_all()` recovery on drop.
+        assert!(can_start_calendar_drag(true, Some(gen0), 0));
+    }
+
+    #[test]
+    fn pending_undo_queue_drains_accepted_edits_in_initiation_order() {
+        let gen0 = ListGeneration {
+            source_epoch: 0,
+            revision: 0,
+        };
+        let mut queue = PendingUndoQueue::new();
+        assert!(!queue.has_pending());
+
+        // Initiate inline edit (1), drawer save (2), bulk update (3).
+        queue.reserve(gen0, 1);
+        queue.reserve(gen0, 2);
+        queue.reserve(gen0, 3);
+        assert!(queue.has_pending());
+
+        // Later edits finishing first wait behind earlier in-flight slots.
+        assert!(queue.complete(gen0, 3, "bulk-3").is_empty());
+        assert!(queue.complete(gen0, 2, "save-2").is_empty());
+        assert!(queue.has_pending());
+
+        // Once the earliest slot finishes, all contiguous ready commands drain
+        // in initiation order so `bulk-3` lands on top of the undo stack.
+        assert_eq!(
+            queue.complete(gen0, 1, "inline-1"),
+            vec!["inline-1", "save-2", "bulk-3"]
+        );
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn pending_undo_queue_drops_failed_edits_and_unblocks_later_ones() {
+        let gen0 = ListGeneration {
+            source_epoch: 0,
+            revision: 0,
+        };
+        let mut queue = PendingUndoQueue::new();
+
+        queue.reserve(gen0, 1);
+        queue.reserve(gen0, 2);
+        queue.reserve(gen0, 3);
+        queue.reserve(gen0, 4);
+
+        // 3 succeeds, 2 fails (still blocked by 1).
+        assert!(queue.complete(gen0, 3, "cmd-3").is_empty());
+        assert!(queue.cancel(gen0, 2).is_empty());
+        // 1 fails -> omits 1 and 2, flushes 3, keeps waiting on 4.
+        assert_eq!(queue.cancel(gen0, 1), vec!["cmd-3"]);
+        assert!(queue.has_pending());
+        // 4 fails -> queue is empty with no command emitted.
+        assert!(queue.cancel(gen0, 4).is_empty());
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
+    fn pending_undo_queue_isolates_generations_and_ignores_stale_settlements() {
+        let gen0 = ListGeneration {
+            source_epoch: 0,
+            revision: 0,
+        };
+        let gen1 = ListGeneration {
+            source_epoch: 1,
+            revision: 0,
+        };
+        let mut queue = PendingUndoQueue::new();
+
+        queue.reserve(gen0, 1);
+        queue.reserve(gen0, 2);
+        assert!(queue.complete(gen0, 2, "old-2").is_empty());
+
+        // Reserving in a newer generation discards older buffered slots.
+        queue.reserve(gen1, 3);
+        assert_eq!(queue.generation(), Some(gen1));
+        assert!(queue.complete(gen0, 1, "old-1").is_empty());
+        assert!(queue.cancel(gen0, 1).is_empty());
+        assert!(!queue.clear_if_generation(gen0));
+        assert!(queue.has_pending());
+
+        // Newer generation still drains cleanly.
+        assert_eq!(queue.complete(gen1, 3, "new-3"), vec!["new-3"]);
+        assert!(!queue.has_pending());
+
+        // Matching clear_if_generation drops buffered slots on unhooked drift
+        // without releasing them.
+        queue.reserve(gen1, 4);
+        queue.reserve(gen1, 5);
+        assert!(queue.complete(gen1, 5, "buffered-5").is_empty());
+        assert!(queue.clear_if_generation(gen1));
+        assert!(!queue.has_pending());
+        assert_eq!(queue.generation(), None);
+        assert!(queue.cancel(gen1, 4).is_empty());
+        assert!(queue.complete(gen1, 4, "late-4").is_empty());
     }
 }
