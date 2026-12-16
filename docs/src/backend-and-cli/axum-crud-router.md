@@ -60,6 +60,10 @@ provider that implements `DataProvider::invoke_rpc_raw`:
 
 ```rust
 AdminAxumRouter::new()
+    // With the default ephemeral session auth an anonymous demo gets a
+    // 401; header/dev mode must opt in via
+    // `.allow_rpc_in_development()` instead.
+    .secure_auth_ephemeral()
     .with_rpc_provider(Arc::new(MyRpcProvider))
     .register_resource(vec![/* ... */])
     .into_router();
