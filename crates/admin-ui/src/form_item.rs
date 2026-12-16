@@ -10,12 +10,19 @@ pub fn FormItem(#[prop(into, optional)] class: String, children: Children) -> im
 }
 
 #[component]
-pub fn FormMessage(#[prop(into)] error: Signal<Option<String>>) -> impl IntoView {
+pub fn FormMessage(
+    #[prop(into)] error: Signal<Option<String>>,
+    #[prop(into, optional)] id: Option<String>,
+) -> impl IntoView {
     view! {
         {move || {
+            let id = id.clone();
             error.get().map(|message| {
                 view! {
-                    <p class="animate-in fade-in text-[11px] font-medium text-rose-500 dark:text-rose-400">
+                    <p
+                        id=id
+                        class="animate-in fade-in text-[11px] font-medium text-rose-500 dark:text-rose-400"
+                    >
                         {message}
                     </p>
                 }
