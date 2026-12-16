@@ -11,6 +11,7 @@ pub fn calculate_virtual_window(
     viewport_height: f64,
     row_height: f64,
     overscan: usize,
+    detail: Option<(usize, f64)>,
 ) -> VirtualMetrics
 ```
 
