@@ -6,7 +6,8 @@ use admin_core::{
 use admin_dashboard::DashboardOverview;
 use admin_grid::DetailRenderer;
 use admin_leptos::{
-    install_global_shortcuts, AuditController, AuthController, LiveFeed, ShortcutController,
+    install_beforeunload_guard, install_global_shortcuts, AuditController, AuthController,
+    LiveFeed, ShortcutController, UnsavedChangesDialog, UnsavedChangesGuard,
 };
 use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
@@ -77,6 +78,36 @@ fn path_for_route(route: &str) -> String {
     }
 }
 
+fn push_history_route(route: &str) {
+    let path = path_for_route(route);
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn replace_history_route(route: &str) {
+    let path = path_for_route(route);
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingNav {
+    Push(String),
+    #[cfg(target_arch = "wasm32")]
+    Pop {
+        from: String,
+        to: String,
+    },
+    Logout,
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let (simulate_error, set_simulate_error) = signal(false);
@@ -93,6 +124,7 @@ pub fn App() -> impl IntoView {
     let toaster = ToastController::new();
     let shortcuts = ShortcutController::new();
     let live_feed = LiveFeed::new();
+    let unsaved_guard = UnsavedChangesGuard::new();
     let (audit_open, set_audit_open) = signal(false);
 
     let boot = RwSignal::new(AuthBoot::Loading);
@@ -163,6 +195,7 @@ pub fn App() -> impl IntoView {
     });
 
     install_global_shortcuts(shortcuts);
+    install_beforeunload_guard(unsaved_guard);
 
     // Live deltas bump the affected resource's revision app-wide, so caches
     // derived from other pages (reference sub-tables under an expanded row)
@@ -195,6 +228,7 @@ pub fn App() -> impl IntoView {
     provide_context(toaster);
     provide_context(shortcuts);
     provide_context(live_feed);
+    provide_context(unsaved_guard);
     provide_context(resilient.clone());
 
     // Master-detail: the Customers grid's expanded row renders an Orders
@@ -222,24 +256,93 @@ pub fn App() -> impl IntoView {
     let (active_resource, set_active_resource) = signal(route_for_path(&current_route()));
     let cmd_open = shortcuts.command_palette;
 
-    let navigate = Callback::new(move |resource: String| {
-        let path = path_for_route(&resource);
-        set_active_resource.set(resource);
-        if let Some(window) = web_sys::window() {
-            if let Ok(history) = window.history() {
-                let _ = history.push_state_with_url(
-                    &wasm_bindgen::JsValue::NULL,
-                    "",
-                    Some(path.as_str()),
-                );
+    let pending_nav = StoredValue::new(Option::<PendingNav>::None);
+    let commit_nav = Callback::new(move |_| {
+        let Some(action) = pending_nav.try_update_value(Option::take).flatten() else {
+            return;
+        };
+        match action {
+            PendingNav::Push(resource) => {
+                set_active_resource.set(resource.clone());
+                push_history_route(&resource);
+            }
+            #[cfg(target_arch = "wasm32")]
+            PendingNav::Pop { to, .. } => {
+                set_active_resource.set(to.clone());
+                if route_for_path(&current_route()) != to {
+                    replace_history_route(&to);
+                }
+            }
+            PendingNav::Logout => {
+                if let Some(user) = auth.current() {
+                    audit.log(
+                        &user,
+                        AuditAction::Logout,
+                        "session",
+                        user.id.clone(),
+                        "Signed out of the workspace",
+                        AuditStatus::Committed,
+                    );
+                }
+                if boot.get_untracked() == AuthBoot::Session {
+                    // Clear the server-side session cookie too; the
+                    // SSE effect closes the stream on sign-out.
+                    let client = AdminClient::new(API_BASE);
+                    leptos::task::spawn_local(async move {
+                        let _ = client.logout().await;
+                    });
+                }
+                auth.logout();
             }
         }
     });
+    let cancel_nav = Callback::new(move |_| {
+        let action = pending_nav.try_update_value(Option::take).flatten();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(PendingNav::Pop { from, .. }) = action {
+            if route_for_path(&current_route()) != from {
+                push_history_route(&from);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = action;
+    });
+    let request_nav = Callback::new(move |action: PendingNav| {
+        if unsaved_guard.prompt_open_signal().get_untracked() {
+            return;
+        }
+        pending_nav.set_value(Some(action));
+        unsaved_guard.confirm_or_run(commit_nav, Some(cancel_nav));
+    });
 
-    // Browser back/forward re-syncs the route signal.
-    let _popstate = StoredValue::new_local(window_event_listener_untyped("popstate", move |_| {
-        set_active_resource.set(route_for_path(&current_route()));
-    }));
+    let navigate = Callback::new(move |resource: String| {
+        if active_resource.get_untracked() == resource {
+            return;
+        }
+        request_nav.run(PendingNav::Push(resource));
+    });
+
+    // Browser back/forward re-syncs the route signal (guarded when dirty) and
+    // detaches on cleanup because `WindowListenerHandle` does not implement Drop.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let popstate_handle = window_event_listener_untyped("popstate", move |_| {
+            let target = route_for_path(&current_route());
+            let current = active_resource.get_untracked();
+            if target == current {
+                return;
+            }
+            if unsaved_guard.prompt_open_signal().get_untracked() {
+                push_history_route(&current);
+                return;
+            }
+            request_nav.run(PendingNav::Pop {
+                from: current,
+                to: target,
+            });
+        });
+        on_cleanup(move || popstate_handle.remove());
+    }
 
     let resources = vec![
         ResourceMeta::new("dashboard", "Dashboard", "⊞"),
@@ -467,25 +570,7 @@ pub fn App() -> impl IntoView {
                     audit_count=Signal::derive(move || audit.events.with(Vec::len))
                     on_open_audit=Callback::new(move |_| set_audit_open.set(true))
                     on_logout=Callback::new(move |_| {
-                        if let Some(user) = auth.current() {
-                            audit.log(
-                                &user,
-                                AuditAction::Logout,
-                                "session",
-                                user.id.clone(),
-                                "Signed out of the workspace",
-                                AuditStatus::Committed,
-                            );
-                        }
-                        if boot.get_untracked() == AuthBoot::Session {
-                            // Clear the server-side session cookie too; the
-                            // SSE effect closes the stream on sign-out.
-                            let client = AdminClient::new(API_BASE);
-                            leptos::task::spawn_local(async move {
-                                let _ = client.logout().await;
-                            });
-                        }
-                        auth.logout();
+                        request_nav.run(PendingNav::Logout);
                     })
                     allow_role_switch=Signal::derive(move || boot.get() != AuthBoot::Session)
                     version="v0.14"
@@ -619,6 +704,11 @@ pub fn App() -> impl IntoView {
                     on_close=Callback::new(move |_| set_audit_open.set(false))
                     events=Signal::derive(move || audit.events.get())
                     on_clear=Callback::new(move |_| audit.clear())
+                />
+
+                <UnsavedChangesDialog
+                    guard=unsaved_guard
+                    confirm_label="Leave without saving"
                 />
 
                 <Toaster />

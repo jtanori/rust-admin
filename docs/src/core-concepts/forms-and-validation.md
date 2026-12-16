@@ -76,13 +76,16 @@ touched (so messages appear) and never calls your callback.
 | `errors` / `set_errors` | `ReadSignal<FieldErrors>` | full error map |
 | `touched` / `set_touched` | `ReadSignal<HashSet<String>>` | fields the user has visited |
 | `is_submitting` | `ReadSignal<bool>` | submit in flight |
-| `is_dirty` | `Memo<bool>` | `values != initial_values` |
-| `initial_values` | `T` | baseline for reset/dirty |
+| `is_dirty` | `Memo<bool>` | `values != baseline` (initially `initial_values`, updated by `mark_clean`) |
+| `initial_values` | `T` | immutable snapshot originally passed to `FormContext::new` |
 | `get_field_error(field)` | `Option<String>` | first visible error (touched only) |
 | `set_field_touched(field)` | `()` | marks a field visited |
 | `validate_field(field)` | `()` | re-runs the validator, updates that field's errors |
 | `validate_all()` | `Result<T, FieldErrors>` | full validation + touch errored fields |
-| `reset()` | `()` | restore initial values, clear errors/touched |
+| `check_valid()` | `bool` | runs the validator without modifying `touched` or `errors` |
+| `mark_clean(saved)` | `()` | advances the clean baseline without overwriting newer edits in `values` |
+| `replace_values(next)` | `()` | replaces `values` without moving the baseline; clears `errors` and `touched` |
+| `reset()` | `()` | restore the latest clean baseline, clear errors/touched/submitting |
 
 ### Live validation
 
@@ -160,6 +163,69 @@ view! {
 ```
 
 `TabbedForm` has the same shape with `tabs: Vec<&'static str>`.
+
+## Autosave & unsaved-changes guard
+
+`ResourcePage<T>` wires debounced autosave, draft recovery, and unsaved-changes
+confirmation into its slide-over edit `<Sheet>` automatically.
+
+### Configuring autosave
+
+Provide an optional `AutoSaveConfig` in Leptos context (defaults to
+`AutoSaveMode::Draft` with a `1000 ms` debounce; delays below `200 ms` are
+clamped):
+
+```rust
+use admin_forms::AutoSaveConfig;
+use leptos::prelude::*;
+
+// Save drafts to localStorage (default)
+provide_context(AutoSaveConfig::draft(1_000));
+
+// Quietly commit valid, dirty edits through the DataProvider without closing the drawer
+provide_context(AutoSaveConfig::auto_commit(1_500));
+
+// Disable background persistence and draft recovery (manual Save only)
+provide_context(AutoSaveConfig::off());
+```
+
+* **`Draft`** saves a versioned (`v1`) envelope to `localStorage` under a
+  collision-free key scoped by resource, `RecordId` variant, and signed-in
+  `user.id` (even while partially invalid so half-finished work survives a
+  reload). The form stays dirty until explicitly saved.
+* **`AutoCommit`** checks validity via `FormContext::check_valid` without
+  touching untouched fields, commits pessimistically without toast spam, and
+  advances the clean baseline via `mark_clean` once committed. On error it
+  surfaces a **Retry** control on `<AutoSaveIndicator />`. It pauses if the
+  active data source generation changes while the drawer is open.
+* Both modes are skipped when the active role cannot edit (`!role.can_edit()`).
+
+### Draft recovery & clearing
+
+When reopening a record with a stored draft that differs from the current
+record, `ResourcePage<T>` displays a recovery banner with **Restore** (calls
+`replace_values`, keeping the baseline on the server record) and **Discard**.
+Drafts survive reloads and failed saves, and are removed once a matching save
+succeeds (single-tab best-effort `clear_form_draft_if_matches`) or when the
+user explicitly discards the draft or confirms discarding changes in the drawer.
+Drafts written by an unsupported newer schema version are preserved untouched.
+
+### Guarding drawer dismissal & app navigation
+
+* Inside `ResourcePage<T>`, closing a dirty `<Sheet>` (backdrop click, **✕**,
+  **Cancel**, or `Escape`), switching to another record, or restoring a history
+  revision prompts for confirmation before discarding unsaved edits.
+* At the application root, create and provide an `UnsavedChangesGuard`, install
+  `install_beforeunload_guard`, wrap route/logout transitions in
+  `confirm_or_run`, and mount `<UnsavedChangesDialog />`:
+
+```rust
+use admin_leptos::{install_beforeunload_guard, UnsavedChangesDialog, UnsavedChangesGuard};
+
+let unsaved_guard = UnsavedChangesGuard::new();
+install_beforeunload_guard(unsaved_guard);
+provide_context(unsaved_guard);
+```
 
 ## Validation checklist
 
