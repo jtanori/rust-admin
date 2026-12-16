@@ -159,7 +159,9 @@ spacer = content height`. `height_px` is the **body** estimate: the grid adds
 a fixed 44px shell for the record-id header and cell padding, so a body of
 `340` occupies `384` px of content. Both numbers are estimates on purpose —
 the virtualizer is pure math and never measures the DOM (the default `<dl>`
-body estimates `ceil(columns / 4) * 34` px on top of the same shell).
+body reserves one 34px row per column — the conservative bound for narrow
+viewports that stack fields — and the mounted body carries a matching
+`min-height`, so short content never shifts the rows below it).
 
 ## Tree grid
 

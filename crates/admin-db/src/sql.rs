@@ -466,11 +466,18 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
             };
             // Conditional write: if a concurrent pool commits between our
             // read and this update, the CAS fails — refetch and merge
-            // against the newer snapshot instead of clobbering it.
-            for _ in 0..3 {
-                let Some(merged) = merge_missing_keys(&stored, seed_payload)? else {
-                    break;
-                };
+            // against the newer snapshot instead of clobbering it. If the
+            // row keeps changing faster than we can merge, report the
+            // conflict rather than silently leaving the field missing.
+            let mut attempts = 0u32;
+            while let Some(merged) = merge_missing_keys(&stored, seed_payload)? {
+                if attempts >= 3 {
+                    return Err(DataError::Custom(format!(
+                        "backfill contention on {}/{}: concurrent updates kept conflicting",
+                        self.resource, id
+                    )));
+                }
+                attempts += 1;
                 let applied = match &self.pool {
                     SqlPool::Sqlite(pool) => {
                         sqlite_ops::update_if_payload_unchanged(

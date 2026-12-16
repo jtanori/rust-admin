@@ -25,6 +25,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Monotonic id for in-flight reference requests, shared by every
+/// `reference_many_field` instance so a completion can always tell whether
+/// it still owns its cache entry.
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Fetch state of one reference page, keyed by `target=parent_value`.
 ///
 /// `Ready`/`Failed` carry the stamps they were produced under; a mismatch
@@ -89,9 +94,6 @@ where
     let columns = T::columns();
     let cache_key = format!("{target}={parent_value}");
     let (retry, set_retry) = signal(0u64);
-    // Identifies in-flight requests so a superseded completion cannot
-    // overwrite its replacement.
-    let request_seq = Arc::new(AtomicU64::new(0));
 
     // One fetch per key, revalidated whenever the data behind it changes.
     // The effect re-runs on scroll rebuilds and view remounts, but a fresh
@@ -148,7 +150,10 @@ where
         if !needs_fetch {
             return;
         }
-        let token = request_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Process-wide so tokens stay unique across component instances: a
+        // request from a disposed instance keeps running, and its completion
+        // must not collide with a reopened row's fresh token.
+        let token = REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
         cache.update(|map| {
             map.insert(
                 key_for_effect.clone(),

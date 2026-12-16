@@ -90,12 +90,14 @@ pub struct Order {
     #[admin(id, readonly, label = "Order #", sortable)]
     pub id: u64,
 
-    #[admin(label = "Customer", required, sortable, searchable)]
+    /// Denormalized display name, frozen at creation: `readonly` so an edit
+    /// can never make it disagree with `customer_id` below.
+    #[admin(label = "Customer", required, readonly, sortable, searchable)]
     pub customer_name: String,
 
     /// Stable foreign key to `Customer::id`. The reference sub-table links
     /// through this — `customer_name` is a denormalized display value that
-    /// goes stale when a customer is renamed.
+    /// would go stale when a customer is renamed.
     #[admin(label = "Customer ID", readonly, sortable)]
     #[serde(default)]
     pub customer_id: u64,

@@ -50,7 +50,9 @@ impl<T: 'static> Copy for DetailRenderer<T> {}
 const DETAIL_SHELL_PX: f64 = 44.0;
 
 /// Estimated height of the expanded detail row: shell + body. The default
-/// `<dl>` body renders `ceil(columns / 4)` field rows of ~34px; a custom
+/// `<dl>` body reserves one ~34px row per column — the conservative bound,
+/// since narrow viewports stack one field per row — and the mounted content
+/// is padded to this estimate so it always matches the spacer. A custom
 /// renderer supplies its own body estimate via [`DetailRenderer::height_px`].
 /// It is an estimate on purpose — the virtualizer is pure math and never
 /// measures the DOM.
@@ -59,7 +61,7 @@ fn detail_row_height<T: AdminResource>(renderer: &Option<DetailRenderer<T>>) -> 
         Some(renderer) => DETAIL_SHELL_PX + renderer.height_px,
         None => {
             let columns = T::columns().len().max(1) as f64;
-            DETAIL_SHELL_PX + (columns / 4.0).ceil() * 34.0
+            DETAIL_SHELL_PX + columns * 34.0
         }
     }
 }
