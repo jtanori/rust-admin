@@ -328,4 +328,25 @@ mod tests {
         assert_eq!(result.data[0].id, 1);
         let _ = GetListParams::default();
     }
+
+    #[tokio::test]
+    async fn reference_style_filters_run_before_pagination() {
+        let backend = InMemoryBackend::new(seed());
+
+        // Both notes are active: a master-detail predicate applied before
+        // pagination reports a total of 2 while returning a single-row page.
+        let mut query = RestListQuery {
+            page: Some(1),
+            per_page: Some(1),
+            ..Default::default()
+        };
+        query
+            .filters
+            .insert("deleted_at".into(), serde_json::json!("__empty__"));
+
+        let result = backend.list(&query).await.unwrap();
+        assert_eq!(result.total, 2, "filter must run before pagination");
+        assert_eq!(result.data.len(), 1);
+        assert_eq!(result.data[0].id, 1);
+    }
 }

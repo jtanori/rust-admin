@@ -94,6 +94,43 @@ pub trait DataProvider: 'static {
         Ok(out)
     }
 
+    /// Master-detail fetch: rows of `resource` whose `target_field` equals
+    /// `target_id` (e.g. all orders with `customer_name = "Customer 000001"`).
+    ///
+    /// The default implementation folds the predicate into
+    /// [`crate::types::QueryFilter::fields`] and delegates to `get_list_raw`,
+    /// so **filtering runs before pagination** in every backend: a reference
+    /// page reports the true total of matching children, never one page
+    /// post-filtered on the client. HTTP transports encode the pair as
+    /// `f_<field>=<value>` through `list_query_to_pairs`, which is what
+    /// `admin-rest` sends and `admin-axum` decodes.
+    ///
+    /// The id is inserted with the `\` literal escape understood by
+    /// [`crate::querying::field_matches`], so parent ids that look like filter
+    /// operators (`~text`, `>5000`, `__empty__`, differing only in case) are
+    /// compared exactly instead of over-matching other parents' children.
+    async fn get_many_reference_raw(
+        &self,
+        resource: &str,
+        target_field: &str,
+        target_id: &RecordId,
+        params: GetListParams,
+    ) -> Result<GetListResult<serde_json::Value>, DataError> {
+        // An empty reference id must match nothing: field projections fold
+        // null foreign keys to "", so filtering on "" would return rows
+        // whose FK is null (e.g. root categories) as if they were children.
+        if matches!(target_id, RecordId::String(id) if id.is_empty()) {
+            return Ok(GetListResult::new(Vec::new(), 0));
+        }
+        let mut params = params;
+        let literal = target_id.to_string().replace('\\', "\\\\");
+        params.filter.fields.insert(
+            target_field.to_string(),
+            serde_json::Value::String(format!("\\{literal}")),
+        );
+        self.get_list_raw(resource, params).await
+    }
+
     /// Monotonic identifier of the active backing store or session (for
     /// example, bumped whenever a resilient provider switches between remote
     /// HTTP and an in-memory fallback). Single-store providers return `0`.
@@ -202,6 +239,26 @@ pub trait DataProviderExt: DataProvider {
             })
             .collect()
     }
+
+    /// Typed sugar for [`DataProvider::get_many_reference_raw`]: same
+    /// before-pagination guarantee, deserialized into `T`.
+    async fn get_many_reference<T: DeserializeOwned + 'static>(
+        &self,
+        resource: &str,
+        target_field: &str,
+        target_id: &RecordId,
+        params: GetListParams,
+    ) -> Result<GetListResult<T>, DataError> {
+        let raw = self
+            .get_many_reference_raw(resource, target_field, target_id, params)
+            .await?;
+        let data = serde_json::from_value::<Vec<T>>(serde_json::Value::Array(raw.data))
+            .map_err(|error| DataError::Serialization(error.to_string()))?;
+        Ok(GetListResult {
+            data,
+            total: raw.total,
+        })
+    }
 }
 
 impl<P: DataProvider + ?Sized> DataProviderExt for P {}
@@ -251,6 +308,18 @@ impl<P: DataProvider + ?Sized> DataProvider for std::rc::Rc<P> {
         ids: &[RecordId],
     ) -> Result<Vec<serde_json::Value>, DataError> {
         (**self).get_many_raw(resource, ids).await
+    }
+
+    async fn get_many_reference_raw(
+        &self,
+        resource: &str,
+        target_field: &str,
+        target_id: &RecordId,
+        params: GetListParams,
+    ) -> Result<GetListResult<serde_json::Value>, DataError> {
+        (**self)
+            .get_many_reference_raw(resource, target_field, target_id, params)
+            .await
     }
 
     fn source_epoch(&self) -> u64 {
@@ -332,6 +401,18 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
         (**self).get_many_raw(resource, ids).await
     }
 
+    async fn get_many_reference_raw(
+        &self,
+        resource: &str,
+        target_field: &str,
+        target_id: &RecordId,
+        params: GetListParams,
+    ) -> Result<GetListResult<serde_json::Value>, DataError> {
+        (**self)
+            .get_many_reference_raw(resource, target_field, target_id, params)
+            .await
+    }
+
     fn source_epoch(&self) -> u64 {
         (**self).source_epoch()
     }
@@ -361,5 +442,192 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
         req: &BatchUpdateRequest,
     ) -> Result<usize, DataError> {
         (**self).update_many(resource, req).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    /// The test provider never does real I/O, so one poll with a noop waker is
+    /// enough — no runtime needed.
+    fn block_on_ready<F: Future>(future: F) -> F::Output {
+        let mut future = Box::pin(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("test provider futures must be immediately ready"),
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Child {
+        id: u64,
+        customer_name: String,
+    }
+
+    /// Records every `get_list_raw` call so tests can inspect the params the
+    /// reference default produced.
+    struct RecordingProvider {
+        seen: std::sync::Mutex<Vec<GetListParams>>,
+        rows: Vec<serde_json::Value>,
+    }
+
+    #[async_trait(?Send)]
+    impl DataProvider for RecordingProvider {
+        async fn get_list_raw(
+            &self,
+            _resource: &str,
+            params: GetListParams,
+        ) -> Result<GetListResult<serde_json::Value>, DataError> {
+            let total = params.filter.fields.len() as u64;
+            self.seen.lock().unwrap().push(params);
+            Ok(GetListResult {
+                data: self.rows.clone(),
+                total,
+            })
+        }
+
+        async fn get_one_raw(
+            &self,
+            _resource: &str,
+            id: &RecordId,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::NotFound(id.to_string()))
+        }
+
+        async fn create_raw(
+            &self,
+            _resource: &str,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::Custom("not used in tests".into()))
+        }
+
+        async fn update_raw(
+            &self,
+            _resource: &str,
+            _id: &RecordId,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::Custom("not used in tests".into()))
+        }
+
+        async fn delete(&self, _resource: &str, _id: &RecordId) -> Result<(), DataError> {
+            Ok(())
+        }
+    }
+
+    fn provider(rows: Vec<serde_json::Value>) -> RecordingProvider {
+        RecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            rows,
+        }
+    }
+
+    #[test]
+    fn get_many_reference_raw_injects_the_target_filter_before_delegating() {
+        let provider = provider(Vec::new());
+        let mut params = GetListParams::new(3, 25).with_search("acme");
+
+        // Simulate a partially built query; the reference predicate must be
+        // merged in, not replace what the caller already set.
+        params.filter.fields.insert(
+            "stage".to_string(),
+            serde_json::Value::String("Open".into()),
+        );
+
+        let result = block_on_ready(provider.get_many_reference_raw(
+            "orders",
+            "customer_name",
+            &RecordId::Number(7),
+            params,
+        ));
+        assert!(result.is_ok());
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "must delegate to exactly one get_list_raw");
+        let forwarded = &seen[0];
+        // The reference predicate rides in QueryFilter.fields, literal-escaped
+        // so a parent id like "~7" or "__empty__" can never be parsed as an
+        // operator by `field_matches`.
+        assert_eq!(
+            forwarded.filter.fields.get("customer_name"),
+            Some(&serde_json::Value::String("\\7".into()))
+        );
+        // …without dropping the caller's own filters, search or pagination.
+        assert_eq!(
+            forwarded.filter.fields.get("stage"),
+            Some(&serde_json::Value::String("Open".into()))
+        );
+        assert_eq!(forwarded.filter.search.as_deref(), Some("acme"));
+        assert_eq!(forwarded.pagination.page, 3);
+        assert_eq!(forwarded.pagination.per_page, 25);
+
+        // On the wire the same pair is what `f_<field>=<value>` encodes.
+        let wire = crate::types::RestListQuery::from(forwarded);
+        let pairs = crate::querying::list_query_to_pairs(&wire);
+        assert!(pairs
+            .iter()
+            .any(|(key, value)| key == "f_customer_name" && value == "\\7"));
+    }
+
+    #[test]
+    fn get_many_reference_raw_accepts_string_targets() {
+        let provider = provider(Vec::new());
+        let result = block_on_ready(provider.get_many_reference_raw(
+            "orders",
+            "customer_name",
+            &RecordId::String("Customer 000001".into()),
+            GetListParams::new(1, 10),
+        ));
+        assert!(result.is_ok());
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(
+            seen[0].filter.fields.get("customer_name"),
+            Some(&serde_json::Value::String("\\Customer 000001".into()))
+        );
+    }
+
+    #[test]
+    fn typed_get_many_reference_deserializes_the_page() {
+        let provider = provider(vec![
+            serde_json::json!({ "id": 1, "customer_name": "Acme" }),
+            serde_json::json!({ "id": 2, "customer_name": "Acme" }),
+        ]);
+        let page = block_on_ready(provider.get_many_reference::<Child>(
+            "orders",
+            "customer_name",
+            &RecordId::String("Acme".into()),
+            GetListParams::new(1, 10),
+        ))
+        .expect("typed reference fetch");
+
+        assert_eq!(page.data.len(), 2);
+        assert_eq!(page.data[0].id, 1);
+        assert_eq!(page.data[0].customer_name, "Acme");
+        // The mock reports the number of injected filters as its "total".
+        assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn get_many_reference_raw_with_empty_id_matches_nothing() {
+        let provider = provider(Vec::new());
+        let result = block_on_ready(provider.get_many_reference_raw(
+            "categories",
+            "parent_id",
+            &RecordId::String(String::new()),
+            GetListParams::new(1, 10),
+        ));
+        let page = result.expect("empty reference is a valid empty page");
+        assert_eq!(page.total, 0);
+        assert!(page.data.is_empty());
+        // No query is issued at all: a null foreign key projects to "" and
+        // would otherwise be returned as a "child".
+        assert!(provider.seen.lock().unwrap().is_empty());
     }
 }

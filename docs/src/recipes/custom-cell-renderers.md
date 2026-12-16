@@ -39,7 +39,7 @@ part you must keep:
 
 ```rust
 let metrics = Memo::new(move |_| calculate_virtual_window(
-    rows.with(Vec::len), scroll_top.get(), 540.0, 48.0, 6,
+    rows.with(Vec::len), scroll_top.get(), 540.0, 48.0, 6, None,
 ));
 
 view! {

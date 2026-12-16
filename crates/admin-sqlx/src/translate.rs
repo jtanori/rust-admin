@@ -54,6 +54,12 @@ pub fn mongo_field_predicate(field: &str, value: &Value) -> Value {
         Value::Bool(flag) => json!({ field: flag }),
         Value::Number(_) => json!({ field: value }),
         Value::String(raw) => {
+            // `\…` literal escape (mirrors `admin_core::querying::field_matches`):
+            // exact equality with the decoded text — no operators, sentinels,
+            // numeric coercion or trimming.
+            if let Some(literal) = raw.strip_prefix('\\') {
+                return json!({ field: literal.replace("\\\\", "\\") });
+            }
             if raw == "__empty__" {
                 json!({ field: { "$in": [null, ""] } })
             } else if raw == "__not_empty__" {
@@ -194,6 +200,13 @@ pub fn firestore_structured_query(
 
     for (field, value) in &query.filters {
         let (op, operand) = match value {
+            // `\…` literal escape (mirrors `admin_core::querying::field_matches`):
+            // exact equality with the decoded text — no operators, sentinels,
+            // numeric coercion or trimming.
+            Value::String(raw) if raw.starts_with('\\') => {
+                let literal = raw[1..].replace("\\\\", "\\");
+                ("EQUAL", json!({ "stringValue": literal }))
+            }
             Value::String(raw) if raw == "__not_empty__" => {
                 ("NOT_EQUAL", json!({ "stringValue": "" }))
             }
@@ -286,6 +299,40 @@ mod tests {
             mongo_field_predicate("status", &json!("__empty__")),
             json!({ "status": { "$in": [null, ""] } })
         );
+    }
+
+    #[test]
+    fn literal_escape_bypasses_operators_in_builders() {
+        // Mongo: `\~Acme` is exact equality with "~Acme", not a $regex.
+        assert_eq!(
+            mongo_field_predicate("customer_name", &json!("\\~Acme")),
+            json!({ "customer_name": "~Acme" })
+        );
+        // No numeric coercion or trimming for literals.
+        assert_eq!(
+            mongo_field_predicate("amount", &json!("\\>5000")),
+            json!({ "amount": ">5000" })
+        );
+        // Escaped sentinels are plain strings.
+        assert_eq!(
+            mongo_field_predicate("note", &json!("\\__empty__")),
+            json!({ "note": "__empty__" })
+        );
+
+        // Firestore: an escaped value is an EQUAL string filter even when the
+        // unescaped form would be a range op or an unsupported substring.
+        let mut query = RestListQuery::default();
+        query
+            .filters
+            .insert("customer_name".into(), json!("\\~Acme"));
+        query.filters.insert("amount".into(), json!("\\>5000"));
+        let value = firestore_structured_query(&query, "customers")
+            .expect("literal filters are expressible");
+        let text = value.to_string();
+        assert!(text.contains("\"stringValue\":\"~Acme\""), "{text}");
+        assert!(text.contains("\":\">5000\""), "{text}");
+        assert!(!text.contains("GREATER_THAN"), "{text}");
+        assert!(!text.contains("$regex"), "{text}");
     }
 
     #[test]

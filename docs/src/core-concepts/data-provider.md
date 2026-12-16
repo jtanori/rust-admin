@@ -45,6 +45,7 @@ pub trait DataProvider: 'static {
     async fn delete(&self, resource: &str, id: &RecordId) -> Result<(), DataError>;
 
     async fn get_many_raw(&self, resource: &str, ids: &[RecordId]) -> Result<Vec<serde_json::Value>, DataError> { /* loop get_one_raw */ }
+    async fn get_many_reference_raw(&self, resource: &str, target_field: &str, target_id: &RecordId, params: GetListParams) -> Result<GetListResult<serde_json::Value>, DataError> { /* injects filter.fields → get_list_raw */ }
     async fn delete_many(&self, resource: &str, req: &BatchDeleteRequest) -> Result<usize, DataError> { /* loop delete */ }
     async fn update_many(&self, resource: &str, req: &BatchUpdateRequest) -> Result<usize, DataError> { Ok(req.ids.len()) }
 }
@@ -53,6 +54,36 @@ pub trait DataProvider: 'static {
 `?Send` matters: WASM is single-threaded, and `gloo-net` futures are not `Send`.
 The **trait object** is still `Send + Sync` (`SharedProvider`), because Leptos
 callbacks require it — only the futures are local.
+
+### Master-detail: `get_many_reference`
+
+`get_many_reference_raw` fetches the children of one parent row — every order
+whose `customer_id` equals a customer's id, say (link through a stable id, not
+an editable display name: renaming a customer must not orphan its orders).
+Its default implementation folds
+the predicate into `QueryFilter.fields` and delegates to `get_list_raw`, so
+**filtering runs before pagination**: `total` is the true number of matching
+children, never one page post-filtered on the client. On the wire the pair is
+encoded as `f_<field>=<value>`, which `admin-axum` decodes and applies through
+`apply_list_query` — the same path `RestDataProvider`, `MemoryDataProvider` and
+the SQLx backends all honour.
+
+The injected id is literal-escaped with a leading `\` (the escape
+`field_matches` understands), so a parent whose value looks like a filter
+operator — `~acme`, `>5000`, `__empty__`, differing only in case — is compared
+exactly and can never over-match another parent's children.
+
+```rust
+let page = provider
+    .get_many_reference::<Order>(
+        "orders",
+        "customer_id",
+        &RecordId::String(customer.id.to_string()),
+        GetListParams::new(1, 25),
+    )
+    .await?;
+// page.total counts every matching child; page.data holds one page of them.
+```
 
 ## Errors are part of the contract
 
