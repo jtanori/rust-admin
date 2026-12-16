@@ -161,9 +161,7 @@ pub trait DataProvider: 'static {
         expected_epoch: u64,
     ) -> Result<usize, DataError> {
         if self.source_epoch() != expected_epoch {
-            return Err(DataError::Custom(
-                "The active data source changed before the bulk delete ran.".to_string(),
-            ));
+            return Err(source_epoch_mismatch_error());
         }
         self.delete_many(resource, req).await
     }
@@ -176,6 +174,28 @@ pub trait DataProvider: 'static {
     ) -> Result<usize, DataError> {
         Ok(req.ids.len())
     }
+
+    /// Dispatches a custom, provider-defined RPC action (for example
+    /// `"orders.refund"` or `"search.reindex"`).
+    ///
+    /// The default implementation rejects every action with
+    /// [`DataError::Custom`]. Because RPC actions may trigger non-idempotent
+    /// side effects, multi-store wrappers should not silently fail over to a
+    /// fallback store after a transport failure.
+    async fn invoke_rpc_raw(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, DataError> {
+        let _ = payload;
+        Err(DataError::Custom(format!(
+            "RPC action '{action}' is not supported by this provider"
+        )))
+    }
+}
+
+pub(crate) fn source_epoch_mismatch_error() -> DataError {
+    DataError::Custom("The active data source changed before the bulk delete ran.".to_string())
 }
 
 /// Strongly typed sugar over the erased [`DataProvider`] contract.
@@ -258,6 +278,18 @@ pub trait DataProviderExt: DataProvider {
             data,
             total: raw.total,
         })
+    }
+
+    /// Strongly typed sugar over [`DataProvider::invoke_rpc_raw`].
+    async fn invoke_rpc<Req, Res>(&self, action: &str, payload: &Req) -> Result<Res, DataError>
+    where
+        Req: Serialize + ?Sized,
+        Res: DeserializeOwned + 'static,
+    {
+        let raw_payload =
+            serde_json::to_value(payload).map_err(|e| DataError::Serialization(e.to_string()))?;
+        let raw_response = self.invoke_rpc_raw(action, raw_payload).await?;
+        serde_json::from_value(raw_response).map_err(|e| DataError::Serialization(e.to_string()))
     }
 }
 
@@ -352,6 +384,14 @@ impl<P: DataProvider + ?Sized> DataProvider for std::rc::Rc<P> {
     ) -> Result<usize, DataError> {
         (**self).update_many(resource, req).await
     }
+
+    async fn invoke_rpc_raw(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self).invoke_rpc_raw(action, payload).await
+    }
 }
 
 #[async_trait(?Send)]
@@ -442,6 +482,14 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
         req: &BatchUpdateRequest,
     ) -> Result<usize, DataError> {
         (**self).update_many(resource, req).await
+    }
+
+    async fn invoke_rpc_raw(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self).invoke_rpc_raw(action, payload).await
     }
 }
 
@@ -629,5 +677,119 @@ mod tests {
         // No query is issued at all: a null foreign key projects to "" and
         // would otherwise be returned as a "child".
         assert!(provider.seen.lock().unwrap().is_empty());
+    }
+
+    struct RpcProvider;
+
+    #[async_trait(?Send)]
+    impl DataProvider for RpcProvider {
+        async fn get_list_raw(
+            &self,
+            _resource: &str,
+            _params: GetListParams,
+        ) -> Result<GetListResult<serde_json::Value>, DataError> {
+            Ok(GetListResult::new(Vec::new(), 0))
+        }
+
+        async fn get_one_raw(
+            &self,
+            _resource: &str,
+            id: &RecordId,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::NotFound(id.to_string()))
+        }
+
+        async fn create_raw(
+            &self,
+            _resource: &str,
+            payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Ok(payload)
+        }
+
+        async fn update_raw(
+            &self,
+            _resource: &str,
+            _id: &RecordId,
+            payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Ok(payload)
+        }
+
+        async fn delete(&self, _resource: &str, _id: &RecordId) -> Result<(), DataError> {
+            Ok(())
+        }
+
+        async fn invoke_rpc_raw(
+            &self,
+            action: &str,
+            payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            match action {
+                "orders.refund" => Ok(serde_json::json!({ "refunded": payload["id"] })),
+                "search.reindex" => Ok(serde_json::Value::Null),
+                "admin.secret" => Err(DataError::Unauthorized(action.to_string())),
+                other => Err(DataError::Custom(format!("unknown action: {other}"))),
+            }
+        }
+    }
+
+    #[derive(Serialize)]
+    struct RefundReq {
+        id: u64,
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct RefundRes {
+        refunded: u64,
+    }
+
+    #[test]
+    fn default_invoke_rpc_raw_returns_unsupported_custom_error() {
+        let provider = provider(Vec::new());
+        let err = block_on_ready(provider.invoke_rpc_raw("orders.refund", serde_json::json!({})))
+            .expect_err("default implementation must reject RPC");
+        assert!(
+            matches!(&err, DataError::Custom(msg) if msg.contains("orders.refund")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn invoke_rpc_typed_helper_and_pointer_forwarding() {
+        let rc: std::rc::Rc<dyn DataProvider> = std::rc::Rc::new(RpcProvider);
+        let shared: SharedProvider = Arc::new(RpcProvider);
+
+        let from_rc: RefundRes =
+            block_on_ready(rc.invoke_rpc("orders.refund", &RefundReq { id: 42 }))
+                .expect("Rc forwards invoke_rpc_raw");
+        assert_eq!(from_rc, RefundRes { refunded: 42 });
+
+        let from_arc: RefundRes =
+            block_on_ready(shared.invoke_rpc("orders.refund", &RefundReq { id: 7 }))
+                .expect("Arc forwards invoke_rpc_raw");
+        assert_eq!(from_arc, RefundRes { refunded: 7 });
+
+        let (): () = block_on_ready(shared.invoke_rpc("search.reindex", &serde_json::json!({})))
+            .expect("unit response deserializes from null");
+
+        let unauth =
+            block_on_ready(shared.invoke_rpc::<_, RefundRes>("admin.secret", &RefundReq { id: 1 }))
+                .expect_err("provider error propagates");
+        assert_eq!(unauth, DataError::Unauthorized("admin.secret".into()));
+
+        // Response shape mismatch maps to Serialization.
+        let bad_res = block_on_ready(
+            shared.invoke_rpc::<_, RefundRes>("search.reindex", &RefundReq { id: 1 }),
+        )
+        .expect_err("null cannot deserialize as RefundRes");
+        assert!(matches!(bad_res, DataError::Serialization(_)));
+
+        // Non-string map key fails request serialization before dispatching.
+        let mut non_string_map = std::collections::HashMap::new();
+        non_string_map.insert(vec![1u8, 2u8], "v");
+        let bad_req = block_on_ready(shared.invoke_rpc::<_, ()>("admin.secret", &non_string_map))
+            .expect_err("invalid JSON map key fails before RPC dispatch");
+        assert!(matches!(bad_req, DataError::Serialization(_)));
     }
 }
