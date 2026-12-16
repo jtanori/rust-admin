@@ -221,12 +221,90 @@ impl<C> PendingUndoQueue<C> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingDrawerAction<T> {
     Close,
-    Open(T),
-    Restore(T),
+    Open {
+        record: T,
+        generation: ListGeneration,
+    },
+    Restore {
+        snapshot: T,
+        generation: ListGeneration,
+    },
 }
 
-fn should_offer_draft<T: PartialEq>(draft: &T, current: &T) -> bool {
-    draft != current
+impl<T> PendingDrawerAction<T> {
+    fn source_generation(&self) -> Option<ListGeneration> {
+        match self {
+            Self::Close => None,
+            Self::Open { generation, .. } | Self::Restore { generation, .. } => Some(*generation),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedDraftAction {
+    Offer,
+    ClearMatching,
+    KeepHidden,
+}
+
+fn classify_loaded_draft<T: PartialEq>(
+    draft: &T,
+    current: &T,
+    write_in_flight: bool,
+) -> LoadedDraftAction {
+    if draft != current {
+        LoadedDraftAction::Offer
+    } else if write_in_flight {
+        LoadedDraftAction::KeepHidden
+    } else {
+        LoadedDraftAction::ClearMatching
+    }
+}
+
+fn is_dirty_or_diverged<T: PartialEq>(
+    is_dirty: bool,
+    current: &T,
+    in_flight_snapshot: Option<&T>,
+) -> bool {
+    is_dirty || in_flight_snapshot.is_some_and(|submitted| current != submitted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoSaveInputs {
+    values_rev: u64,
+    is_dirty: bool,
+    can_edit: bool,
+    schedule_tick: u64,
+    prompt_open: bool,
+}
+
+impl AutoSaveInputs {
+    fn only_prompt_toggled(self, prev: Option<Self>) -> bool {
+        prev.is_some_and(|prior| {
+            prior.prompt_open != self.prompt_open
+                && prior.values_rev == self.values_rev
+                && prior.is_dirty == self.is_dirty
+                && prior.can_edit == self.can_edit
+                && prior.schedule_tick == self.schedule_tick
+        })
+    }
+}
+
+fn next_needs_autosave(
+    prev_needs: bool,
+    mode: AutoSaveMode,
+    inputs: AutoSaveInputs,
+    only_prompt_toggled: bool,
+    saving_now: bool,
+    skip_restored_draft: bool,
+) -> bool {
+    if !inputs.is_dirty || skip_restored_draft || mode == AutoSaveMode::Off {
+        return false;
+    }
+    if !only_prompt_toggled && !saving_now && inputs.can_edit {
+        return true;
+    }
+    prev_needs
 }
 
 /// Computes the next [`AutoSaveStatus`] after form values, dirtiness, or edit
@@ -311,7 +389,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     on_cleanup(move || {
         session_for_cleanup.fetch_add(1, Ordering::SeqCst);
     });
-    let editing = RwSignal::new(Option::<(u64, T)>::None);
+    let editing = RwSignal::new(Option::<(u64, ListGeneration, T)>::None);
     let drawer_tab = RwSignal::new(0usize);
     let pending_drawer_action = StoredValue::new(Option::<PendingDrawerAction<T>>::None);
     let selection = SelectionController::new();
@@ -547,7 +625,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let role = Signal::derive(move || auth.role.get());
 
     // ---- Global undo / redo registration --------------------------------
-    let in_flight_edits = StoredValue::new(HashSet::<(RecordId, u64, u64)>::new());
+    // Keyed by `(record_id, source_epoch)` (without invalidation revision) so a
+    // same-epoch cache invalidation cannot admit a concurrent overlapping write
+    // for the same record.
+    let in_flight_edits = StoredValue::new(HashSet::<(RecordId, u64)>::new());
     let mutation_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let next_mutation_seq = move || {
         mutation_seq.with_value(|counter| counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1))
@@ -683,7 +764,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let id = updated.record_id();
         let actor = auth.current_or_viewer();
         let expected_gen = current_source_generation();
-        let edit_key = (id.clone(), expected_gen.source_epoch, expected_gen.revision);
+        let edit_key = (id.clone(), expected_gen.source_epoch);
         if in_flight_edits.with_value(|set| set.contains(&edit_key)) {
             toaster.info(
                 format!("Update pending on #{id}"),
@@ -769,7 +850,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
             match result {
                 Ok(saved) => {
-                    if same_epoch {
+                    if same_epoch && autosave_config.mode != AutoSaveMode::Off {
                         clear_saved_draft(&draft_key, &record_for_task, &saved);
                     }
                     audit.log(
@@ -844,7 +925,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     // ---- Inline cell / Kanban / Calendar commit -------------------------
     let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
         let expected_gen = current_source_generation();
-        let edit_key = (id.clone(), expected_gen.source_epoch, expected_gen.revision);
+        let edit_key = (id.clone(), expected_gen.source_epoch);
         if in_flight_edits.with_value(|set| set.contains(&edit_key)) {
             toaster.info(
                 format!("Update pending on #{id}"),
@@ -1378,7 +1459,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     return;
                 }
                 let Some(id) = editing
-                    .try_with_untracked(|slot| slot.as_ref().map(|(_, record)| record.record_id()))
+                    .try_with_untracked(|slot| {
+                        slot.as_ref().map(|(_, _, record)| record.record_id())
+                    })
                     .flatten()
                 else {
                     return;
@@ -1390,6 +1473,25 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 let key = form_draft_key(T::RESOURCE_NAME, &id, scope.as_deref());
                 clear_compatible_draft::<T>(&key);
             };
+            let reject_if_stale_generation =
+                |expected: ListGeneration, require_loaded_match: bool, title: &str| -> bool {
+                    let current = current_source_generation();
+                    let stale = expected != current
+                        || (require_loaded_match
+                            && data_generation.get_untracked() != Some(expected));
+                    if stale {
+                        if expected.source_epoch != current.source_epoch
+                            && expected.revision == current.revision
+                        {
+                            query_client.with_value(QueryClient::invalidate_all);
+                        }
+                        toaster.warning(
+                            title,
+                            "The data source changed — please refresh and try again.",
+                        );
+                    }
+                    stale
+                };
 
             match action {
                 PendingDrawerAction::Close => {
@@ -1399,7 +1501,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     session_for_drawer.fetch_add(1, Ordering::SeqCst);
                     editing.set(None);
                 }
-                PendingDrawerAction::Open(record) => {
+                PendingDrawerAction::Open { record, generation } => {
+                    if reject_if_stale_generation(generation, true, "Action cancelled") {
+                        return;
+                    }
                     if confirmed_discard {
                         discard_current_draft();
                     }
@@ -1407,15 +1512,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         .fetch_add(1, Ordering::SeqCst)
                         .wrapping_add(1);
                     drawer_tab.set(0);
-                    editing.set(Some((next_session, record)));
+                    editing.set(Some((next_session, generation, record)));
                 }
-                PendingDrawerAction::Restore(snapshot) => {
-                    let expected_gen = current_source_generation();
-                    let edit_key = (
-                        snapshot.record_id(),
-                        expected_gen.source_epoch,
-                        expected_gen.revision,
-                    );
+                PendingDrawerAction::Restore {
+                    snapshot,
+                    generation,
+                } => {
+                    if reject_if_stale_generation(generation, false, "Restore cancelled") {
+                        return;
+                    }
+                    let edit_key = (snapshot.record_id(), generation.source_epoch);
                     if in_flight_edits.with_value(|set| set.contains(&edit_key)) {
                         toaster.info(
                             format!("Update pending on #{}", edit_key.0),
@@ -1442,16 +1548,23 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let cancel_drawer_discard = Callback::new(move |_| {
         let _ = pending_drawer_action.try_update_value(Option::take);
     });
+    let drawer_prompt_open = drawer_guard.prompt_open_signal();
+    let app_prompt_open = unsaved_guard.map(|guard| guard.prompt_open_signal());
     let request_drawer_action = Callback::new(move |action: PendingDrawerAction<T>| {
-        if drawer_guard.prompt_open_signal().get_untracked()
-            || unsaved_guard.is_some_and(|guard| guard.prompt_open_signal().get_untracked())
+        if drawer_prompt_open.get_untracked()
+            || app_prompt_open.is_some_and(|sig| sig.get_untracked())
         {
             return;
         }
-        if let PendingDrawerAction::Open(ref next) = action {
+        if let PendingDrawerAction::Open {
+            ref record,
+            generation,
+        } = action
+        {
             let already_open = editing.with_untracked(|slot| {
-                slot.as_ref()
-                    .is_some_and(|(_, current)| current.record_id() == next.record_id())
+                slot.as_ref().is_some_and(|(_, open_gen, current)| {
+                    *open_gen == generation && current.record_id() == record.record_id()
+                })
             });
             if already_open {
                 return;
@@ -1468,10 +1581,29 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         request_drawer_action.run(PendingDrawerAction::Close);
     });
     let open_drawer = Callback::new(move |record: T| {
-        request_drawer_action.run(PendingDrawerAction::Open(record));
+        let current_gen = current_source_generation();
+        let loaded = data_generation.get_untracked();
+        let Some(generation) = loaded.filter(|gen| *gen == current_gen) else {
+            if let Some(gen) = loaded {
+                if gen.source_epoch != current_gen.source_epoch
+                    && gen.revision == current_gen.revision
+                {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+            }
+            toaster.info(
+                "Refreshing rows",
+                "Wait for the list to finish refreshing before opening a record.",
+            );
+            return;
+        };
+        request_drawer_action.run(PendingDrawerAction::Open { record, generation });
     });
-    let restore_revision = Callback::new(move |snapshot: T| {
-        request_drawer_action.run(PendingDrawerAction::Restore(snapshot));
+    let restore_revision = Callback::new(move |(snapshot, generation): (T, ListGeneration)| {
+        request_drawer_action.run(PendingDrawerAction::Restore {
+            snapshot,
+            generation,
+        });
     });
     let drawer_is_open = Memo::new(move |_| editing.with(Option::is_some));
     let session_for_sheet = StoredValue::new(active_drawer_session);
@@ -1630,6 +1762,28 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     );
                 }
             }
+        }
+        if let Some(pending_gen) = pending_drawer_action
+            .try_with_value(|slot| {
+                slot.as_ref()
+                    .and_then(PendingDrawerAction::source_generation)
+            })
+            .flatten()
+        {
+            if current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch {
+                drawer_guard.cancel();
+                toaster.warning(
+                    "Action cancelled",
+                    "The data source changed — please review and try again.",
+                );
+            }
+        }
+        let epoch_changed = prev.is_some_and(|(_, prior_epoch, _)| prior_epoch != current_epoch)
+            || last_loaded.is_some_and(|prior| {
+                loaded_gen.is_some_and(|loaded| loaded.source_epoch != prior.source_epoch)
+            });
+        if epoch_changed {
+            revisions.set(Vec::new());
         }
         if source_changed {
             clear_undo_history();
@@ -2237,7 +2391,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 title=format!("Edit {}", T::RESOURCE_LABEL)
                 description="Every mutation is validated, audited and optimistically applied."
             >
-                {move || editing.get().map(|(session_id, record)| {
+                {move || editing.get().map(|(session_id, open_gen, record)| {
                     let record_id = record.record_id();
                     let engine = use_form(record.clone(), Some(T::validate));
                     let form = engine.form;
@@ -2247,7 +2401,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let on_valid = save_record;
                     let record_for_history = record_id.clone();
 
-                    let open_gen = current_source_generation();
                     let draft_scope = auth
                         .user
                         .with_untracked(|user| user.as_ref().map(|identity| identity.id.clone()));
@@ -2256,26 +2409,39 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         &record_id,
                         draft_scope.as_deref(),
                     ));
+                    let write_in_flight = in_flight_edits
+                        .try_with_value(|set| {
+                            set.contains(&(record_id.clone(), open_gen.source_epoch))
+                        })
+                        .unwrap_or(false);
+                    let mut warned_unsupported = false;
                     let initial_draft = if autosave_config.mode == AutoSaveMode::Off {
                         None
                     } else {
                         match load_form_draft::<T>(&draft_key.get_value()) {
                             Some(DecodedDraft::Loaded(envelope)) => {
-                                if should_offer_draft(&envelope.value, &record) {
-                                    Some(envelope)
-                                } else {
-                                    let _ = clear_form_draft_if_matches(
-                                        &draft_key.get_value(),
-                                        &envelope.value,
-                                    );
-                                    None
+                                match classify_loaded_draft(
+                                    &envelope.value,
+                                    &record,
+                                    write_in_flight,
+                                ) {
+                                    LoadedDraftAction::Offer => Some(envelope),
+                                    LoadedDraftAction::ClearMatching => {
+                                        let _ = clear_form_draft_if_matches(
+                                            &draft_key.get_value(),
+                                            &envelope.value,
+                                        );
+                                        None
+                                    }
+                                    LoadedDraftAction::KeepHidden => None,
                                 }
                             }
                             Some(DecodedDraft::UnsupportedVersion(version)) => {
+                                warned_unsupported = true;
                                 toaster.warning(
                                     "Draft skipped",
                                     format!(
-                                        "Stored draft uses unsupported schema v{version} and was left intact."
+                                        "Stored draft uses unsupported schema v{version} and was left intact. New edits will not be saved as a local draft — save manually."
                                     ),
                                 );
                                 None
@@ -2292,24 +2458,58 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
                     let autosave_status = RwSignal::new(AutoSaveStatus::Idle);
                     let auto_saving = RwSignal::new(false);
+                    let in_flight_snapshot = RwSignal::new(Option::<T>::None);
                     let schedule_tick = RwSignal::new(0u64);
                     let just_restored_at = StoredValue::new(Option::<String>::None);
+                    let session_draft = StoredValue::new(Option::<T>::None);
+                    let warned_unsupported_draft = StoredValue::new(warned_unsupported);
+                    let needs_autosave = StoredValue::new(false);
                     let debounce_gen = Arc::new(AtomicU64::new(0));
                     let debounce_for_cleanup = debounce_gen.clone();
                     on_cleanup(move || {
                         debounce_for_cleanup.fetch_add(1, Ordering::SeqCst);
                     });
 
+                    let any_prompt_open = move || {
+                        drawer_prompt_open.try_get().unwrap_or(false)
+                            || app_prompt_open.is_some_and(|sig| sig.try_get().unwrap_or(false))
+                    };
+                    let any_prompt_open_untracked = move || {
+                        drawer_prompt_open.try_get_untracked().unwrap_or(false)
+                            || app_prompt_open
+                                .is_some_and(|sig| sig.try_get_untracked().unwrap_or(false))
+                    };
+
                     // Track dirtiness scoped to this drawer session so
                     // closing or saving clears the guard synchronously before
-                    // reactive disposal runs.
+                    // reactive disposal runs, and stay dirty while an
+                    // in-flight `AutoCommit` snapshot differs from the current
+                    // form values (e.g. `A -> B (in flight) -> A`).
+                    let values_for_dirty = form.values;
                     let active_dirty = Signal::derive(move || {
-                        editing
+                        let still_active = editing
                             .try_with(|slot| {
-                                slot.as_ref().map(|(id, _)| *id) == Some(session_id)
+                                slot.as_ref().map(|(id, _, _)| *id) == Some(session_id)
+                            })
+                            .unwrap_or(false);
+                        if !still_active {
+                            return false;
+                        }
+                        let dirty = is_dirty.get();
+                        if dirty {
+                            return true;
+                        }
+                        in_flight_snapshot
+                            .try_with(|submitted| {
+                                submitted.as_ref().is_some_and(|snapshot| {
+                                    values_for_dirty
+                                        .try_with(|current| {
+                                            is_dirty_or_diverged(dirty, current, Some(snapshot))
+                                        })
+                                        .unwrap_or(false)
+                                })
                             })
                             .unwrap_or(false)
-                            && is_dirty.get()
                     });
                     drawer_guard.track(active_dirty);
                     if let Some(app_guard) = unsaved_guard {
@@ -2320,7 +2520,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let form_for_autosave = form.clone();
                     let id_for_autosave = record_id.clone();
                     let run_autosave = Callback::new(move |_| {
-                        if session_counter.load(Ordering::SeqCst) != session_id {
+                        if session_counter.load(Ordering::SeqCst) != session_id
+                            || any_prompt_open_untracked()
+                        {
                             return;
                         }
                         let dirty = is_dirty.try_get_untracked().unwrap_or(false);
@@ -2342,26 +2544,47 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             editable,
                             busy,
                         ) {
-                            AutoSaveDecision::Skip => {}
+                            AutoSaveDecision::Skip => {
+                                if !dirty || autosave_config.mode == AutoSaveMode::Off {
+                                    let _ = needs_autosave.try_set_value(false);
+                                }
+                            }
                             AutoSaveDecision::WaitForValid => {
+                                let _ = needs_autosave.try_set_value(false);
                                 let _ = autosave_status.try_set(AutoSaveStatus::Invalid);
                             }
                             AutoSaveDecision::SaveDraft => {
+                                let _ = needs_autosave.try_set_value(false);
                                 let saved_at = admin_core::auth::timestamp_now();
                                 let key = draft_key.get_value();
-                                let wrote = form_for_autosave
-                                    .values
-                                    .try_with_untracked(|value| {
-                                        save_form_draft(&key, value, &saved_at)
-                                    })
-                                    .unwrap_or(false);
-                                let _ = autosave_status.try_set(if wrote {
-                                    AutoSaveStatus::SavedDraft { saved_at }
+                                let snapshot = form_for_autosave.values.try_get_untracked();
+                                let wrote = snapshot
+                                    .as_ref()
+                                    .is_some_and(|value| save_form_draft(&key, value, &saved_at));
+                                if wrote {
+                                    let _ = session_draft.try_set_value(snapshot);
+                                    let _ = autosave_status
+                                        .try_set(AutoSaveStatus::SavedDraft { saved_at });
                                 } else {
-                                    AutoSaveStatus::StorageUnavailable
-                                });
+                                    let _ = autosave_status
+                                        .try_set(AutoSaveStatus::StorageUnavailable);
+                                    if !warned_unsupported_draft.try_get_value().unwrap_or(true) {
+                                        if let Some(DecodedDraft::UnsupportedVersion(version)) =
+                                            load_form_draft::<serde::de::IgnoredAny>(&key)
+                                        {
+                                            let _ = warned_unsupported_draft.try_set_value(true);
+                                            toaster.warning(
+                                                "Draft not saved",
+                                                format!(
+                                                    "A stored draft uses unsupported schema v{version} and was left intact. Save your changes manually."
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             AutoSaveDecision::Commit => {
+                                let _ = needs_autosave.try_set_value(false);
                                 let expected_gen = current_source_generation();
                                 if expected_gen != open_gen {
                                     let _ = autosave_status.try_set(AutoSaveStatus::Error(
@@ -2370,11 +2593,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     ));
                                     return;
                                 }
-                                let edit_key = (
-                                    id_for_autosave.clone(),
-                                    expected_gen.source_epoch,
-                                    expected_gen.revision,
-                                );
+                                let edit_key =
+                                    (id_for_autosave.clone(), expected_gen.source_epoch);
                                 if in_flight_edits
                                     .try_with_value(|set| set.contains(&edit_key))
                                     .unwrap_or(true)
@@ -2405,6 +2625,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     reserve_undo(expected_gen, my_seq);
                                 }
                                 let _ = auto_saving.try_set(true);
+                                let _ = in_flight_snapshot.try_set(Some(snapshot.clone()));
                                 let _ = autosave_status.try_set(AutoSaveStatus::Saving);
 
                                 let actor = auth.current_or_viewer();
@@ -2431,24 +2652,35 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     if same_session {
                                         let _ = auto_saving.try_set(false);
                                     }
-                                    let same_epoch =
-                                        provider.source_epoch() == expected_gen.source_epoch;
+                                    let current_epoch = provider.source_epoch();
+                                    let same_epoch = current_epoch == expected_gen.source_epoch;
                                     let same_source = invalidation_revision.try_get_untracked()
                                         == Some(expected_gen.revision)
                                         && same_epoch;
 
                                     match result {
                                         Ok(saved) => {
+                                            let audit_message = if same_epoch {
+                                                format!(
+                                                    "Autosaved {} #{}",
+                                                    T::RESOURCE_LABEL,
+                                                    id_for_task
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Autosave for {} #{} accepted after data source epoch changed ({} -> {}); active store may differ",
+                                                    T::RESOURCE_LABEL,
+                                                    id_for_task,
+                                                    expected_gen.source_epoch,
+                                                    current_epoch
+                                                )
+                                            };
                                             audit.log(
                                                 &actor,
                                                 AuditAction::Update,
                                                 T::RESOURCE_NAME,
                                                 id_for_task.to_string(),
-                                                format!(
-                                                    "Autosaved {} #{}",
-                                                    T::RESOURCE_LABEL,
-                                                    id_for_task
-                                                ),
+                                                audit_message,
                                                 AuditStatus::Committed,
                                             );
                                             if same_source {
@@ -2511,16 +2743,34 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                         Some(cmd),
                                                     );
                                                 }
-                                            } else if previous.is_some() {
-                                                settle_undo(expected_gen, my_seq, false, None);
+                                            } else {
+                                                if previous.is_some() {
+                                                    settle_undo(expected_gen, my_seq, false, None);
+                                                }
+                                                if same_epoch {
+                                                    // Same backing store accepted the write after
+                                                    // a cache invalidation — invalidate the
+                                                    // resource cache and refresh if still mounted.
+                                                    query_client
+                                                        .invalidate_resource(T::RESOURCE_NAME);
+                                                    if data_generation
+                                                        .try_get_untracked()
+                                                        .is_some()
+                                                    {
+                                                        refetch.dispatch(());
+                                                    }
+                                                }
                                             }
                                             if same_epoch {
                                                 clear_saved_draft(&key, &snapshot, &saved);
                                                 if same_session {
                                                     // Advance baseline to the submitted form snapshot
                                                     // rather than `saved` so server-populated fields
-                                                    // cannot keep `is_dirty` stuck true.
+                                                    // cannot keep `is_dirty` stuck true. Clear
+                                                    // `in_flight_snapshot` afterwards so `active_dirty`
+                                                    // cannot briefly drop on `A -> B -> A`.
                                                     form_for_task.mark_clean(snapshot);
+                                                    let _ = in_flight_snapshot.try_set(None);
                                                     if is_dirty
                                                         .try_get_untracked()
                                                         .unwrap_or(false)
@@ -2539,6 +2789,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                     }
                                                 }
                                             } else if same_session {
+                                                let _ = in_flight_snapshot.try_set(None);
                                                 let _ = autosave_status.try_set(
                                                     AutoSaveStatus::Error(
                                                         "Data source changed while saving — please review and save again."
@@ -2570,9 +2821,15 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                 status,
                                             );
                                             if same_session {
-                                                let _ = autosave_status.try_set(
-                                                    AutoSaveStatus::Error(error.to_string()),
-                                                );
+                                                let _ = in_flight_snapshot.try_set(None);
+                                                if is_dirty.try_get_untracked().unwrap_or(false) {
+                                                    let _ = autosave_status.try_set(
+                                                        AutoSaveStatus::Error(error.to_string()),
+                                                    );
+                                                } else {
+                                                    let _ =
+                                                        autosave_status.try_set(AutoSaveStatus::Idle);
+                                                }
                                             }
                                         }
                                     }
@@ -2583,6 +2840,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
                     let debounce_for_retry = debounce_gen.clone();
                     let retry_autosave = Callback::new(move |_| {
+                        if any_prompt_open_untracked() {
+                            return;
+                        }
                         debounce_for_retry.fetch_add(1, Ordering::SeqCst);
                         let _ = run_autosave.try_run(());
                     });
@@ -2590,34 +2850,61 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let debounce_for_effect = debounce_gen.clone();
                     let session_for_effect = session_for_sheet.get_value();
                     let values_signal = form.values;
-                    Effect::new(move |_| {
+                    let values_rev = Memo::new(move |prev: Option<&u64>| {
                         values_signal.track();
-                        let dirty = is_dirty.get();
-                        let editable = can_edit.get();
-                        let _ = schedule_tick.get();
+                        prev.map_or(0, |count| count.wrapping_add(1))
+                    });
+                    Effect::new(move |prev: Option<AutoSaveInputs>| {
+                        let inputs = AutoSaveInputs {
+                            values_rev: values_rev.get(),
+                            is_dirty: is_dirty.get(),
+                            can_edit: can_edit.get(),
+                            schedule_tick: schedule_tick.get(),
+                            prompt_open: any_prompt_open(),
+                        };
                         let saving_now = auto_saving.try_get_untracked().unwrap_or(false);
                         let restored_at = just_restored_at
                             .try_update_value(Option::take)
                             .flatten();
 
-                        if dirty && pending_draft.try_with_untracked(Option::is_some) == Some(true)
+                        let became_clean =
+                            prev.is_some_and(|prior| prior.is_dirty) && !inputs.is_dirty;
+                        if became_clean
+                            && autosave_config.mode != AutoSaveMode::Off
+                            && !saving_now
+                        {
+                            if let Some(last_written) =
+                                session_draft.try_update_value(Option::take).flatten()
+                            {
+                                let _ = clear_form_draft_if_matches(
+                                    &draft_key.get_value(),
+                                    &last_written,
+                                );
+                            }
+                        }
+
+                        if inputs.is_dirty
+                            && pending_draft.try_with_untracked(Option::is_some) == Some(true)
                         {
                             let _ = pending_draft.try_set(None);
                         }
 
-                        if let Some(next_status) = autosave_status
-                            .try_with_untracked(|current| {
-                                next_status_on_change(
-                                    current,
-                                    autosave_config.mode,
-                                    dirty,
-                                    saving_now,
-                                    restored_at.as_deref(),
-                                )
-                            })
-                            .flatten()
-                        {
-                            let _ = autosave_status.try_set(next_status);
+                        let only_prompt_toggled = inputs.only_prompt_toggled(prev);
+                        if !only_prompt_toggled {
+                            if let Some(next_status) = autosave_status
+                                .try_with_untracked(|current| {
+                                    next_status_on_change(
+                                        current,
+                                        autosave_config.mode,
+                                        inputs.is_dirty,
+                                        saving_now,
+                                        restored_at.as_deref(),
+                                    )
+                                })
+                                .flatten()
+                            {
+                                let _ = autosave_status.try_set(next_status);
+                            }
                         }
 
                         let token = debounce_for_effect
@@ -2625,13 +2912,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             .wrapping_add(1);
                         let skip_restored_draft =
                             restored_at.is_some() && autosave_config.mode == AutoSaveMode::Draft;
-                        if !dirty
-                            || !editable
-                            || saving_now
-                            || skip_restored_draft
-                            || autosave_config.mode == AutoSaveMode::Off
-                        {
-                            return;
+                        let prev_needs = needs_autosave.try_get_value().unwrap_or(false);
+                        let next_needs = next_needs_autosave(
+                            prev_needs,
+                            autosave_config.mode,
+                            inputs,
+                            only_prompt_toggled,
+                            saving_now,
+                            skip_restored_draft,
+                        );
+                        let _ = needs_autosave.try_set_value(next_needs);
+                        if inputs.prompt_open || !inputs.can_edit || saving_now || !next_needs {
+                            return inputs;
                         }
 
                         let delay_ms = autosave_config.effective_debounce_ms();
@@ -2645,6 +2937,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 let _ = run_autosave.try_run(());
                             }
                         });
+                        inputs
                     });
 
                     let form_for_restore = form.clone();
@@ -2820,7 +3113,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                             {admin_ui::revision_timeline::<T>(
                                                 history,
                                                 Callback::new(move |revision: RecordRevision<T>| {
-                                                    restore_revision.run(revision.snapshot_after);
+                                                    restore_revision
+                                                        .run((revision.snapshot_after, open_gen));
                                                 }),
                                             )}
                                         </div>
@@ -2850,8 +3144,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_start_calendar_drag, next_status_on_change, should_offer_draft, ListGeneration,
-        PendingUndoQueue, ViewMode,
+        can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
+        next_status_on_change, AutoSaveInputs, ListGeneration, LoadedDraftAction,
+        PendingDrawerAction, PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
 
@@ -2962,8 +3257,155 @@ mod tests {
             None
         );
 
-        assert!(should_offer_draft(&"draft", &"current"));
-        assert!(!should_offer_draft(&"same", &"same"));
+        assert_eq!(
+            classify_loaded_draft(&"draft", &"current", false),
+            LoadedDraftAction::Offer
+        );
+        assert_eq!(
+            classify_loaded_draft(&"draft", &"current", true),
+            LoadedDraftAction::Offer
+        );
+        assert_eq!(
+            classify_loaded_draft(&"same", &"same", false),
+            LoadedDraftAction::ClearMatching
+        );
+        assert_eq!(
+            classify_loaded_draft(&"same", &"same", true),
+            LoadedDraftAction::KeepHidden
+        );
+    }
+
+    #[test]
+    fn dirty_guard_detects_revert_while_autocommit_is_in_flight() {
+        // Baseline A, edited to B (in flight), reverted back to A: `is_dirty`
+        // is false relative to baseline A, yet values diverge from B.
+        assert!(is_dirty_or_diverged(false, &"A", Some(&"B")));
+        // Still equal to the in-flight snapshot and not dirty.
+        assert!(!is_dirty_or_diverged(false, &"B", Some(&"B")));
+        // Dirty relative to baseline even if snapshot matches or is absent.
+        assert!(is_dirty_or_diverged(true, &"B", Some(&"B")));
+        assert!(is_dirty_or_diverged(true, &"B", None));
+        assert!(!is_dirty_or_diverged(false, &"A", None));
+    }
+
+    #[test]
+    fn autosave_prompt_toggle_pauses_without_spurious_resave() {
+        let base = AutoSaveInputs {
+            values_rev: 1,
+            is_dirty: true,
+            can_edit: true,
+            schedule_tick: 0,
+            prompt_open: false,
+        };
+        let opened = AutoSaveInputs {
+            prompt_open: true,
+            ..base
+        };
+        let edited_while_open = AutoSaveInputs {
+            values_rev: 2,
+            ..opened
+        };
+        assert!(opened.only_prompt_toggled(Some(base)));
+        assert!(!opened.only_prompt_toggled(None));
+        assert!(!edited_while_open.only_prompt_toggled(Some(opened)));
+
+        // Unsaved pending edit stays queued across prompt open -> cancel.
+        assert!(next_needs_autosave(
+            false,
+            AutoSaveMode::AutoCommit,
+            base,
+            false,
+            false,
+            false
+        ));
+        assert!(next_needs_autosave(
+            true,
+            AutoSaveMode::AutoCommit,
+            opened,
+            true,
+            false,
+            false
+        ));
+        assert!(next_needs_autosave(
+            true,
+            AutoSaveMode::AutoCommit,
+            base,
+            true,
+            false,
+            false
+        ));
+        // Already-saved draft (prev_needs = false) stays false when prompt closes.
+        assert!(!next_needs_autosave(
+            false,
+            AutoSaveMode::Draft,
+            base,
+            true,
+            false,
+            false
+        ));
+        // Clean, Off mode, or restored draft resets needs_autosave.
+        let clean = AutoSaveInputs {
+            is_dirty: false,
+            ..base
+        };
+        assert!(!next_needs_autosave(
+            true,
+            AutoSaveMode::Draft,
+            clean,
+            false,
+            false,
+            false
+        ));
+        assert!(!next_needs_autosave(
+            true,
+            AutoSaveMode::Off,
+            base,
+            false,
+            false,
+            false
+        ));
+        assert!(!next_needs_autosave(
+            true,
+            AutoSaveMode::Draft,
+            base,
+            false,
+            false,
+            true
+        ));
+        // While saving, keep previous flag untouched until settlement bumps schedule_tick.
+        assert!(!next_needs_autosave(
+            false,
+            AutoSaveMode::AutoCommit,
+            base,
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn pending_drawer_action_exposes_captured_generation() {
+        let generation = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+        assert_eq!(PendingDrawerAction::<i32>::Close.source_generation(), None);
+        assert_eq!(
+            PendingDrawerAction::Open {
+                record: 1,
+                generation,
+            }
+            .source_generation(),
+            Some(generation)
+        );
+        assert_eq!(
+            PendingDrawerAction::Restore {
+                snapshot: 2,
+                generation,
+            }
+            .source_generation(),
+            Some(generation)
+        );
     }
 
     #[test]

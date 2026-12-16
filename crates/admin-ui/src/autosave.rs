@@ -21,15 +21,33 @@ fn local_storage() -> Option<web_sys::Storage> {
     }
 }
 
+fn has_unsupported_draft_version(raw: &str) -> bool {
+    matches!(
+        deserialize_form_draft::<serde::de::IgnoredAny>(raw),
+        DecodedDraft::UnsupportedVersion(_)
+    )
+}
+
 /// Persists `value` under `key` wrapped in a versioned draft envelope.
 ///
 /// Returns `false` when `localStorage` is unavailable (non-WASM targets,
-/// private browsing), serialization fails, or the browser quota is exceeded.
+/// private browsing), serialization fails, the browser quota is exceeded, or
+/// `key` already holds a draft with an unsupported schema version (which is
+/// left intact so a newer bundle's draft is not overwritten; best-effort
+/// single-tab check).
 pub fn save_form_draft<T: Serialize>(key: &str, value: &T, saved_at: &str) -> bool {
     let (Some(storage), Some(json)) = (local_storage(), serialize_form_draft(value, saved_at))
     else {
         return false;
     };
+    if storage
+        .get_item(key)
+        .ok()
+        .flatten()
+        .is_some_and(|raw| has_unsupported_draft_version(&raw))
+    {
+        return false;
+    }
     storage.set_item(key, &json).is_ok()
 }
 
@@ -147,7 +165,8 @@ fn status_presentation(status: &AutoSaveStatus) -> Option<StatusPresentation> {
             dot: false,
             retryable: false,
             tooltip: Some(
-                "Browser storage is unavailable or full; save manually before leaving.".to_string(),
+                "Local draft could not be saved (storage unavailable, full, or reserved by an unsupported draft format); save manually before leaving."
+                    .to_string(),
             ),
         }),
         AutoSaveStatus::Error(message) => {
@@ -238,6 +257,20 @@ mod tests {
             &"v1-value".to_string()
         ));
         assert!(!draft_matches("corrupt", &"v1-value".to_string()));
+    }
+
+    #[test]
+    fn has_unsupported_draft_version_detects_foreign_versions_only() {
+        let current = serialize_form_draft(&"ok".to_string(), "10:00:00").unwrap();
+        assert!(!has_unsupported_draft_version(&current));
+        assert!(!has_unsupported_draft_version("not json"));
+        assert!(!has_unsupported_draft_version(r#"{"version":"2"}"#));
+        assert!(has_unsupported_draft_version(
+            r#"{"version":0,"saved_at":"","value":null}"#
+        ));
+        assert!(has_unsupported_draft_version(
+            r#"{"version":2,"future_field":true}"#
+        ));
     }
 
     #[test]

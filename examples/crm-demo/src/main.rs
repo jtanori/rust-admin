@@ -78,22 +78,80 @@ fn path_for_route(route: &str) -> String {
     }
 }
 
-fn push_history_route(route: &str) {
+const HISTORY_INDEX_PREFIX: &str = "ra-nav-idx:";
+
+fn encode_history_index(index: u32) -> String {
+    format!("{HISTORY_INDEX_PREFIX}{index}")
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_history_index(raw: &str) -> Option<u32> {
+    raw.strip_prefix(HISTORY_INDEX_PREFIX)?.parse::<u32>().ok()
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn history_restore_delta(target_index: Option<u32>, current_index: Option<u32>) -> Option<i32> {
+    let delta = i64::from(target_index?) - i64::from(current_index?);
+    if delta == 0 {
+        return None;
+    }
+    i32::try_from(delta).ok()
+}
+
+fn history_state_for_index(index: u32) -> wasm_bindgen::JsValue {
+    wasm_bindgen::JsValue::from_str(&encode_history_index(index))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_history_index() -> Option<u32> {
+    let state = web_sys::window()?.history().ok()?.state().ok()?;
+    parse_history_index(&state.as_string()?)
+}
+
+fn push_history_route(route: &str, index: u32) {
     let path = path_for_route(route);
     if let Some(window) = web_sys::window() {
         if let Ok(history) = window.history() {
-            let _ = history.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+            let _ = history.push_state_with_url(&history_state_for_index(index), "", Some(&path));
         }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn replace_history_route(route: &str) {
+fn replace_history_route(route: &str, index: u32) {
     let path = path_for_route(route);
     if let Some(window) = web_sys::window() {
         if let Ok(history) = window.history() {
-            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+            let _ =
+                history.replace_state_with_url(&history_state_for_index(index), "", Some(&path));
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn restore_history_entry(
+    route: &str,
+    target_index: u32,
+    current_index: Option<u32>,
+    restoring_to_index: StoredValue<Option<u32>>,
+    history_index: StoredValue<u32>,
+) {
+    if restoring_to_index.get_value() == Some(target_index) {
+        return;
+    }
+    if let Some(delta) = history_restore_delta(Some(target_index), current_index) {
+        if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
+            restoring_to_index.set_value(Some(target_index));
+            if history.go_with_delta(delta).is_ok() {
+                return;
+            }
+            restoring_to_index.set_value(None);
+        }
+    }
+    if route_for_path(&current_route()) != route {
+        let next = target_index.saturating_add(1);
+        push_history_route(route, next);
+        history_index.set_value(next);
     }
 }
 
@@ -103,7 +161,9 @@ enum PendingNav {
     #[cfg(target_arch = "wasm32")]
     Pop {
         from: String,
+        from_index: u32,
         to: String,
+        to_index: Option<u32>,
     },
     Logout,
 }
@@ -256,6 +316,23 @@ pub fn App() -> impl IntoView {
     let (active_resource, set_active_resource) = signal(route_for_path(&current_route()));
     let cmd_open = shortcuts.command_palette;
 
+    #[cfg(target_arch = "wasm32")]
+    let initial_history_index = {
+        if let Some(existing) = current_history_index() {
+            existing
+        } else {
+            if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
+                let _ = history.replace_state_with_url(&history_state_for_index(0), "", None);
+            }
+            0
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let initial_history_index = 0u32;
+    let history_index = StoredValue::new(initial_history_index);
+    #[cfg(target_arch = "wasm32")]
+    let restoring_to_index = StoredValue::new(Option::<u32>::None);
+
     let pending_nav = StoredValue::new(Option::<PendingNav>::None);
     let commit_nav = Callback::new(move |_| {
         let Some(action) = pending_nav.try_update_value(Option::take).flatten() else {
@@ -263,14 +340,40 @@ pub fn App() -> impl IntoView {
         };
         match action {
             PendingNav::Push(resource) => {
+                #[cfg(target_arch = "wasm32")]
+                restoring_to_index.set_value(None);
+                let next_index = history_index.get_value().saturating_add(1);
+                history_index.set_value(next_index);
                 set_active_resource.set(resource.clone());
-                push_history_route(&resource);
+                push_history_route(&resource, next_index);
             }
             #[cfg(target_arch = "wasm32")]
-            PendingNav::Pop { to, .. } => {
+            PendingNav::Pop { to, to_index, .. } => {
                 set_active_resource.set(to.clone());
-                if route_for_path(&current_route()) != to {
-                    replace_history_route(&to);
+                let cur_idx = current_history_index();
+                if let Some(target_idx) = to_index {
+                    history_index.set_value(target_idx);
+                    if cur_idx == Some(target_idx) {
+                        restoring_to_index.set_value(None);
+                    } else {
+                        if let Some(delta) = history_restore_delta(Some(target_idx), cur_idx) {
+                            if let Some(history) =
+                                web_sys::window().and_then(|window| window.history().ok())
+                            {
+                                restoring_to_index.set_value(Some(target_idx));
+                                if history.go_with_delta(delta).is_ok() {
+                                    return;
+                                }
+                                restoring_to_index.set_value(None);
+                            }
+                        }
+                        replace_history_route(&to, target_idx);
+                    }
+                } else {
+                    restoring_to_index.set_value(None);
+                    if route_for_path(&current_route()) != to {
+                        replace_history_route(&to, cur_idx.unwrap_or(0));
+                    }
                 }
             }
             PendingNav::Logout => {
@@ -299,9 +402,19 @@ pub fn App() -> impl IntoView {
     let cancel_nav = Callback::new(move |_| {
         let action = pending_nav.try_update_value(Option::take).flatten();
         #[cfg(target_arch = "wasm32")]
-        if let Some(PendingNav::Pop { from, .. }) = action {
-            if route_for_path(&current_route()) != from {
-                push_history_route(&from);
+        if let Some(PendingNav::Pop {
+            from, from_index, ..
+        }) = action
+        {
+            let cur_idx = current_history_index();
+            if cur_idx != Some(from_index) || route_for_path(&current_route()) != from {
+                restore_history_entry(
+                    &from,
+                    from_index,
+                    cur_idx,
+                    restoring_to_index,
+                    history_index,
+                );
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -327,18 +440,38 @@ pub fn App() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         let popstate_handle = window_event_listener_untyped("popstate", move |_| {
+            let landed_index = current_history_index();
+            if let Some(expected) = restoring_to_index.get_value() {
+                restoring_to_index.set_value(None);
+                if landed_index == Some(expected) {
+                    history_index.set_value(expected);
+                    return;
+                }
+            }
             let target = route_for_path(&current_route());
             let current = active_resource.get_untracked();
-            if target == current {
+            let from_index = history_index.get_value();
+            if unsaved_guard.prompt_open_signal().get_untracked() {
+                restore_history_entry(
+                    &current,
+                    from_index,
+                    landed_index,
+                    restoring_to_index,
+                    history_index,
+                );
                 return;
             }
-            if unsaved_guard.prompt_open_signal().get_untracked() {
-                push_history_route(&current);
+            if target == current {
+                if let Some(idx) = landed_index {
+                    history_index.set_value(idx);
+                }
                 return;
             }
             request_nav.run(PendingNav::Pop {
                 from: current,
+                from_index,
                 to: target,
+                to_index: landed_index,
             });
         });
         on_cleanup(move || popstate_handle.remove());
@@ -721,4 +854,25 @@ pub fn App() -> impl IntoView {
 fn main() {
     console_error_panic_hook::set_once();
     leptos::mount::mount_to_body(App);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_history_index, history_restore_delta, parse_history_index};
+
+    #[test]
+    fn history_index_round_trips_and_computes_restore_deltas() {
+        assert_eq!(encode_history_index(0), "ra-nav-idx:0");
+        assert_eq!(parse_history_index(&encode_history_index(42)), Some(42));
+        assert_eq!(parse_history_index("42"), None);
+        assert_eq!(parse_history_index("ra-nav-idx:-1"), None);
+        assert_eq!(parse_history_index("ra-nav-idx:abc"), None);
+
+        // Back from 2 to 1 restores with +1; forward from 1 to 3 restores with -2.
+        assert_eq!(history_restore_delta(Some(2), Some(1)), Some(1));
+        assert_eq!(history_restore_delta(Some(1), Some(3)), Some(-2));
+        assert_eq!(history_restore_delta(Some(2), Some(2)), None);
+        assert_eq!(history_restore_delta(Some(2), None), None);
+        assert_eq!(history_restore_delta(None, Some(1)), None);
+    }
 }

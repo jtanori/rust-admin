@@ -206,9 +206,12 @@ When reopening a record with a stored draft that differs from the current
 record, `ResourcePage<T>` displays a recovery banner with **Restore** (calls
 `replace_values`, keeping the baseline on the server record) and **Discard**.
 Drafts survive reloads and failed saves, and are removed once a matching save
-succeeds (single-tab best-effort `clear_form_draft_if_matches`) or when the
-user explicitly discards the draft or confirms discarding changes in the drawer.
-Drafts written by an unsupported newer schema version are preserved untouched.
+succeeds (single-tab best-effort `clear_form_draft_if_matches`, skipped in
+`AutoSaveMode::Off`), when the user reverts edits back to the clean baseline
+(for drafts written in the current session), or when the user explicitly
+discards the draft or confirms discarding changes in the drawer. Drafts written
+by an unsupported schema version are preserved untouched and are not overwritten
+by older bundles (save manually instead).
 
 ### Guarding drawer dismissal & app navigation
 
