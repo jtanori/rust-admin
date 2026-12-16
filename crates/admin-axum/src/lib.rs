@@ -307,18 +307,32 @@ fn rpc_executor() -> Result<&'static tokio::sync::mpsc::UnboundedSender<RpcJob>,
     if let Some(tx) = EXECUTOR.get() {
         return Ok(tx);
     }
-    // Fallible startup: build the runtime and spawn the worker BEFORE
-    // publishing the sender, so a failed initialization is reported to
-    // this caller and retried by the next one instead of caching a
-    // disconnected channel that turns every later RPC into a 500.
+    // Fallible startup: the runtime is built INSIDE the worker thread and
+    // its sender is published only after the worker acknowledges readiness,
+    // so a failed initialization is reported to this caller and retried by
+    // the next one instead of caching a dead channel — and a runtime is
+    // never dropped on this (request) thread, which would panic instead of
+    // returning the mapped error.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RpcJob>();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| DataError::Custom(format!("rpc executor runtime: {error}")))?;
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     std::thread::Builder::new()
         .name("rust-admin-rpc".to_string())
         .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = started_tx.send(Err(format!("rpc executor runtime: {error}")));
+                    return;
+                }
+            };
+            if started_tx.send(Ok(())).is_err() {
+                // The first caller gave up before the worker was ready;
+                // nothing was published, so the next call starts over.
+                return;
+            }
             runtime.block_on(async move {
                 // `invoke_rpc_*` futures are `?Send`, so jobs run via
                 // `spawn_local` on this thread's LocalSet; the runtime
@@ -347,6 +361,22 @@ fn rpc_executor() -> Result<&'static tokio::sync::mpsc::UnboundedSender<RpcJob>,
             });
         })
         .map_err(|error| DataError::Custom(format!("rpc executor thread: {error}")))?;
+    // Wait for the worker's startup acknowledgement without blocking the
+    // async context (`blocking_recv` would panic here): the thread either
+    // reports a build failure — nothing published, retried by the next
+    // call — or is ready to receive jobs.
+    let started = loop {
+        match started_rx.try_recv() {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                break Err("rpc executor thread exited during startup".to_string());
+            }
+        }
+    };
+    started.map_err(DataError::Custom)?;
     // Concurrent first calls may each build a worker; the loser's sender
     // drops here, its receiver closes, and that thread exits immediately.
     Ok(EXECUTOR.get_or_init(|| tx))
@@ -412,8 +442,20 @@ async fn invoke_rpc(
             "RPC dispatch requires signed sessions; call secure_auth/with_auth_service, or opt in explicitly with AdminAxumRouter::allow_rpc_in_development()".to_string(),
         ));
     }
-    let Some(role) = state.auth.role(&headers) else {
-        return Err(unauthorized());
+    // One authenticated snapshot per request: resolving the role and the
+    // subject from separate lookups could straddle a token expiry and hand
+    // the provider a valid role with `subject: None` — a shape reserved
+    // for development-header mode. Session mode's `role()` is exactly
+    // `user().map(role)`, so deriving both from one `user()` result loses
+    // nothing; a failed session still 401s through the `role()` fallback.
+    let (role, subject) = match state.auth.user(&headers) {
+        Some(user) => (user.role, Some(user.id)),
+        None => {
+            let Some(role) = state.auth.role(&headers) else {
+                return Err(unauthorized());
+            };
+            (role, None)
+        }
     };
     if !role.can_create() {
         return Err(deny(role, "invoke rpc actions"));
@@ -425,10 +467,7 @@ async fn invoke_rpc(
         )
     })?;
 
-    let caller = RpcCaller {
-        role,
-        subject: state.auth.user(&headers).map(|user| user.id),
-    };
+    let caller = RpcCaller { role, subject };
     let payload = request.payload.unwrap_or(serde_json::Value::Null);
     dispatch_rpc(
         state.provider.clone(),
