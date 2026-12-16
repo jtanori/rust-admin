@@ -294,12 +294,20 @@ pub struct ManyQuery {
 
 /// The grid emits at most one key per visible column; chains longer than
 /// this can only come from a pathological query string whose sole effect is
-/// inflating the per-row tie-break work before pagination.
+/// inflating the per-row tie-break work before pagination. The bound is
+/// published in the OpenAPI document (`maxItems`) and over-limit requests
+/// are rejected — never silently truncated, so a client can always observe
+/// whether its requested tie-breakers were applied.
 const MAX_SORT_CHAIN: usize = 64;
 
-/// Bounds a parsed list query's sort chain (see [`MAX_SORT_CHAIN`]).
-fn bound_sort_chain(query: &mut RestListQuery) {
-    query.sorts.truncate(MAX_SORT_CHAIN);
+/// Enforces [`MAX_SORT_CHAIN`] on a parsed list query.
+fn bound_sort_chain(query: &RestListQuery) -> Result<(), String> {
+    if query.sorts.len() > MAX_SORT_CHAIN {
+        return Err(format!(
+            "sort chain exceeds the maximum of {MAX_SORT_CHAIN} keys"
+        ));
+    }
+    Ok(())
 }
 
 async fn list_records<T>(
@@ -314,8 +322,8 @@ where
     T: AdminResource + Serialize + DeserializeOwned,
 {
     state.ensure_read(&headers)?;
-    let mut query = list_query_from_pairs(params);
-    bound_sort_chain(&mut query);
+    let query = list_query_from_pairs(params);
+    bound_sort_chain(&query).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state.backend.list(&query).await.map(Json).map_err(to_http)
 }
 
@@ -802,12 +810,18 @@ mod tests {
                 order: admin_core::SortOrder::Asc,
             })
             .collect();
-        let mut query = RestListQuery {
+        let query = RestListQuery {
             sorts,
             ..Default::default()
         };
-        bound_sort_chain(&mut query);
-        assert_eq!(query.sorts.len(), MAX_SORT_CHAIN);
+        let error = bound_sort_chain(&query).expect_err("over-limit chain must be rejected");
+        assert!(error.contains(&MAX_SORT_CHAIN.to_string()), "{error}");
+
+        let within = RestListQuery {
+            sorts: query.sorts.into_iter().take(MAX_SORT_CHAIN).collect(),
+            ..Default::default()
+        };
+        assert!(bound_sort_chain(&within).is_ok());
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

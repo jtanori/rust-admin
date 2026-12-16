@@ -358,7 +358,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
     // Persist every presentation change so a reload restores it.
     Effect::new(move |_| {
-        let mut preferences = preferences.get_value();
+        // Re-read storage instead of the mount-time StoredValue: other
+        // writers (the theme toggle) persist without touching it, so a
+        // snapshot would roll their newer values back on our next write.
+        let mut preferences = load_preferences();
         preferences.density = density.get();
         preferences
             .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());

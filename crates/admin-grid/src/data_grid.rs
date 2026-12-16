@@ -405,8 +405,8 @@ pub fn virtual_data_grid<T: AdminResource>(
                 <table class="w-full border-collapse text-left text-sm">
                     <thead class="sticky top-0 z-20 select-none border-b border-zinc-200 bg-zinc-50 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
                         <tr>
-                            <th class="w-6 p-1 text-center"></th>
-                            <th class="w-10 p-3 text-center">
+                            <th class="sticky left-0 z-30 w-6 p-1 text-center"></th>
+                            <th class="sticky left-6 z-30 w-10 p-3 text-center">
                                 <Checkbox
                                     checked=crate::selection::all_selected(data, selection)
                                     on_change=Callback::new(move |checked| {
@@ -648,7 +648,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                 style=move || format!("height: {:.0}px;", effective_row_height.get())
                                                 class="group transition-colors hover:bg-zinc-50/80 dark:hover:bg-zinc-900/50"
                                             >
-                                                <td class="p-1 text-center">
+                                                <td class="sticky left-0 z-10 bg-white p-1 text-center dark:bg-zinc-950">
                                                     <button
                                                         type="button"
                                                         class="cursor-pointer text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
@@ -667,7 +667,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                         {move || if is_expanded.get() { "▾" } else { "▸" }}
                                                     </button>
                                                 </td>
-                                                <td class="px-3 text-center">
+                                                <td class="sticky left-6 z-10 bg-white px-3 text-center dark:bg-zinc-950">
                                                     <Checkbox
                                                         checked=crate::selection::row_selected(selection, id_for_check.clone())
                                                         on_change=Callback::new(move |_| selection.toggle(id_for_toggle.clone()))
@@ -929,8 +929,8 @@ pub fn virtual_data_grid<T: AdminResource>(
 
                     <tfoot class="sticky bottom-0 z-20 border-t border-zinc-200 bg-zinc-50/95 text-xs font-medium text-zinc-600 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-300">
                         <tr>
-                            <td></td>
-                            <td class="px-3 py-2"></td>
+                            <td class="sticky left-0 z-10"></td>
+                            <td class="sticky left-6 z-10 px-3 py-2"></td>
                             {move || ordered_columns
                                 .get()
                                 .iter()
