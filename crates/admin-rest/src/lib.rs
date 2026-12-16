@@ -96,7 +96,12 @@ impl RestDataProvider {
     }
 
     fn url_item(&self, resource: &str, id: &RecordId) -> String {
-        format!("{}/{}/{}", self.base_url, resource, id)
+        format!(
+            "{}/{}/{}",
+            self.base_url,
+            resource,
+            encode_path_segment(&id.to_string())
+        )
     }
 
     async fn decode<T: serde::de::DeserializeOwned>(
@@ -390,6 +395,14 @@ impl ResilientDataProvider {
     }
 }
 
+/// Returns `true` when a failed remote read may transition to and fall back on
+/// the local store: only on network failures within the same `source_epoch` so
+/// `NotFound`/`Forbidden` responses and superseded epochs never mask remote
+/// errors with local records.
+fn should_fallback_read(error: &DataError, start_epoch: u64, current_epoch: u64) -> bool {
+    matches!(error, DataError::Network(_)) && start_epoch == current_epoch
+}
+
 #[async_trait(?Send)]
 impl DataProvider for ResilientDataProvider {
     async fn get_list_raw(
@@ -422,15 +435,17 @@ impl DataProvider for ResilientDataProvider {
         resource: &str,
         id: &RecordId,
     ) -> Result<serde_json::Value, DataError> {
-        if !self.live.get_untracked() {
+        let (start_epoch, is_live) = self.snapshot_state();
+        if !is_live {
             return self.local.get_one_raw(resource, id).await;
         }
         match self.remote.get_one_raw(resource, id).await {
             Ok(value) => Ok(value),
-            Err(error) => {
+            Err(error) if should_fallback_read(&error, start_epoch, self.source_epoch()) => {
                 self.go_offline(&error);
                 self.local.get_one_raw(resource, id).await
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -573,6 +588,23 @@ impl DataProvider for ResilientDataProvider {
     }
 }
 
+/// Percent-encodes a single URL path segment per RFC 3986 unreserved characters
+/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+fn encode_path_segment(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,5 +724,58 @@ mod tests {
         assert!(stale_reconnect.is_err());
 
         assert_eq!(*events.lock().unwrap(), vec![(false, 0), (true, 1)]);
+
+        // Read fallback is restricted to network errors in the same source epoch.
+        assert!(should_fallback_read(
+            &DataError::Network("down".into()),
+            2,
+            2
+        ));
+        assert!(!should_fallback_read(
+            &DataError::Network("down".into()),
+            1,
+            2
+        ));
+        assert!(!should_fallback_read(
+            &DataError::NotFound("1".into()),
+            2,
+            2
+        ));
+        assert!(!should_fallback_read(
+            &DataError::Unauthorized("1".into()),
+            2,
+            2
+        ));
+        assert!(!should_fallback_read(
+            &DataError::Serialization("bad json".into()),
+            2,
+            2
+        ));
+        assert!(!should_fallback_read(
+            &DataError::Custom("HTTP 500".into()),
+            2,
+            2
+        ));
+    }
+
+    #[test]
+    fn url_item_percent_encodes_reserved_segment_bytes() {
+        let provider = RestDataProvider::new("http://127.0.0.1:3000/api");
+        assert_eq!(
+            provider.url_item("products", &RecordId::Number(42)),
+            "http://127.0.0.1:3000/api/products/42"
+        );
+        assert_eq!(
+            provider.url_item("products", &RecordId::String("item#1".into())),
+            "http://127.0.0.1:3000/api/products/item%231"
+        );
+        assert_eq!(
+            provider.url_item("products", &RecordId::String("a/b?c=1&d=%20".into())),
+            "http://127.0.0.1:3000/api/products/a%2Fb%3Fc%3D1%26d%3D%2520"
+        );
+        assert_eq!(
+            provider.url_item("products", &RecordId::String("café-1.0_~".into())),
+            "http://127.0.0.1:3000/api/products/caf%C3%A9-1.0_~"
+        );
     }
 }

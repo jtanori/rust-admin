@@ -70,6 +70,7 @@ web-sys = { version = "0.3", features = [
     "KeyboardEvent",
     "MouseEvent",
     "PointerEvent",
+    "ClipboardEvent",
     "DomTokenList",
     "Performance",
     "Blob",
