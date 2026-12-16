@@ -128,30 +128,146 @@ fn replace_history_route(route: &str, index: u32) {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredHistoryTarget {
+    route: String,
+    index: Option<u32>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HistoryRestoreState {
+    restoring_to: Option<u32>,
+    deferred_target: Option<DeferredHistoryTarget>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PopStateAction {
+    /// Self-triggered restoration landed; adopt `index` and do not re-dispatch.
+    Settled(u32),
+    /// Self-triggered restoration landed; now transition to the deferred target.
+    ApplyDeferred {
+        landed: u32,
+        target: DeferredHistoryTarget,
+    },
+    /// User-initiated or unrelated traversal; run normal popstate handling.
+    HandleUser,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl HistoryRestoreState {
+    fn clear(&mut self) {
+        self.restoring_to = None;
+        self.deferred_target = None;
+    }
+
+    /// Returns `true` if the target was deferred behind an in-flight restore.
+    fn defer_if_restoring(&mut self, route: &str, index: Option<u32>) -> bool {
+        let Some(pending) = self.restoring_to else {
+            return false;
+        };
+        if index == Some(pending) {
+            self.deferred_target = None;
+        } else {
+            self.deferred_target = Some(DeferredHistoryTarget {
+                route: route.to_string(),
+                index,
+            });
+        }
+        true
+    }
+
+    fn on_popstate(&mut self, landed_index: Option<u32>) -> PopStateAction {
+        let Some(expected) = self.restoring_to else {
+            return PopStateAction::HandleUser;
+        };
+        if landed_index == Some(expected) {
+            self.restoring_to = None;
+            if let Some(target) = self.deferred_target.take() {
+                PopStateAction::ApplyDeferred {
+                    landed: expected,
+                    target,
+                }
+            } else {
+                PopStateAction::Settled(expected)
+            }
+        } else {
+            self.clear();
+            PopStateAction::HandleUser
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn restore_history_entry(
     route: &str,
     target_index: u32,
     current_index: Option<u32>,
-    restoring_to_index: StoredValue<Option<u32>>,
+    restore_state: StoredValue<HistoryRestoreState>,
     history_index: StoredValue<u32>,
 ) {
-    if restoring_to_index.get_value() == Some(target_index) {
+    let deferred =
+        restore_state.try_update_value(|state| state.defer_if_restoring(route, Some(target_index)));
+    if deferred == Some(true) {
         return;
     }
     if let Some(delta) = history_restore_delta(Some(target_index), current_index) {
         if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
-            restoring_to_index.set_value(Some(target_index));
+            restore_state.update_value(|state| {
+                state.restoring_to = Some(target_index);
+                state.deferred_target = None;
+            });
             if history.go_with_delta(delta).is_ok() {
                 return;
             }
-            restoring_to_index.set_value(None);
+            restore_state.update_value(HistoryRestoreState::clear);
         }
     }
     if route_for_path(&current_route()) != route {
         let next = target_index.saturating_add(1);
         push_history_route(route, next);
         history_index.set_value(next);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_committed_pop(
+    route: &str,
+    to_index: Option<u32>,
+    current_index: Option<u32>,
+    restore_state: StoredValue<HistoryRestoreState>,
+    history_index: StoredValue<u32>,
+) {
+    let deferred =
+        restore_state.try_update_value(|state| state.defer_if_restoring(route, to_index));
+    if deferred == Some(true) {
+        return;
+    }
+    if let Some(target_idx) = to_index {
+        history_index.set_value(target_idx);
+        if current_index != Some(target_idx) {
+            if let Some(delta) = history_restore_delta(Some(target_idx), current_index) {
+                if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
+                    restore_state.update_value(|state| {
+                        state.restoring_to = Some(target_idx);
+                        state.deferred_target = None;
+                    });
+                    if history.go_with_delta(delta).is_ok() {
+                        return;
+                    }
+                    restore_state.update_value(HistoryRestoreState::clear);
+                }
+            }
+            replace_history_route(route, target_idx);
+        }
+    } else {
+        let idx = current_index.unwrap_or(0);
+        history_index.set_value(idx);
+        if route_for_path(&current_route()) != route {
+            replace_history_route(route, idx);
+        }
     }
 }
 
@@ -331,7 +447,7 @@ pub fn App() -> impl IntoView {
     let initial_history_index = 0u32;
     let history_index = StoredValue::new(initial_history_index);
     #[cfg(target_arch = "wasm32")]
-    let restoring_to_index = StoredValue::new(Option::<u32>::None);
+    let restore_state = StoredValue::new(HistoryRestoreState::default());
 
     let pending_nav = StoredValue::new(Option::<PendingNav>::None);
     let commit_nav = Callback::new(move |_| {
@@ -341,7 +457,7 @@ pub fn App() -> impl IntoView {
         match action {
             PendingNav::Push(resource) => {
                 #[cfg(target_arch = "wasm32")]
-                restoring_to_index.set_value(None);
+                restore_state.update_value(HistoryRestoreState::clear);
                 let next_index = history_index.get_value().saturating_add(1);
                 history_index.set_value(next_index);
                 set_active_resource.set(resource.clone());
@@ -350,31 +466,13 @@ pub fn App() -> impl IntoView {
             #[cfg(target_arch = "wasm32")]
             PendingNav::Pop { to, to_index, .. } => {
                 set_active_resource.set(to.clone());
-                let cur_idx = current_history_index();
-                if let Some(target_idx) = to_index {
-                    history_index.set_value(target_idx);
-                    if cur_idx == Some(target_idx) {
-                        restoring_to_index.set_value(None);
-                    } else {
-                        if let Some(delta) = history_restore_delta(Some(target_idx), cur_idx) {
-                            if let Some(history) =
-                                web_sys::window().and_then(|window| window.history().ok())
-                            {
-                                restoring_to_index.set_value(Some(target_idx));
-                                if history.go_with_delta(delta).is_ok() {
-                                    return;
-                                }
-                                restoring_to_index.set_value(None);
-                            }
-                        }
-                        replace_history_route(&to, target_idx);
-                    }
-                } else {
-                    restoring_to_index.set_value(None);
-                    if route_for_path(&current_route()) != to {
-                        replace_history_route(&to, cur_idx.unwrap_or(0));
-                    }
-                }
+                apply_committed_pop(
+                    &to,
+                    to_index,
+                    current_history_index(),
+                    restore_state,
+                    history_index,
+                );
             }
             PendingNav::Logout => {
                 if let Some(user) = auth.current() {
@@ -408,13 +506,7 @@ pub fn App() -> impl IntoView {
         {
             let cur_idx = current_history_index();
             if cur_idx != Some(from_index) || route_for_path(&current_route()) != from {
-                restore_history_entry(
-                    &from,
-                    from_index,
-                    cur_idx,
-                    restoring_to_index,
-                    history_index,
-                );
+                restore_history_entry(&from, from_index, cur_idx, restore_state, history_index);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -441,12 +533,26 @@ pub fn App() -> impl IntoView {
     {
         let popstate_handle = window_event_listener_untyped("popstate", move |_| {
             let landed_index = current_history_index();
-            if let Some(expected) = restoring_to_index.get_value() {
-                restoring_to_index.set_value(None);
-                if landed_index == Some(expected) {
-                    history_index.set_value(expected);
+            let action = restore_state
+                .try_update_value(|state| state.on_popstate(landed_index))
+                .unwrap_or(PopStateAction::HandleUser);
+            match action {
+                PopStateAction::Settled(index) => {
+                    history_index.set_value(index);
                     return;
                 }
+                PopStateAction::ApplyDeferred { landed, target } => {
+                    history_index.set_value(landed);
+                    apply_committed_pop(
+                        &target.route,
+                        target.index,
+                        Some(landed),
+                        restore_state,
+                        history_index,
+                    );
+                    return;
+                }
+                PopStateAction::HandleUser => {}
             }
             let target = route_for_path(&current_route());
             let current = active_resource.get_untracked();
@@ -456,7 +562,7 @@ pub fn App() -> impl IntoView {
                     &current,
                     from_index,
                     landed_index,
-                    restoring_to_index,
+                    restore_state,
                     history_index,
                 );
                 return;
@@ -858,7 +964,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_history_index, history_restore_delta, parse_history_index};
+    use super::{
+        encode_history_index, history_restore_delta, parse_history_index, DeferredHistoryTarget,
+        HistoryRestoreState, PopStateAction,
+    };
 
     #[test]
     fn history_index_round_trips_and_computes_restore_deltas() {
@@ -874,5 +983,49 @@ mod tests {
         assert_eq!(history_restore_delta(Some(2), Some(2)), None);
         assert_eq!(history_restore_delta(Some(2), None), None);
         assert_eq!(history_restore_delta(None, Some(1)), None);
+    }
+
+    #[test]
+    fn history_restore_state_defers_confirmed_leave_until_restore_lands() {
+        let mut state = HistoryRestoreState::default();
+        // Idle: does not defer, popstate is user-initiated.
+        assert!(!state.defer_if_restoring("products", Some(2)));
+        assert_eq!(state.on_popstate(Some(2)), PopStateAction::HandleUser);
+
+        // Overlapping Back queued a restore to Orders (3); Leave to Products (2)
+        // arrives before the restore's popstate fires.
+        state.restoring_to = Some(3);
+        assert!(state.defer_if_restoring("products", Some(2)));
+        assert_eq!(state.restoring_to, Some(3));
+
+        // When Orders (3) lands, it is suppressed and triggers the deferred
+        // transition to Products (2) with delta -1 (2 - 3).
+        assert_eq!(
+            state.on_popstate(Some(3)),
+            PopStateAction::ApplyDeferred {
+                landed: 3,
+                target: DeferredHistoryTarget {
+                    route: "products".to_string(),
+                    index: Some(2),
+                },
+            }
+        );
+        assert_eq!(history_restore_delta(Some(2), Some(3)), Some(-1));
+
+        // Second traversal settles at Products (2).
+        state.restoring_to = Some(2);
+        assert_eq!(state.on_popstate(Some(2)), PopStateAction::Settled(2));
+        assert_eq!(state, HistoryRestoreState::default());
+
+        // Deferring to the already-pending target clears any older deferred target.
+        state.restoring_to = Some(3);
+        assert!(state.defer_if_restoring("products", Some(2)));
+        assert!(state.defer_if_restoring("orders", Some(3)));
+        assert_eq!(state.deferred_target, None);
+
+        // An unexpected popstate resets pending state so explicit user navigation proceeds.
+        assert!(state.defer_if_restoring("products", Some(2)));
+        assert_eq!(state.on_popstate(Some(0)), PopStateAction::HandleUser);
+        assert_eq!(state, HistoryRestoreState::default());
     }
 }
