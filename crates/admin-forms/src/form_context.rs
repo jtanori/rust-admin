@@ -21,7 +21,12 @@ pub struct FormContext<T: Clone + PartialEq + Send + Sync + 'static> {
     pub is_submitting: ReadSignal<bool>,
     pub set_is_submitting: WriteSignal<bool>,
     pub is_dirty: Memo<bool>,
+    /// Snapshot originally passed to [`FormContext::new`]. Kept immutable for
+    /// backwards compatibility; [`is_dirty`](Self::is_dirty) and
+    /// [`reset`](Self::reset) compare against the reactive baseline updated by
+    /// [`mark_clean`](Self::mark_clean).
     pub initial_values: T,
+    baseline: RwSignal<T>,
     validator: Option<ValidatorFn<T>>,
 }
 
@@ -32,8 +37,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> FormContext<T> {
         let (touched, set_touched) = signal(HashSet::new());
         let (is_submitting, set_is_submitting) = signal(false);
 
-        let baseline = initial.clone();
-        let is_dirty = Memo::new(move |_| values.get() != baseline);
+        let baseline = RwSignal::new(initial.clone());
+        let is_dirty =
+            Memo::new(move |_| values.with(|current| baseline.with(|base| current != base)));
 
         Self {
             values,
@@ -46,6 +52,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> FormContext<T> {
             set_is_submitting,
             is_dirty,
             initial_values: initial,
+            baseline,
             validator: None,
         }
     }
@@ -150,8 +157,41 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> FormContext<T> {
         Vec::new()
     }
 
+    /// Runs the validator against the current snapshot without mutating
+    /// `touched` or `errors`, returning `true` when valid (or when no validator
+    /// is registered). Used by background autosave so untouched fields are not
+    /// highlighted while the user is still filling out a form.
+    pub fn check_valid(&self) -> bool {
+        let Some(validator) = &self.validator else {
+            return true;
+        };
+        self.values
+            .with_untracked(|snapshot| validator(snapshot).is_ok())
+    }
+
+    /// Advances the clean baseline to `saved` without overwriting `values`.
+    ///
+    /// If the user kept editing while an async save was in flight, `values`
+    /// still differs from `saved` and [`is_dirty`](Self::is_dirty) stays
+    /// `true`. Safe to call after the owning reactive scope is disposed.
+    pub fn mark_clean(&self, saved: T) {
+        let _ = self.baseline.try_set(saved);
+    }
+
+    /// Replaces the current `values` without changing the clean baseline, and
+    /// clears stale `errors` and `touched` markers (e.g. when restoring a
+    /// saved draft onto a freshly loaded record).
+    pub fn replace_values(&self, next: T) {
+        self.set_values.set(next);
+        self.set_errors.set(FieldErrors::new());
+        self.set_touched.set(HashSet::new());
+    }
+
+    /// Restores `values` to the latest clean baseline (updated by
+    /// [`mark_clean`](Self::mark_clean)) and clears `errors`, `touched`, and
+    /// `is_submitting`.
     pub fn reset(&self) {
-        self.set_values.set(self.initial_values.clone());
+        self.set_values.set(self.baseline.get_untracked());
         self.set_errors.set(FieldErrors::new());
         self.set_touched.set(HashSet::new());
         self.set_is_submitting.set(false);
@@ -159,5 +199,94 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> FormContext<T> {
 
     pub fn is_valid(&self) -> bool {
         self.errors.with(|errors| errors.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validation::ValidationCollector;
+
+    fn make_validator() -> ValidatorFn<String> {
+        Arc::new(|value: &String| {
+            let mut v = ValidationCollector::new();
+            v.check("name", value.trim().len() >= 3, "too short");
+            v.finish()
+        })
+    }
+
+    #[test]
+    fn mark_clean_updates_baseline_without_clobbering_newer_edits() {
+        let owner = Owner::new();
+        owner.set();
+
+        let form = FormContext::new("Ada".to_string());
+        assert!(!form.is_dirty.get_untracked());
+
+        form.set_values.set("Grace".to_string());
+        assert!(form.is_dirty.get_untracked());
+
+        // User kept typing while "Grace" was saving in flight.
+        form.set_values.set("Grace Hopper".to_string());
+        form.mark_clean("Grace".to_string());
+        assert!(form.is_dirty.get_untracked());
+        assert_eq!(form.values.get_untracked(), "Grace Hopper");
+
+        // Reset returns to the committed baseline, not the original initial value.
+        form.reset();
+        assert_eq!(form.values.get_untracked(), "Grace");
+        assert!(!form.is_dirty.get_untracked());
+
+        // Matching the saved snapshot flips `is_dirty` straight to `false`.
+        form.set_values.set("Margaret".to_string());
+        form.mark_clean("Margaret".to_string());
+        assert!(!form.is_dirty.get_untracked());
+    }
+
+    #[test]
+    fn replace_values_preserves_baseline_and_clears_stale_errors() {
+        let owner = Owner::new();
+        owner.set();
+
+        let form = FormContext::new("Ada".to_string()).with_validator(make_validator());
+        form.set_values.set("A".to_string());
+        assert!(form.validate_all().is_err());
+        assert!(form.get_field_error("name").is_some());
+
+        form.replace_values("Grace".to_string());
+        assert!(form.is_dirty.get_untracked());
+        assert!(form.errors.with_untracked(FieldErrors::is_empty));
+        assert!(form.touched.with_untracked(HashSet::is_empty));
+        assert_eq!(form.get_field_error("name"), None);
+
+        // Restoring a snapshot equal to the baseline stays clean.
+        form.replace_values("Ada".to_string());
+        assert!(!form.is_dirty.get_untracked());
+    }
+
+    #[test]
+    fn check_valid_does_not_touch_fields_or_record_errors() {
+        let owner = Owner::new();
+        owner.set();
+
+        let unvalidated = FormContext::new(String::new());
+        assert!(unvalidated.check_valid());
+
+        let form = FormContext::new("A".to_string()).with_validator(make_validator());
+        assert!(!form.check_valid());
+        assert!(form.errors.with_untracked(FieldErrors::is_empty));
+        assert!(form.touched.with_untracked(HashSet::is_empty));
+        assert_eq!(form.get_field_error("name"), None);
+
+        form.set_values.set("Ada".to_string());
+        assert!(form.check_valid());
+    }
+
+    #[test]
+    fn mark_clean_is_a_noop_after_owner_disposal() {
+        let owner = Owner::new();
+        let form = owner.with(|| FormContext::new("Ada".to_string()));
+        owner.cleanup();
+        form.mark_clean("Grace".to_string());
     }
 }
