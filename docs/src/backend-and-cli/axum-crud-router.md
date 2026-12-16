@@ -84,7 +84,9 @@ Semantics:
 * **503** when `MAX_CONCURRENT_RPC` actions are already running; admission
   permits are held for the whole execution, not just while a caller waits.
 * Provider errors travel through the standard mapping: `NotFound` → 404,
-  `Serialization` → 400, everything else → 500.
+  `Unauthorized` → 401 (a provider-side auth failure, distinct from the
+  router's own session gate above), `Serialization` → 400, everything
+  else → 500.
 
 Dispatch runs on a process-wide executor thread: the provider's
 `async_trait(?Send)` future (WASM providers hold gloo/web-sys state) hops
