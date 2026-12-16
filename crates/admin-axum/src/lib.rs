@@ -32,7 +32,7 @@ pub mod setup;
 pub mod switch;
 
 use admin_auth::{AuthMode, AuthService, SessionSigner};
-use admin_core::querying::list_query_from_pairs;
+use admin_core::querying::{list_query_from_pairs, MAX_SORT_CHAIN};
 use admin_core::{
     AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
     RestListQuery, Role,
@@ -291,14 +291,6 @@ where
 pub struct ManyQuery {
     pub ids: String,
 }
-
-/// The grid emits at most one key per visible column; chains longer than
-/// this can only come from a pathological query string whose sole effect is
-/// inflating the per-row tie-break work before pagination. The bound is
-/// published in the OpenAPI document (`maxItems`) and over-limit requests
-/// are rejected — never silently truncated, so a client can always observe
-/// whether its requested tie-breakers were applied.
-const MAX_SORT_CHAIN: usize = 64;
 
 /// Enforces [`MAX_SORT_CHAIN`] on a parsed list query.
 fn bound_sort_chain(query: &RestListQuery) -> Result<(), String> {

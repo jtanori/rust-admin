@@ -356,16 +356,38 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     );
     let view_mode = RwSignal::new(initial_view);
 
-    // Persist every presentation change so a reload restores it.
+    // Persist every presentation change so a reload restores it — one
+    // effect per field, each re-reading storage first. Writers outside this
+    // page (the theme toggle, Settings) persist without touching our
+    // signals, so a monolithic write would replay this tab's snapshot of
+    // unrelated fields over their newer values on every layout edit.
     Effect::new(move |_| {
-        // Re-read storage instead of the mount-time StoredValue: other
-        // writers (the theme toggle) persist without touching it, so a
-        // snapshot would roll their newer values back on our next write.
         let mut preferences = load_preferences();
         preferences.density = density.get();
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
+    Effect::new(move |_| {
+        let mut preferences = load_preferences();
         preferences
             .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
+    Effect::new(move |_| {
+        let mut preferences = load_preferences();
         preferences.set_column_layout(T::RESOURCE_NAME, column_layout.get());
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
+    Effect::new(move |_| {
+        let mut preferences = load_preferences();
         preferences.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
         if !persist_preferences(&preferences) {
             // Storage can be unavailable (private mode); the UI keeps working,

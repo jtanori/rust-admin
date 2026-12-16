@@ -243,6 +243,12 @@ pub fn list_query_to_pairs(query: &RestListQuery) -> Vec<(String, String)> {
 
 /// Parses the pairs produced by [`list_query_to_pairs`] (also tolerates missing
 /// keys, which is what URL forms produce).
+/// Maximum number of sort keys a list query may carry. The Axum backend
+/// rejects longer chains with HTTP 400, the OpenAPI document publishes the
+/// same bound (`maxItems`), and the grid refuses to grow a chain past it,
+/// so an interactive user can never commit a request the server refuses.
+pub const MAX_SORT_CHAIN: usize = 64;
+
 pub fn list_query_from_pairs<I, K, V>(pairs: I) -> RestListQuery
 where
     I: IntoIterator<Item = (K, V)>,

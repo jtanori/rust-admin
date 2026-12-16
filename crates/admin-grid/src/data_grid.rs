@@ -3,6 +3,7 @@
 
 use admin_core::aggregation::{aggregate, AggregationKind};
 use admin_core::config::{ColumnLayout, GridDensity};
+use admin_core::querying::MAX_SORT_CHAIN;
 use admin_core::{
     AdminResource, ColumnDef, EnterprisePolicy, FieldPermission, RecordId, Role, Sort, SortOrder,
 };
@@ -125,6 +126,14 @@ fn next_sort_chain(current: &[Sort], key: &str, additive: bool) -> Vec<Sort> {
     if additive {
         return match position {
             None => {
+                // The server rejects chains past MAX_SORT_CHAIN (HTTP 400,
+                // published as OpenAPI maxItems); refuse to grow past it so
+                // the grid never sends a request it would refuse — an error
+                // response would replace the grid and remove the very
+                // headers the user needs to shorten the chain again.
+                if current.len() >= MAX_SORT_CHAIN {
+                    return current.to_vec();
+                }
                 let mut next = current.to_vec();
                 next.push(Sort::asc(key));
                 next
@@ -508,7 +517,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                 }}
                                             </div>
                                             <span
-                                                class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize hover:bg-indigo-500/70"
+                                                class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize touch-none hover:bg-indigo-500/70"
                                                 title="Drag to resize"
                                                 on:click=move |event: web_sys::MouseEvent| {
                                                     event.stop_propagation()
@@ -1118,5 +1127,22 @@ mod tests {
             next_sort_chain(&extended, "name", false),
             vec![Sort::asc("name")]
         );
+    }
+
+    #[test]
+    fn next_sort_chain_refuses_to_grow_past_the_published_bound() {
+        let full = (0..MAX_SORT_CHAIN)
+            .map(|index| Sort::asc(format!("f{index}")))
+            .collect::<Vec<_>>();
+
+        // A new Shift+click at the bound is a no-op: the server would
+        // answer HTTP 400, and an error page would remove the headers the
+        // user needs to shorten the chain again.
+        assert_eq!(next_sort_chain(&full, "extra", true).len(), MAX_SORT_CHAIN);
+
+        // Keys already in the chain still cycle at the bound.
+        let toggled = next_sort_chain(&full, "f0", true);
+        assert_eq!(toggled[0].order, SortOrder::Desc);
+        assert_eq!(toggled.len(), MAX_SORT_CHAIN);
     }
 }
