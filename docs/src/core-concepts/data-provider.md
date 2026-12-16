@@ -85,6 +85,29 @@ let page = provider
 // page.total counts every matching child; page.data holds one page of them.
 ```
 
+### Custom actions: `invoke_rpc`
+
+`invoke_rpc_raw(action, payload)` dispatches a provider-defined action —
+`"orders.refund"`, `"search.reindex"` — and returns its raw JSON result. The
+default implementation rejects every action with `DataError::Custom`, so a
+provider opts in by overriding it; the typed helper `invoke_rpc::<Req, Res>`
+serializes the request and deserializes the result.
+
+On the wire it is a single global `POST /_rpc` with an `{ action, payload }`
+envelope (action names are not resource-scoped). The router passes the
+verified caller identity alongside it: providers that scope actions by
+role or user override `invoke_rpc_as(action, payload, caller)` (default:
+forward to `invoke_rpc_raw` unchanged). The route is served by
+`AdminAxumRouter::with_rpc_provider` — the route mounts only when a
+provider is registered, requires signed sessions unless
+`allow_rpc_in_development()` is set explicitly, and bounds concurrent
+actions — see
+[the axum router](../backend-and-cli/axum-crud-router.md). Because RPC
+actions may trigger non-idempotent side effects, `ResilientDataProvider`
+forwards them to the remote provider and **never** falls back to the local
+store on a transport failure: the error surfaces to the caller instead of
+being silently replayed.
+
 ## Errors are part of the contract
 
 ```rust
@@ -132,6 +155,8 @@ It sends:
   follows pair order; single-sort queries keep the legacy pair only).
 * `GET /{resource}/many?ids=1,2,3`
 * `POST /{resource}/batch-update` and `/batch-delete`.
+* `POST /_rpc` — global custom-action envelope `{ action, payload }` (see
+  [`invoke_rpc`](#custom-actions-invoke_rpc)).
 
 ## Resilient provider (REST + fallback)
 
