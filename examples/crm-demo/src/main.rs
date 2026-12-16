@@ -4,6 +4,7 @@ use admin_core::{
     AdminResource, AuditAction, AuditStatus, ResourceMeta, Role, SharedProvider, UserIdentity,
 };
 use admin_dashboard::DashboardOverview;
+use admin_grid::DetailRenderer;
 use admin_leptos::{
     install_global_shortcuts, AuditController, AuthController, LiveFeed, ShortcutController,
 };
@@ -19,8 +20,13 @@ use admin_ui::{
 use crm_shared::*;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+mod reference;
+
+use reference::{customer_orders_detail, ReferenceCache};
 
 const API_BASE: &str = "http://127.0.0.1:3000/api";
 
@@ -158,6 +164,29 @@ pub fn App() -> impl IntoView {
 
     install_global_shortcuts(shortcuts);
 
+    // Live deltas bump the affected resource's revision app-wide, so caches
+    // derived from other pages (reference sub-tables under an expanded row)
+    // revalidate too — a mounted resource page only ever sees deltas for its
+    // own resource. Reconnecting or a `Lagged` frame invalidates everything:
+    // the server does not replay deltas missed while the stream was down.
+    let query_client_for_deltas = query_client.clone();
+    let live_feed_for_deltas = live_feed;
+    Effect::new(move |prev: Option<(u64, bool, u64)>| {
+        let seq = live_feed_for_deltas.seq.get();
+        let connected = live_feed_for_deltas.connected.get();
+        let lagged = live_feed_for_deltas.lagged.get();
+        let prior = prev.unwrap_or((seq, connected, lagged));
+        if seq != prior.0 {
+            if let Some(delta) = live_feed_for_deltas.latest.get_untracked() {
+                query_client_for_deltas.bump_resource(&delta.resource);
+            }
+        }
+        if lagged != prior.2 || (!prior.1 && connected) {
+            query_client_for_deltas.invalidate_all();
+        }
+        (seq, connected, lagged)
+    });
+
     // ---- Contexts ---------------------------------------------------------
     provide_context(provider);
     provide_context(auth);
@@ -167,6 +196,19 @@ pub fn App() -> impl IntoView {
     provide_context(shortcuts);
     provide_context(live_feed);
     provide_context(resilient.clone());
+
+    // Master-detail: the Customers grid's expanded row renders an Orders
+    // child sub-table through `get_many_reference` (server-side filter, true
+    // pre-pagination total). The cache lives at app scope so scroll-driven
+    // grid rebuilds do not refetch.
+    let customer_orders: ReferenceCache<Order> = RwSignal::new(HashMap::new());
+    provide_context(customer_orders);
+    provide_context(DetailRenderer::<Customer> {
+        render: Callback::new(|(customer, _role)| customer_orders_detail(customer)),
+        // Body only: child-table header + 8 rows + footer. The grid adds
+        // its fixed 52px shell (record header + cell padding) on top.
+        height_px: 340.0,
+    });
 
     let hits = query_client.hits;
     let misses = query_client.misses;

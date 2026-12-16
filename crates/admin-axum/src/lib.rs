@@ -215,6 +215,10 @@ pub struct ResourceState<T: AdminResource> {
     pub backend: Arc<dyn StorageBackend<T>>,
     pub auth: Arc<auth::AuthGuard>,
     switchable: Option<Arc<switch::SwitchableBackend<T>>>,
+    /// Serializes the read-modify-write behind partial updates (and the
+    /// whole-row writes that race with them) so two concurrent callers
+    /// cannot revert fields the other one just committed.
+    update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<T: AdminResource> ResourceState<T> {
@@ -226,6 +230,7 @@ impl<T: AdminResource> ResourceState<T> {
             backend: backend.clone(),
             auth: Arc::new(auth),
             switchable: Some(backend),
+            update_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -260,6 +265,7 @@ where
         backend,
         auth: Arc::new(auth),
         switchable: None,
+        update_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 
@@ -373,7 +379,7 @@ async fn update_record<T>(
     State(state): State<ResourceState<T>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(payload): Json<T>,
+    Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<T>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
@@ -389,8 +395,65 @@ where
     }
 
     let id = parse_record_id(&id);
+    // Hold the per-resource write lock across the read-modify-write below:
+    // merging from an unlocked snapshot would let two concurrent partial
+    // updates revert each other's fields (both succeed, one edit lost).
+    let _update_guard = state.update_lock.lock().await;
     let backend = state.acquire_backend().await;
-    let updated = backend.update(&id, payload).await.map_err(to_http)?;
+    // Merge over the stored row before typing the record: a client running
+    // an older build omits fields the current schema added (e.g.
+    // `customer_id`), and deserializing the body directly would fill them
+    // with `#[serde(default)]` — silently zeroing the stored foreign key.
+    // Keys the body does carry always win, so current clients are unaffected.
+    let record = match backend.get_one(&id).await {
+        Ok(existing) if payload.is_object() => {
+            let mut merged = serde_json::to_value(&existing)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            let patch = payload.as_object().expect("guarded by payload.is_object()");
+            if let Some(merged_object) = merged.as_object_mut() {
+                for (key, value) in patch {
+                    merged_object.insert(key.clone(), value.clone());
+                }
+            }
+            match serde_json::from_value::<T>(merged.clone()) {
+                Ok(record) => record,
+                // The body may name a field the stored row carries under a
+                // `#[serde(alias)]` (or vice versa): both keys survive the
+                // overlay and serde rejects the duplicate logical field.
+                // Drop the stored-side key so the body's value wins — the
+                // same result the old `Json<T>` extractor produced — while
+                // genuinely omitted fields keep their stored values.
+                Err(error) if error.to_string().contains("duplicate field") => {
+                    let mut resolved = None;
+                    let stored_only: Vec<String> = merged
+                        .as_object()
+                        .map(|object| {
+                            object
+                                .keys()
+                                .filter(|key| !patch.contains_key(*key))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for key in stored_only {
+                        let mut candidate = merged.clone();
+                        if let Some(object) = candidate.as_object_mut() {
+                            object.remove(&key);
+                        }
+                        if let Ok(record) = serde_json::from_value::<T>(candidate) {
+                            resolved = Some(record);
+                            break;
+                        }
+                    }
+                    resolved.ok_or((StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?
+                }
+                Err(error) => return Err((StatusCode::UNPROCESSABLE_ENTITY, error.to_string())),
+            }
+        }
+        _ => serde_json::from_value::<T>(payload)
+            .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?,
+    };
+    let updated = backend.update(&id, record).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -454,6 +517,10 @@ where
         return Err(conflict());
     }
 
+    // Whole-row writes share the update lock with partial updates so a
+    // bulk write cannot interleave with an in-flight merge and lose it
+    // (or be silently reverted by the merged snapshot).
+    let _update_guard = state.update_lock.lock().await;
     let backend = state.acquire_backend().await;
     let updated = backend.batch_update(&request).await.map_err(to_http)?;
 
@@ -716,6 +783,7 @@ mod tests {
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
     struct Widget {
         id: u64,
+        #[serde(alias = "display_name")]
         name: String,
         status: String,
     }
@@ -859,6 +927,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_filters_run_before_pagination() {
+        // Both widgets have a non-empty name; a master-detail style query
+        // (`f_<fk>=…`) must report the true pre-pagination total even though
+        // only one row fits the page — never a post-filtered single page.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?f_name=__not_empty__&per_page=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["total"], 2, "filter must run before pagination");
+        assert_eq!(json["data"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
     async fn viewers_cannot_update() {
         let response = app()
             .oneshot(
@@ -877,6 +966,109 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn update_merges_omitted_fields_over_the_stored_row() {
+        // A body that omits a field (older client build, partial writer)
+        // must not clobber the stored value with a serde default: only the
+        // keys the body carries are overwritten.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/widgets/1")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 1, "name": "Renamed" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["name"], "Renamed");
+        assert_eq!(
+            json["status"], "Active",
+            "an omitted field keeps its stored value"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_accepts_serde_aliases_for_stored_fields() {
+        // The body names the field through its serde alias while the stored
+        // row serializes the canonical key; the overlay must not produce a
+        // duplicate logical field. The body's value wins and the omitted
+        // status keeps its stored value.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/widgets/1")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 1, "display_name": "Renamed" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["name"], "Renamed", "alias value wins");
+        assert_eq!(json["status"], "Active", "omitted field kept");
+    }
+
+    #[tokio::test]
+    async fn partial_updates_compose_without_clobbering() {
+        // Two disjoint partial edits in sequence: each body omits the field
+        // the other one changed, and both changes must survive. One shared
+        // router — `app()` per request would rebuild a freshly seeded store.
+        let router = app();
+        let first = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/widgets/1")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 1, "name": "Renamed" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/widgets/1")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 1, "status": "Pending" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let json = body_json(second).await;
+        assert_eq!(
+            json["name"], "Renamed",
+            "first edit survives the second PUT"
+        );
+        assert_eq!(json["status"], "Pending");
     }
 
     #[tokio::test]

@@ -68,7 +68,17 @@ where
     T: AdminResource + Serialize + DeserializeOwned,
 {
     /// Restores the pre-mutation rows locally and pushes compensating updates.
-    pub fn undo(&self, rows: WriteSignal<Vec<T>>, provider: SharedProvider) -> Option<String> {
+    ///
+    /// `on_committed` runs after each compensating write that the provider
+    /// accepts, so caches keyed on the resource revision (reference
+    /// sub-tables) revalidate against the restored rows — not against the
+    /// pre-write store a fetch during the window would have read.
+    pub fn undo(
+        &self,
+        rows: WriteSignal<Vec<T>>,
+        provider: SharedProvider,
+        on_committed: impl Fn() + Clone + 'static,
+    ) -> Option<String> {
         let command = self.undo_stack.try_update(Vec::pop).flatten()?;
         let label = command.label.clone();
 
@@ -78,8 +88,15 @@ where
             let provider = provider.clone();
             let record = before.clone();
             let id = record.record_id();
+            let on_committed = on_committed.clone();
             leptos::task::spawn_local(async move {
-                let _ = provider.update::<T>(T::RESOURCE_NAME, &id, &record).await;
+                if provider
+                    .update::<T>(T::RESOURCE_NAME, &id, &record)
+                    .await
+                    .is_ok()
+                {
+                    on_committed();
+                }
             });
         }
 
@@ -88,7 +105,15 @@ where
     }
 
     /// Re-applies the mutation and pushes the forward update.
-    pub fn redo(&self, rows: WriteSignal<Vec<T>>, provider: SharedProvider) -> Option<String> {
+    ///
+    /// Like [`Self::undo`], `on_committed` fires per accepted compensating
+    /// write so revision-keyed caches follow the store.
+    pub fn redo(
+        &self,
+        rows: WriteSignal<Vec<T>>,
+        provider: SharedProvider,
+        on_committed: impl Fn() + Clone + 'static,
+    ) -> Option<String> {
         let command = self.redo_stack.try_update(Vec::pop).flatten()?;
         let label = command.label.clone();
 
@@ -98,8 +123,15 @@ where
             let provider = provider.clone();
             let record = after.clone();
             let id = record.record_id();
+            let on_committed = on_committed.clone();
             leptos::task::spawn_local(async move {
-                let _ = provider.update::<T>(T::RESOURCE_NAME, &id, &record).await;
+                if provider
+                    .update::<T>(T::RESOURCE_NAME, &id, &record)
+                    .await
+                    .is_ok()
+                {
+                    on_committed();
+                }
             });
         }
 

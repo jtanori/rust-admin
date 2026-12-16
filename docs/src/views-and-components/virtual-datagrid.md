@@ -11,6 +11,7 @@ pub fn calculate_virtual_window(
     viewport_height: f64,
     row_height: f64,
     overscan: usize,
+    detail: Option<(usize, f64)>,
 ) -> VirtualMetrics
 ```
 
@@ -131,6 +132,37 @@ The grid asks `EnterprisePolicy::<T>::field_permission(role, key)` for every cel
 
 Row-level predicates run before an edit starts, so an Editor cannot modify a
 `Locked` row or an amount above the approval threshold.
+
+## Row detail expansion
+
+The `▸` toggle on every row expands one inline detail row (one at a time, so
+the window stays predictable). By default it renders an RBAC-safe field
+summary — hidden fields become `—`, masked fields go through
+`mask_sensitive_value`.
+
+A host app can replace the body with its own renderer — for example a
+master-detail child sub-table fetched through `get_many_reference`:
+
+```rust
+provide_context(DetailRenderer::<Customer> {
+    render: Callback::new(|(customer, _role)| customer_orders_detail(customer)),
+    height_px: 340.0,   // estimated body height, see below
+});
+```
+
+`resource_page` picks the renderer up from context and passes it to
+`virtual_data_grid`; without one, the default `<dl>` summary is used.
+
+**Scroll accuracy.** The expanded row adds real height to the content, so the
+virtualizer's windowing math takes the detail as `Some((row_index, height))`
+and keeps the invariant `top spacer + mounted rows + mounted detail + bottom
+spacer = content height`. `height_px` is the **body** estimate: the grid adds
+a fixed 52px shell for the record-id header and cell padding, so a body of
+`340` occupies `392` px of content. Both numbers are estimates on purpose —
+the virtualizer is pure math and never measures the DOM (the default `<dl>`
+body reserves one 34px row per column — the conservative bound for narrow
+viewports that stack fields — and the mounted body carries a matching
+`min-height`, so short content never shifts the rows below it).
 
 ## Tree grid
 

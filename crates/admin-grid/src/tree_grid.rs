@@ -36,6 +36,8 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
             viewport_height,
             row_height,
             overscan,
+            // Tree rows expand into child rows, not an inline detail row.
+            None,
         )
     });
 

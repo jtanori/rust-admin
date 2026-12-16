@@ -20,6 +20,53 @@ pub struct ActiveCell {
     pub column: &'static str,
 }
 
+/// Host-supplied renderer for the grid's expanded row detail.
+///
+/// The grid always renders the detail `<tr>` shell (record-id header); `render`
+/// fills its body — for example a master-detail child sub-table fetched
+/// through `DataProvider::get_many_reference`. `height_px` is the estimated
+/// height of that body, fed to the virtualizer so scroll offsets stay
+/// accurate while the row is expanded.
+pub struct DetailRenderer<T: 'static> {
+    pub render: Callback<(T, Role), AnyView>,
+    /// Estimated height of the renderer's **body** only. The grid adds
+    /// [`DETAIL_SHELL_PX`] for the record-id header and cell padding, so the
+    /// virtualizer sees the full detail-row height.
+    pub height_px: f64,
+}
+
+// Manual impls: the derive would demand `T: Clone + Copy`, but the callback
+// is already copyable — only the static lifetime is required.
+impl<T: 'static> Clone for DetailRenderer<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: 'static> Copy for DetailRenderer<T> {}
+
+/// Height of the detail row's fixed shell: the record-id header line (20px
+/// inherited line-height + 8px bottom margin) plus the `<td>`'s 24px vertical
+/// padding — 52px in the demo's default typography.
+const DETAIL_SHELL_PX: f64 = 52.0;
+
+/// Estimated height of the expanded detail row: shell + body. The default
+/// `<dl>` body reserves one ~34px row per column — the conservative bound,
+/// since narrow viewports stack one field per row — and the mounted content
+/// is padded to this estimate so it always matches the spacer. A custom
+/// renderer supplies its own body estimate via [`DetailRenderer::height_px`].
+/// It is an estimate on purpose — the virtualizer is pure math and never
+/// measures the DOM.
+fn detail_row_height<T: AdminResource>(renderer: &Option<DetailRenderer<T>>) -> f64 {
+    match renderer {
+        Some(renderer) => DETAIL_SHELL_PX + renderer.height_px,
+        None => {
+            let columns = T::columns().len().max(1) as f64;
+            DETAIL_SHELL_PX + columns * 34.0
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 // Each visible row is cloned into its own set of `'static` view closures; the
 // clone is what lets the window borrow the dataset immutably while handlers own
@@ -44,11 +91,19 @@ pub fn virtual_data_grid<T: AdminResource>(
     hidden_columns: Signal<HashSet<String>>,
     // Row density; `Standard` keeps the `row_height` argument.
     density: Signal<GridDensity>,
+    // Optional custom renderer for the expanded row detail; `None` renders
+    // the default RBAC-masked field summary.
+    detail_renderer: Option<DetailRenderer<T>>,
 ) -> impl IntoView {
     let (scroll_top, set_scroll_top) = signal(0.0f64);
     let columns = T::columns();
     let col_span = columns.len() + 3;
     let detail_span = col_span - 1;
+    // Reserve the estimated body height on the mounted detail so a short
+    // state (empty sub-table, few visible fields) occupies exactly the
+    // space the virtualizer reserved — otherwise rows jump when the detail
+    // leaves the window and its spacer replaces the shorter content.
+    let detail_body_min_height = detail_row_height::<T>(&detail_renderer) - DETAIL_SHELL_PX;
     // Which row is expanded inline. One at a time keeps the window height
     // predictable for the virtualizer.
     let expanded = RwSignal::new(Option::<RecordId>::None);
@@ -71,13 +126,27 @@ pub fn virtual_data_grid<T: AdminResource>(
     let active_cell = RwSignal::new(Option::<ActiveCell>::None);
     let draft = RwSignal::new(String::new());
 
+    // The expanded row's position and height: a Memo on its own so scroll
+    // updates reuse the cached result instead of re-running the uncached
+    // derived `data` signal (a full vector reconstruction) on every frame.
+    let detail = Memo::new(move |_| {
+        expanded
+            .get()
+            .and_then(|id| data.with(|rows| rows.iter().position(|row| row.record_id() == id)))
+            .map(|index| (index, detail_row_height::<T>(&detail_renderer)))
+    });
+
     let metrics = Memo::new(move |_| {
+        // The expanded row's detail adds real height to the content: feed its
+        // position and estimated height to the windowing math so spacers and
+        // scroll offsets stay correct while it is open.
         calculate_virtual_window(
             data.with(Vec::len),
             scroll_top.get(),
             viewport_height,
             effective_row_height.get(),
             overscan,
+            detail.get(),
         )
     });
 
@@ -522,6 +591,24 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                             }
                                                         })
                                                         .collect_view();
+                                                    // The body is either the
+                                                    // host's custom renderer
+                                                    // (e.g. a child sub-table)
+                                                    // or the default RBAC-safe
+                                                    // field summary.
+                                                    let body = match &detail_renderer {
+                                                        Some(renderer) => {
+                                                            renderer
+                                                            .render
+                                                            .run((detail.clone(), current_role))
+                                                        }
+                                                        None => view! {
+                                                            <dl class="grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+                                                                {fields}
+                                                            </dl>
+                                                        }
+                                                        .into_any(),
+                                                    };
                                                     view! {
                                                         <tr class="bg-zinc-50/70 dark:bg-zinc-900/40">
                                                             <td></td>
@@ -532,9 +619,14 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                                     <span>"·"</span>
                                                                     <span>{T::RESOURCE_LABEL}</span>
                                                                 </div>
-                                                                <dl class="grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
-                                                                    {fields}
-                                                                </dl>
+                                                                <div
+                                                                    style=(
+                                                                        "min-height",
+                                                                        format!("{detail_body_min_height}px"),
+                                                                    )
+                                                                >
+                                                                    {body}
+                                                                </div>
                                                             </td>
                                                         </tr>
                                                     }

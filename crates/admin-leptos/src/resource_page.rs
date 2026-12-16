@@ -15,7 +15,7 @@ use admin_core::{
     SavedViewPreset, SharedProvider,
 };
 use admin_forms::{use_form, FieldErrors, FormContext};
-use admin_grid::{virtual_data_grid, virtual_tree_grid, SelectionController};
+use admin_grid::{virtual_data_grid, virtual_tree_grid, DetailRenderer, SelectionController};
 use admin_query::QueryClient;
 use admin_ui::{
     load_preferences, load_saved_views_versioned, persist_preferences, persist_saved_views,
@@ -231,6 +231,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let auth = expect_context::<AuthController>();
     let audit = expect_context::<AuditController>();
     let shortcuts = use_context::<crate::keyboard::ShortcutController>();
+    // Optional host-supplied row-detail renderer (e.g. a master-detail child
+    // sub-table). Absent → the grid's default RBAC-masked field summary.
+    let detail_renderer: Option<DetailRenderer<T>> = use_context();
 
     let editing = RwSignal::new(Option::<T>::None);
     let drawer_tab = RwSignal::new(0usize);
@@ -346,6 +349,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     }
                 }
             }
+            // Note: bumps for live deltas are app-level (see the LiveFeed
+            // revision effect in the host app) — a page handler only ever
+            // sees deltas for its own resource, while derived caches of
+            // other resources (reference sub-tables) need them too.
         });
     }
 
@@ -443,10 +450,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return None;
         }
         let controller = undo.get_value();
+        // Bump after each compensating write commits: the local rows change
+        // immediately, but revision-keyed caches read the provider and must
+        // not settle on pre-write rows fetched during the window. Snapshot
+        // the root-owned client first — the callback runs from spawned
+        // writes that may outlive this page, and a disposed page-owned
+        // `StoredValue` would panic inside `with_value`.
+        let client = query_client.get_value();
+        let on_committed = move || client.bump_resource(T::RESOURCE_NAME);
         let outcome = if redo {
-            controller.redo(set_data, provider.get_value())
+            controller.redo(set_data, provider.get_value(), on_committed)
         } else {
-            controller.undo(set_data, provider.get_value())
+            controller.undo(set_data, provider.get_value(), on_committed)
         };
         if outcome.is_some() {
             next_mutation_seq();
@@ -555,6 +570,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Saved {} #{}", T::RESOURCE_LABEL, id_for_task),
                         AuditStatus::Committed,
                     );
+                    // Authoritative commit: bump so reference caches that
+                    // revalidated during the optimistic window refetch.
+                    query_client.bump_resource(T::RESOURCE_NAME);
                     if let Some(command) = undo_command {
                         settle_undo(expected_gen, my_seq, same_source, Some(command));
                     }
@@ -681,6 +699,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Inline edit: {field} = '{value}'"),
                         AuditStatus::Committed,
                     );
+                    // Authoritative commit: bump again so derived caches
+                    // (reference sub-tables) that revalidated during the
+                    // optimistic window refetch against the committed store.
+                    query_client.bump_resource(T::RESOURCE_NAME);
                     settle_undo(
                         expected_gen,
                         my_seq,
@@ -809,6 +831,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         format!("Bulk set {field} = '{value}'"),
                         AuditStatus::Committed,
                     );
+                    query_client.bump_resource(T::RESOURCE_NAME);
                     if let Some(command) = undo_command {
                         settle_undo(expected_gen, my_seq, same_source, Some(command));
                     }
@@ -857,26 +880,42 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let provider = provider.get_value();
+        // Root-owned client, captured before spawning: the import task can
+        // outlive the page, and a disposed `StoredValue` would panic.
+        let query_client = query_client.get_value();
         let actor = auth.current_or_viewer();
         let total = payloads.len();
 
         leptos::task::spawn_local(async move {
             let mut created: Vec<T> = Vec::new();
+            let mut committed = 0usize;
             let mut failed = 0usize;
             for payload in payloads {
                 match provider.create_raw(T::RESOURCE_NAME, payload).await {
-                    Ok(value) => match serde_json::from_value::<T>(value) {
-                        Ok(record) => created.push(record),
-                        Err(error) => {
-                            failed += 1;
-                            toaster.error("Imported row could not be parsed", error.to_string());
+                    Ok(value) => {
+                        // The create committed even if its response cannot be
+                        // deserialized into `T` — count it for invalidation.
+                        committed += 1;
+                        match serde_json::from_value::<T>(value) {
+                            Ok(record) => created.push(record),
+                            Err(error) => {
+                                failed += 1;
+                                toaster
+                                    .error("Imported row could not be parsed", error.to_string());
+                            }
                         }
-                    },
+                    }
                     Err(error) => {
                         failed += 1;
                         toaster.error("Import row rejected", error.to_string());
                     }
                 }
+            }
+
+            // A committed create changes the store whether or not the row
+            // made it into the grid — invalidate on commit, not on parse.
+            if committed > 0 {
+                query_client.bump_resource(T::RESOURCE_NAME);
             }
 
             let imported = created.len();
@@ -985,6 +1024,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             "Bulk delete committed",
                             AuditStatus::Committed,
                         );
+                        // Authoritative commit: bump so reference caches that
+                        // revalidated during the optimistic window refetch —
+                        // rows the provider no longer holds.
+                        query_client.bump_resource(T::RESOURCE_NAME);
                         if !same_source {
                             // A reconnect refresh may have read the same
                             // physical store under a new epoch before this
@@ -1752,6 +1795,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             Signal::derive(move || aggregations.get()),
                             Signal::derive(move || hidden_columns.get()),
                             Signal::derive(move || density.get()),
+                            detail_renderer,
                         )}
                     </div>
                 }

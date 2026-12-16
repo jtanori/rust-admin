@@ -44,6 +44,11 @@ pub fn smart_cmp(a: &str, b: &str) -> Ordering {
 /// | `"<5000"`        | numeric less-than                |
 /// | `"__empty__"`    | field is empty                   |
 /// | `"__not_empty__"`| field is non-empty               |
+/// | `"\~acme"`       | literal: compare against `~acme` exactly (escape with a leading `\`; operators, sentinels and case-folding are skipped) |
+///
+/// The literal escape is what [`crate::DataProvider::get_many_reference_raw`]
+/// applies to the parent id, so a parent named `~Acme` or `__empty__` can never
+/// be read as an operator and match other parents' children.
 pub fn field_matches(actual: &str, expected: &Value) -> bool {
     match expected {
         Value::Null => actual.is_empty(),
@@ -53,6 +58,11 @@ pub fn field_matches(actual: &str, expected: &Value) -> bool {
             _ => false,
         },
         Value::String(raw) => {
+            // `\…` escapes: an exact, case-sensitive comparison with the
+            // unescaped text — no operators, no sentinels, no folding.
+            if let Some(literal) = raw.strip_prefix('\\') {
+                return actual == literal.replace("\\\\", "\\");
+            }
             if raw == "__empty__" {
                 return actual.trim().is_empty();
             }
@@ -91,8 +101,17 @@ fn trash_matches<T: AdminResource>(record: &T, filter: TrashFilter) -> bool {
     }
 }
 
-/// Applies trash/search/filter/sort/pagination to a resource slice.
-pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> GetListResult<T> {
+/// Applies trash/search/filter/sort/pagination to a resource slice,
+/// **borrowing** the page rows.
+///
+/// This is the hot path: in-memory stores serve requests of up to 100k rows
+/// and often only read or serialize the page (see `paginate`), so they use
+/// this helper to avoid cloning every selected record. Consumers that need
+/// owned records go through [`apply_list_query`].
+pub fn apply_list_query_refs<'a, T: AdminResource>(
+    rows: &'a [T],
+    query: &RestListQuery,
+) -> GetListResult<&'a T> {
     let searchable: Vec<&'static str> = T::columns()
         .into_iter()
         .filter(|column| column.searchable)
@@ -145,15 +164,23 @@ pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> 
     let start = (page - 1).saturating_mul(per_page) as usize;
     let end = start.saturating_add(per_page as usize).min(filtered.len());
     let data = if start < filtered.len() {
-        filtered[start..end]
-            .iter()
-            .map(|row| (*row).clone())
-            .collect()
+        filtered[start..end].to_vec()
     } else {
         Vec::new()
     };
 
     GetListResult { data, total }
+}
+
+/// Applies trash/search/filter/sort/pagination to a resource slice and
+/// clones the selected page out. Use [`apply_list_query_refs`] when the
+/// page is only read or serialized.
+pub fn apply_list_query<T: AdminResource>(rows: &[T], query: &RestListQuery) -> GetListResult<T> {
+    let borrowed = apply_list_query_refs(rows, query);
+    GetListResult {
+        data: borrowed.data.into_iter().cloned().collect(),
+        total: borrowed.total,
+    }
 }
 
 /// Encodes a [`RestListQuery`] as URL query pairs (shared by `admin-rest` and
@@ -398,6 +425,28 @@ mod tests {
         assert_eq!(result.data.len(), 1);
         assert_eq!(result.total, 2, "filter must run before pagination");
         assert_eq!(result.data[0].id, 1);
+    }
+
+    #[test]
+    fn backslash_escapes_are_compared_literally() {
+        // A parent id that looks like an operator or sentinel must not be
+        // parsed as one — this is what `get_many_reference_raw` relies on.
+        assert!(field_matches("~Acme", &Value::String("\\~Acme".into())));
+        assert!(!field_matches("~ Globex", &Value::String("\\~Acme".into())));
+        assert!(field_matches(
+            "__empty__",
+            &Value::String("\\__empty__".into())
+        ));
+        assert!(!field_matches("Acme", &Value::String("\\acme".into())));
+        assert!(field_matches(">5000", &Value::String("\\>5000".into())));
+        assert!(!field_matches(
+            "$5,001.00",
+            &Value::String("\\>5000".into())
+        ));
+        // An escaped backslash round-trips.
+        assert!(field_matches(r"a\b", &Value::String("\\a\\\\b".into())));
+        // Unescaped values keep their operator semantics.
+        assert!(field_matches("Acme Europe", &Value::String("~acme".into())));
     }
 
     #[test]

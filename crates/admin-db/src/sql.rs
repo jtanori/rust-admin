@@ -170,6 +170,66 @@ macro_rules! sql_driver_ops {
                     .map_err(map_err)
             }
 
+            /// Returns `(id, payload, deleted_at)` for every row of `resource`.
+            pub async fn fetch_records(
+                pool: &Pool,
+                resource: &str,
+            ) -> Result<Vec<(String, String, Option<String>)>, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "SELECT id, payload, deleted_at FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder
+                    .build_query_as::<(String, String, Option<String>)>()
+                    .fetch_all(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            /// Reads one row of `resource` by id.
+            pub async fn get_record(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+            ) -> Result<Option<(String, String, Option<String>)>, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "SELECT id, payload, deleted_at FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder
+                    .build_query_as::<(String, String, Option<String>)>()
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(map_err)
+            }
+
+            /// Compare-and-swap write: replaces the row only while its
+            /// payload still equals `expected`, so a reader that merges a
+            /// snapshot cannot clobber a concurrent commit.
+            pub async fn update_if_payload_unchanged(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+                payload: &str,
+                deleted_at: Option<&str>,
+                expected: &str,
+            ) -> Result<bool, DataError> {
+                let mut builder = QueryBuilder::<$db>::new("UPDATE admin_records SET payload = ");
+                builder.push_bind(payload.to_string());
+                builder.push(", deleted_at = ");
+                builder.push_bind(deleted_at.map(str::to_string));
+                builder.push(" WHERE resource = ");
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder.push(" AND payload = ");
+                builder.push_bind(expected.to_string());
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected() > 0)
+            }
+
             pub async fn get_payload(
                 pool: &Pool,
                 resource: &str,
@@ -364,17 +424,110 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
         }
     }
 
-    /// Inserts `seed` rows that are not yet present. Returns the number of rows
-    /// handed to the database (existing ids are left untouched).
-    pub async fn seed_if_missing(&self, seed: &[T]) -> Result<u64, DataError> {
+    /// Inserts `seed` rows that are not yet present, after backfilling any
+    /// field the current schema carries but an existing row (written by an
+    /// older build) lacks — only **missing** keys are filled from the
+    /// matching seed row, so existing values (including valid ids) are never
+    /// overwritten. Returns the number of rows handed to the database.
+    pub async fn seed_if_missing(&self, seed: &[T]) -> Result<u64, DataError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
         self.ensure_schema().await?;
         let rows = rows_for(seed)?;
+        self.backfill_missing_fields(&rows).await?;
         match &self.pool {
             SqlPool::Sqlite(pool) => sqlite_ops::seed_or_ignore(pool, self.resource, &rows).await,
             SqlPool::Postgres(pool) => {
                 postgres_ops::seed_or_ignore(pool, self.resource, &rows).await
             }
         }
+    }
+
+    /// Fills fields missing from existing payloads with the values the
+    /// current seed would give them (e.g. `customer_id` on orders seeded
+    /// before the reference relationship existed). Rows without a seed match
+    /// and rows already carrying every field are left untouched.
+    async fn backfill_missing_fields(
+        &self,
+        rows: &[(String, String, Option<String>)],
+    ) -> Result<(), DataError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let existing = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::fetch_records(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::fetch_records(pool, self.resource).await?,
+        };
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let seed_by_id: std::collections::HashMap<&str, &str> = rows
+            .iter()
+            .map(|(id, payload, _)| (id.as_str(), payload.as_str()))
+            .collect();
+        for (id, mut stored, mut deleted_at) in existing {
+            let Some(seed_payload) = seed_by_id.get(id.as_str()) else {
+                continue;
+            };
+            // Conditional write: if a concurrent pool commits between our
+            // read and this update, the CAS fails — refetch and merge
+            // against the newer snapshot instead of clobbering it. If the
+            // row keeps changing faster than we can merge, report the
+            // conflict rather than silently leaving the field missing.
+            let mut attempts = 0u32;
+            while let Some(merged) = merge_missing_keys::<T>(&stored, seed_payload)? {
+                if attempts >= 3 {
+                    return Err(DataError::Custom(format!(
+                        "backfill contention on {}/{}: concurrent updates kept conflicting",
+                        self.resource, id
+                    )));
+                }
+                attempts += 1;
+                let applied = match &self.pool {
+                    SqlPool::Sqlite(pool) => {
+                        sqlite_ops::update_if_payload_unchanged(
+                            pool,
+                            self.resource,
+                            &id,
+                            &merged,
+                            deleted_at.as_deref(),
+                            &stored,
+                        )
+                        .await?
+                    }
+                    SqlPool::Postgres(pool) => {
+                        postgres_ops::update_if_payload_unchanged(
+                            pool,
+                            self.resource,
+                            &id,
+                            &merged,
+                            deleted_at.as_deref(),
+                            &stored,
+                        )
+                        .await?
+                    }
+                };
+                if applied {
+                    break;
+                }
+                let fresh = match &self.pool {
+                    SqlPool::Sqlite(pool) => {
+                        sqlite_ops::get_record(pool, self.resource, &id).await?
+                    }
+                    SqlPool::Postgres(pool) => {
+                        postgres_ops::get_record(pool, self.resource, &id).await?
+                    }
+                };
+                let Some((_, fresh_payload, fresh_deleted_at)) = fresh else {
+                    // Row deleted concurrently — nothing left to backfill.
+                    break;
+                };
+                stored = fresh_payload;
+                deleted_at = fresh_deleted_at;
+            }
+        }
+        Ok(())
     }
 
     pub async fn count(&self) -> Result<u64, DataError> {
@@ -401,6 +554,81 @@ fn rows_for<T: AdminResource + serde::Serialize>(
             ))
         })
         .collect()
+}
+
+/// Adds keys present in `seed` but absent from `stored`, returning the
+/// merged JSON — or `None` when nothing was missing. Existing keys are
+/// never overwritten, so user-edited values and valid ids survive. A seed
+/// key the stored row already carries under a `#[serde(alias)]` name is
+/// skipped (see [`alias_conflict`]) instead of creating a duplicate field.
+fn merge_missing_keys<T: serde::de::DeserializeOwned>(
+    stored: &str,
+    seed: &str,
+) -> Result<Option<String>, DataError> {
+    let mut stored_value: serde_json::Value = serde_json::from_str(stored)
+        .map_err(|error| DataError::Serialization(error.to_string()))?;
+    let seed_value: serde_json::Value =
+        serde_json::from_str(seed).map_err(|error| DataError::Serialization(error.to_string()))?;
+
+    let missing: Vec<(String, serde_json::Value)> = {
+        let (Some(stored_object), Some(seed_object)) =
+            (stored_value.as_object(), seed_value.as_object())
+        else {
+            return Ok(None);
+        };
+        seed_object
+            .iter()
+            .filter(|(key, _)| !stored_object.contains_key(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    if missing.is_empty() {
+        return Ok(None);
+    }
+
+    let rejected: Vec<String> = missing
+        .iter()
+        .filter(|(key, value)| alias_conflict::<T>(&stored_value, key, value))
+        .map(|(key, _)| key.clone())
+        .collect();
+
+    let Some(stored_object) = stored_value.as_object_mut() else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for (key, value) in missing {
+        if rejected.contains(&key) {
+            continue;
+        }
+        stored_object.insert(key, value);
+        changed = true;
+    }
+    if changed {
+        Ok(Some(serde_json::to_string(&stored_value).map_err(
+            |error| DataError::Serialization(error.to_string()),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// True when inserting `key`/`value` into `stored` would make `T` fail to
+/// deserialize with a duplicate-field error — i.e. the stored payload
+/// already represents the same logical field under a `#[serde(alias)]`
+/// name. The existing (aliased) value must be kept as-is.
+fn alias_conflict<T: serde::de::DeserializeOwned>(
+    stored: &serde_json::Value,
+    key: &str,
+    value: &serde_json::Value,
+) -> bool {
+    let mut candidate = stored.clone();
+    if let Some(object) = candidate.as_object_mut() {
+        object.insert(key.to_string(), value.clone());
+    }
+    match serde_json::from_value::<T>(candidate) {
+        Ok(_) => false,
+        Err(error) => error.to_string().contains("duplicate field"),
+    }
 }
 
 fn deleted_at_of<T: AdminResource>(record: &T) -> Option<String> {
@@ -737,6 +965,83 @@ mod tests {
         let uri = format!("sqlite://{}/test.db", dir.path().display());
         let backend = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
         (dir, backend)
+    }
+
+    #[tokio::test]
+    async fn seed_backfills_fields_missing_from_legacy_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/backfill.db", dir.path().display());
+        let backend = SqlBackend::<Ticket>::sqlite(&uri, 2).await.unwrap();
+        backend.ensure_schema().await.unwrap();
+
+        // A row written by an older build: no `amount` field, user-edited title.
+        let pool = match backend.pool() {
+            SqlPool::Sqlite(pool) => pool.clone(),
+            SqlPool::Postgres(_) => panic!("sqlite-only test"),
+        };
+        sqlite_ops::seed_or_ignore(
+            &pool,
+            Ticket::RESOURCE_NAME,
+            &[(
+                "1".into(),
+                r#"{"id":1,"title":"Legacy title","status":"Open","deleted_at":""}"#.to_string(),
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+
+        backend.seed_if_missing(&seed()).await.unwrap();
+
+        let restored = backend
+            .get_one(&RecordId::String("1".into()))
+            .await
+            .expect("legacy row must deserialize after backfill");
+        assert_eq!(restored.title, "Legacy title", "existing values stay");
+        assert_eq!(restored.amount, "$100.00", "missing field filled from seed");
+
+        // Re-running the seed is idempotent and never overwrites.
+        backend.seed_if_missing(&seed()).await.unwrap();
+        let again = backend
+            .get_one(&RecordId::String("1".into()))
+            .await
+            .unwrap();
+        assert_eq!(again.title, "Legacy title");
+        assert_eq!(again.amount, "$100.00");
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)] // only exercised through serde's alias handling
+    struct AliasedRecord {
+        #[serde(alias = "customer")]
+        customer_id: u64,
+    }
+
+    #[test]
+    fn merge_missing_keys_keeps_alias_fields_intact() {
+        // The stored payload carries the field under its serde alias —
+        // adding the canonical key would create a duplicate field that
+        // breaks typed reads, so the aliased value stays as-is.
+        let merged = merge_missing_keys::<AliasedRecord>(
+            r#"{"id":1,"customer":7}"#,
+            r#"{"id":1,"customer":9,"extra":"x"}"#,
+        )
+        .unwrap()
+        .expect("other missing keys still merge");
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value.get("customer"), Some(&serde_json::json!(7)));
+        assert!(
+            value.get("customer_id").is_none(),
+            "canonical key must not duplicate the alias"
+        );
+        assert_eq!(value.get("extra"), Some(&serde_json::json!("x")));
+
+        // A genuinely missing key still backfills from the seed.
+        let merged = merge_missing_keys::<AliasedRecord>(r#"{"id":1}"#, r#"{"id":1,"customer":9}"#)
+            .unwrap()
+            .expect("missing field backfills");
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value.get("customer"), Some(&serde_json::json!(9)));
     }
 
     #[tokio::test]
