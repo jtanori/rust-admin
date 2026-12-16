@@ -373,7 +373,7 @@ async fn update_record<T>(
     State(state): State<ResourceState<T>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(payload): Json<T>,
+    Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<T>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
@@ -390,7 +390,29 @@ where
 
     let id = parse_record_id(&id);
     let backend = state.acquire_backend().await;
-    let updated = backend.update(&id, payload).await.map_err(to_http)?;
+    // Merge over the stored row before typing the record: a client running
+    // an older build omits fields the current schema added (e.g.
+    // `customer_id`), and deserializing the body directly would fill them
+    // with `#[serde(default)]` — silently zeroing the stored foreign key.
+    // Keys the body does carry always win, so current clients are unaffected.
+    let record = match backend.get_one(&id).await {
+        Ok(existing) if payload.is_object() => {
+            let mut merged = serde_json::to_value(&existing)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            if let (Some(merged_object), Some(patch)) =
+                (merged.as_object_mut(), payload.as_object())
+            {
+                for (key, value) in patch {
+                    merged_object.insert(key.clone(), value.clone());
+                }
+            }
+            serde_json::from_value::<T>(merged)
+                .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?
+        }
+        _ => serde_json::from_value::<T>(payload)
+            .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?,
+    };
+    let updated = backend.update(&id, record).await.map_err(to_http)?;
 
     live_hub().emit(EntityDelta {
         resource: T::RESOURCE_NAME.to_string(),
@@ -898,6 +920,35 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn update_merges_omitted_fields_over_the_stored_row() {
+        // A body that omits a field (older client build, partial writer)
+        // must not clobber the stored value with a serde default: only the
+        // keys the body carries are overwritten.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/widgets/1")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(
+                        serde_json::json!({ "id": 1, "name": "Renamed" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        assert_eq!(json["name"], "Renamed");
+        assert_eq!(
+            json["status"], "Active",
+            "an omitted field keeps its stored value"
+        );
     }
 
     #[tokio::test]

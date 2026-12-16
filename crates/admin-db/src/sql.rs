@@ -429,7 +429,10 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
     /// older build) lacks — only **missing** keys are filled from the
     /// matching seed row, so existing values (including valid ids) are never
     /// overwritten. Returns the number of rows handed to the database.
-    pub async fn seed_if_missing(&self, seed: &[T]) -> Result<u64, DataError> {
+    pub async fn seed_if_missing(&self, seed: &[T]) -> Result<u64, DataError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
         self.ensure_schema().await?;
         let rows = rows_for(seed)?;
         self.backfill_missing_fields(&rows).await?;
@@ -448,7 +451,10 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
     async fn backfill_missing_fields(
         &self,
         rows: &[(String, String, Option<String>)],
-    ) -> Result<(), DataError> {
+    ) -> Result<(), DataError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
         let existing = match &self.pool {
             SqlPool::Sqlite(pool) => sqlite_ops::fetch_records(pool, self.resource).await?,
             SqlPool::Postgres(pool) => postgres_ops::fetch_records(pool, self.resource).await?,
@@ -470,7 +476,7 @@ impl<T: AdminResource + serde::Serialize> SqlBackend<T> {
             // row keeps changing faster than we can merge, report the
             // conflict rather than silently leaving the field missing.
             let mut attempts = 0u32;
-            while let Some(merged) = merge_missing_keys(&stored, seed_payload)? {
+            while let Some(merged) = merge_missing_keys::<T>(&stored, seed_payload)? {
                 if attempts >= 3 {
                     return Err(DataError::Custom(format!(
                         "backfill contention on {}/{}: concurrent updates kept conflicting",
@@ -552,23 +558,50 @@ fn rows_for<T: AdminResource + serde::Serialize>(
 
 /// Adds keys present in `seed` but absent from `stored`, returning the
 /// merged JSON — or `None` when nothing was missing. Existing keys are
-/// never overwritten, so user-edited values and valid ids survive.
-fn merge_missing_keys(stored: &str, seed: &str) -> Result<Option<String>, DataError> {
+/// never overwritten, so user-edited values and valid ids survive. A seed
+/// key the stored row already carries under a `#[serde(alias)]` name is
+/// skipped (see [`alias_conflict`]) instead of creating a duplicate field.
+fn merge_missing_keys<T: serde::de::DeserializeOwned>(
+    stored: &str,
+    seed: &str,
+) -> Result<Option<String>, DataError> {
     let mut stored_value: serde_json::Value = serde_json::from_str(stored)
         .map_err(|error| DataError::Serialization(error.to_string()))?;
     let seed_value: serde_json::Value =
         serde_json::from_str(seed).map_err(|error| DataError::Serialization(error.to_string()))?;
-    let (Some(stored_object), Some(seed_object)) =
-        (stored_value.as_object_mut(), seed_value.as_object())
-    else {
+
+    let missing: Vec<(String, serde_json::Value)> = {
+        let (Some(stored_object), Some(seed_object)) =
+            (stored_value.as_object(), seed_value.as_object())
+        else {
+            return Ok(None);
+        };
+        seed_object
+            .iter()
+            .filter(|(key, _)| !stored_object.contains_key(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    if missing.is_empty() {
+        return Ok(None);
+    }
+
+    let rejected: Vec<String> = missing
+        .iter()
+        .filter(|(key, value)| alias_conflict::<T>(&stored_value, key, value))
+        .map(|(key, _)| key.clone())
+        .collect();
+
+    let Some(stored_object) = stored_value.as_object_mut() else {
         return Ok(None);
     };
     let mut changed = false;
-    for (key, seed_field) in seed_object {
-        if !stored_object.contains_key(key) {
-            stored_object.insert(key.clone(), seed_field.clone());
-            changed = true;
+    for (key, value) in missing {
+        if rejected.contains(&key) {
+            continue;
         }
+        stored_object.insert(key, value);
+        changed = true;
     }
     if changed {
         Ok(Some(serde_json::to_string(&stored_value).map_err(
@@ -576,6 +609,25 @@ fn merge_missing_keys(stored: &str, seed: &str) -> Result<Option<String>, DataEr
         )?))
     } else {
         Ok(None)
+    }
+}
+
+/// True when inserting `key`/`value` into `stored` would make `T` fail to
+/// deserialize with a duplicate-field error — i.e. the stored payload
+/// already represents the same logical field under a `#[serde(alias)]`
+/// name. The existing (aliased) value must be kept as-is.
+fn alias_conflict<T: serde::de::DeserializeOwned>(
+    stored: &serde_json::Value,
+    key: &str,
+    value: &serde_json::Value,
+) -> bool {
+    let mut candidate = stored.clone();
+    if let Some(object) = candidate.as_object_mut() {
+        object.insert(key.to_string(), value.clone());
+    }
+    match serde_json::from_value::<T>(candidate) {
+        Ok(_) => false,
+        Err(error) => error.to_string().contains("duplicate field"),
     }
 }
 
@@ -956,6 +1008,40 @@ mod tests {
             .unwrap();
         assert_eq!(again.title, "Legacy title");
         assert_eq!(again.amount, "$100.00");
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)] // only exercised through serde's alias handling
+    struct AliasedRecord {
+        #[serde(alias = "customer")]
+        customer_id: u64,
+    }
+
+    #[test]
+    fn merge_missing_keys_keeps_alias_fields_intact() {
+        // The stored payload carries the field under its serde alias —
+        // adding the canonical key would create a duplicate field that
+        // breaks typed reads, so the aliased value stays as-is.
+        let merged = merge_missing_keys::<AliasedRecord>(
+            r#"{"id":1,"customer":7}"#,
+            r#"{"id":1,"customer":9,"extra":"x"}"#,
+        )
+        .unwrap()
+        .expect("other missing keys still merge");
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value.get("customer"), Some(&serde_json::json!(7)));
+        assert!(
+            value.get("customer_id").is_none(),
+            "canonical key must not duplicate the alias"
+        );
+        assert_eq!(value.get("extra"), Some(&serde_json::json!("x")));
+
+        // A genuinely missing key still backfills from the seed.
+        let merged = merge_missing_keys::<AliasedRecord>(r#"{"id":1}"#, r#"{"id":1,"customer":9}"#)
+            .unwrap()
+            .expect("missing field backfills");
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value.get("customer"), Some(&serde_json::json!(9)));
     }
 
     #[tokio::test]

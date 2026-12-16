@@ -45,9 +45,10 @@ impl<T: 'static> Clone for DetailRenderer<T> {
 
 impl<T: 'static> Copy for DetailRenderer<T> {}
 
-/// Height of the detail row's fixed shell: the record-id header line plus the
-/// `<td>` padding every detail body shares.
-const DETAIL_SHELL_PX: f64 = 44.0;
+/// Height of the detail row's fixed shell: the record-id header line (20px
+/// inherited line-height + 8px bottom margin) plus the `<td>`'s 24px vertical
+/// padding — 52px in the demo's default typography.
+const DETAIL_SHELL_PX: f64 = 52.0;
 
 /// Estimated height of the expanded detail row: shell + body. The default
 /// `<dl>` body reserves one ~34px row per column — the conservative bound,
