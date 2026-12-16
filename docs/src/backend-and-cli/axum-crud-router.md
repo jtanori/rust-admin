@@ -47,7 +47,8 @@ async fn main() {
 Action names are provider-defined and not necessarily resource-scoped
 (`orders.refund`, `search.reindex`), so the endpoint is global. It lives in
 the reserved `_rpc` namespace — disjoint from resource routes, so a
-resource legitimately named `rpc` keeps owning `POST /api/rpc` — and the
+resource legitimately named `rpc` keeps owning `POST /api/rpc` (a
+resource actually named `_rpc` is rejected at registration), and the
 route is **mounted only when a provider is registered**:
 
 ```text

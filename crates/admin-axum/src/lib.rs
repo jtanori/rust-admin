@@ -943,7 +943,9 @@ impl AdminAxumRouter {
     /// The route is mounted only when this is called: without a provider the
     /// `_rpc` path stays unclaimed, leaving route ownership untouched — a
     /// registered resource named `rpc` (whose create route owns
-    /// `POST /api/rpc`) can never collide with it.
+    /// `POST /api/rpc`) can never collide with it, and a resource literally
+    /// named `_rpc` is rejected at registration, so the two namespaces are
+    /// disjoint by construction.
     ///
     /// Dispatch requires signed sessions by default;
     /// development-header mode additionally needs
@@ -983,9 +985,10 @@ impl AdminAxumRouter {
 
         // Custom actions live in the `_rpc` namespace — disjoint from
         // resource routes (a resource can legitimately be named `rpc`, and
-        // `/api/rpc` is its create route) — and are mounted only when a
-        // provider is registered, so disabling RPC leaves route ownership
-        // exactly as it was.
+        // `/api/rpc` is its create route; a resource named `_rpc` is
+        // rejected by the registration assertions) — and are mounted only
+        // when a provider is registered, so disabling RPC leaves route
+        // ownership exactly as it was.
         let rpc_provider = self.rpc_provider;
         if let Some(provider) = rpc_provider {
             let rpc_router = Router::new()
