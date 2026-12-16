@@ -128,6 +128,8 @@ It sends:
 * `x-admin-role: Admin | Editor | Viewer` on every mutation.
 * `x-simulate-error: true` when chaos mode is enabled.
 * `GET /{resource}?page=&per_page=&sort_field=&sort_order=&search=`
+  — plus repeated `sort=<field>:<asc|desc>` pairs for multi-sort (priority
+  follows pair order; single-sort queries keep the legacy pair only).
 * `GET /{resource}/many?ids=1,2,3`
 * `POST /{resource}/batch-update` and `/batch-delete`.
 

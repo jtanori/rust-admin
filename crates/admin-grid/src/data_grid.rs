@@ -2,9 +2,9 @@
 //! spreadsheet-grade inline editing.
 
 use admin_core::aggregation::{aggregate, AggregationKind};
-use admin_core::config::GridDensity;
+use admin_core::config::{ColumnLayout, GridDensity};
 use admin_core::{
-    AdminResource, EnterprisePolicy, FieldPermission, RecordId, Role, Sort, SortOrder,
+    AdminResource, ColumnDef, EnterprisePolicy, FieldPermission, RecordId, Role, Sort, SortOrder,
 };
 use admin_ui::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Checkbox};
 use leptos::prelude::*;
@@ -50,6 +50,52 @@ impl<T: 'static> Copy for DetailRenderer<T> {}
 /// padding — 52px in the demo's default typography.
 const DETAIL_SHELL_PX: f64 = 52.0;
 
+/// Width of the two fixed leading cells (expand `w-6` + select `w-10`);
+/// pinned-column left offsets are measured from their right edge.
+const LEADING_COLUMNS_PX: u32 = 24 + 40;
+
+/// Assumed width for pinned columns that carry no explicit resize yet.
+/// The column menu applies it when pinning so sticky offsets are exact.
+pub const PINNED_DEFAULT_WIDTH_PX: u32 = 160;
+
+/// Resize-handle clamp range, in pixels.
+const COLUMN_MIN_WIDTH_PX: u32 = 64;
+const COLUMN_MAX_WIDTH_PX: u32 = 720;
+
+/// In-flight header resize: the column being dragged, plus the pointer's
+/// starting position and the cell's starting width.
+#[derive(Clone, Copy, Debug)]
+struct ResizeDrag {
+    key: &'static str,
+    start_x: i32,
+    start_width: i32,
+}
+
+/// Resolves a persisted [`ColumnLayout`] into the grid's display order:
+/// pinned keys first (the sticky prefix), then the persisted order, then
+/// any column the layout has not seen yet (new resource fields). Unknown
+/// keys in the layout are ignored.
+fn order_columns<T: AdminResource>(layout: &ColumnLayout) -> Vec<ColumnDef> {
+    let defaults = T::columns();
+    let mut ordered = Vec::with_capacity(defaults.len());
+    let mut placed: HashSet<&'static str> = HashSet::new();
+    for key in layout.pinned.iter().chain(layout.order.iter()) {
+        if placed.contains(key.as_str()) {
+            continue;
+        }
+        if let Some(column) = defaults.iter().find(|column| column.key == key) {
+            placed.insert(column.key);
+            ordered.push(column.clone());
+        }
+    }
+    for column in defaults {
+        if !placed.contains(column.key) {
+            ordered.push(column);
+        }
+    }
+    ordered
+}
+
 /// Estimated height of the expanded detail row: shell + body. The default
 /// `<dl>` body reserves one ~34px row per column — the conservative bound,
 /// since narrow viewports stack one field per row — and the mounted content
@@ -67,6 +113,48 @@ fn detail_row_height<T: AdminResource>(renderer: &Option<DetailRenderer<T>>) -> 
     }
 }
 
+/// Computes the next sort chain for a header click.
+///
+/// * Plain click: replaces the chain with this column — cycling the sole
+///   sorted column through asc → desc → off.
+/// * `additive` (Shift+click): toggles this column *within* the chain —
+///   append, advance asc → desc, remove — leaving other keys untouched, so
+///   secondary sort keys survive.
+fn next_sort_chain(current: &[Sort], key: &str, additive: bool) -> Vec<Sort> {
+    let position = current.iter().position(|sort| sort.field == key);
+    if additive {
+        return match position {
+            None => {
+                let mut next = current.to_vec();
+                next.push(Sort::asc(key));
+                next
+            }
+            Some(index) => {
+                let mut next = current.to_vec();
+                match next[index].order {
+                    SortOrder::Asc => next[index].order = SortOrder::Desc,
+                    SortOrder::Desc => {
+                        next.remove(index);
+                    }
+                }
+                next
+            }
+        };
+    }
+    match position {
+        // Plain click on the only sorted column cycles it: asc → desc → off.
+        Some(_) if current.len() == 1 => match current[0].order {
+            SortOrder::Asc => vec![Sort {
+                field: key.to_string(),
+                order: SortOrder::Desc,
+            }],
+            SortOrder::Desc => Vec::new(),
+        },
+        // Any other plain click replaces the whole chain with this column.
+        _ => vec![Sort::asc(key)],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 // Each visible row is cloned into its own set of `'static` view closures; the
 // clone is what lets the window borrow the dataset immutably while handlers own
@@ -74,8 +162,8 @@ fn detail_row_height<T: AdminResource>(renderer: &Option<DetailRenderer<T>>) -> 
 #[allow(clippy::redundant_iter_cloned)]
 pub fn virtual_data_grid<T: AdminResource>(
     data: Signal<Vec<T>>,
-    sort: Signal<Option<Sort>>,
-    on_sort_change: Callback<Option<Sort>>,
+    sorts: Signal<Vec<Sort>>,
+    on_sorts_change: Callback<Vec<Sort>>,
     on_edit_row: Callback<T>,
     can_edit: Signal<bool>,
     loading: Signal<bool>,
@@ -89,6 +177,10 @@ pub fn virtual_data_grid<T: AdminResource>(
     aggregations: Signal<HashMap<String, AggregationKind>>,
     // Column keys the user has hidden through the column picker.
     hidden_columns: Signal<HashSet<String>>,
+    // Persisted column layout: display order, pinned-to-left keys and
+    // explicit pixel widths (drag-resized headers). `RwSignal` because the
+    // resize handle writes widths while dragging.
+    column_layout: RwSignal<ColumnLayout>,
     // Row density; `Standard` keeps the `row_height` argument.
     density: Signal<GridDensity>,
     // Optional custom renderer for the expanded row detail; `None` renders
@@ -96,9 +188,19 @@ pub fn virtual_data_grid<T: AdminResource>(
     detail_renderer: Option<DetailRenderer<T>>,
 ) -> impl IntoView {
     let (scroll_top, set_scroll_top) = signal(0.0f64);
-    let columns = T::columns();
-    let col_span = columns.len() + 3;
-    let detail_span = col_span - 1;
+    // Every colspan counts VISIBLE columns: hiding one must shrink the
+    // spacers, empty state and detail row or the table misaligns.
+    let col_span = Memo::new(move |_| {
+        let hidden = hidden_columns.get();
+        T::columns()
+            .iter()
+            .filter(|column| !hidden.contains(column.key))
+            .count()
+            + 3
+    });
+    let detail_span = Memo::new(move |_| col_span.get().saturating_sub(1));
+    // Display order for headers, cells, footers and the detail field list.
+    let ordered_columns = Memo::new(move |_| order_columns::<T>(&column_layout.get()));
     // Reserve the estimated body height on the mounted detail so a short
     // state (empty sub-table, few visible fields) occupies exactly the
     // space the virtualizer reserved — otherwise rows jump when the detail
@@ -121,10 +223,55 @@ pub fn virtual_data_grid<T: AdminResource>(
         }
     });
     let is_hidden = move |key: &'static str| hidden_columns.with(|hidden| hidden.contains(key));
+    let is_pinned = move |key: &'static str| {
+        column_layout.with(|layout| layout.pinned.iter().any(|pinned| pinned == key))
+    };
+    // Left offset for a pinned column: the fixed leading cells plus every
+    // visible column before it. Pinned columns form the display prefix, so
+    // those are the other pins (whose widths are explicit).
+    let pinned_offset = move |key: &'static str| -> Option<u32> {
+        let layout = column_layout.get();
+        if !layout.pinned.iter().any(|pinned| pinned == key) {
+            return None;
+        }
+        let display = order_columns::<T>(&layout);
+        let position = display.iter().position(|column| column.key == key)?;
+        let hidden = hidden_columns.get();
+        let mut left = LEADING_COLUMNS_PX;
+        for column in display.iter().take(position) {
+            if hidden.contains(column.key) {
+                continue;
+            }
+            left += layout
+                .widths
+                .get(column.key)
+                .copied()
+                .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
+        }
+        Some(left)
+    };
+    // Inline style for a column's cells: explicit width when the header has
+    // been resized, and sticky-left positioning when pinned.
+    let column_style = move |key: &'static str, header: bool| -> String {
+        let mut style = String::new();
+        if let Some(width) = column_layout.with(|layout| layout.widths.get(key).copied()) {
+            style.push_str(&format!(
+                "width: {width}px; min-width: {width}px; max-width: {width}px; "
+            ));
+        }
+        if let Some(left) = pinned_offset(key) {
+            let z_index = if header { 30 } else { 10 };
+            style.push_str(&format!(
+                "position: sticky; left: {left}px; z-index: {z_index}; "
+            ));
+        }
+        style
+    };
     let select_fields = T::editable_select_fields();
 
     let active_cell = RwSignal::new(Option::<ActiveCell>::None);
     let draft = RwSignal::new(String::new());
+    let resize_drag = RwSignal::new(Option::<ResizeDrag>::None);
 
     // The expanded row's position and height: a Memo on its own so scroll
     // updates reuse the cached result instead of re-running the uncached
@@ -150,24 +297,11 @@ pub fn virtual_data_grid<T: AdminResource>(
         )
     });
 
-    let handle_sort = move |key: &'static str, sortable: bool| {
+    let handle_sort = move |key: &'static str, sortable: bool, additive: bool| {
         if !sortable {
             return;
         }
-        let next = match sort.get() {
-            Some(current) if current.field == key && current.order == SortOrder::Asc => {
-                Some(Sort {
-                    field: key.to_string(),
-                    order: SortOrder::Desc,
-                })
-            }
-            Some(current) if current.field == key && current.order == SortOrder::Desc => None,
-            _ => Some(Sort {
-                field: key.to_string(),
-                order: SortOrder::Asc,
-            }),
-        };
-        on_sort_change.run(next);
+        on_sorts_change.run(next_sort_chain(&sorts.get(), key, additive));
     };
 
     let commit_cell = move || {
@@ -269,7 +403,8 @@ pub fn virtual_data_grid<T: AdminResource>(
                                     })
                                 />
                             </th>
-                            {columns
+                            {move || ordered_columns
+                                .get()
                                 .iter()
                                 .map(|column| {
                                     let key = column.key;
@@ -286,34 +421,140 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                 if is_hidden(key) {
                                                     "hidden".to_string()
                                                 } else {
-                                                    format!("p-3 transition-colors {cursor}")
+                                                    let mut classes =
+                                                        format!("relative p-3 transition-colors {cursor}");
+                                                    if is_pinned(key) {
+                                                        classes
+                                                            .push_str(" bg-zinc-50 dark:bg-zinc-900");
+                                                    }
+                                                    classes
                                                 }
                                             }
-                                            on:click=move |_| handle_sort(key, sortable)
+                                            style=move || column_style(key, true)
+                                            title=if sortable {
+                                                "Click to sort · Shift+click to add a secondary sort"
+                                            } else {
+                                                ""
+                                            }
+                                            on:click=move |event: web_sys::MouseEvent| {
+                                                handle_sort(key, sortable, event.shift_key())
+                                            }
                                         >
                                             <div class="flex items-center gap-1">
                                                 <span>{label}</span>
                                                 {move || {
-                                                    match sort.get() {
-                                                        Some(current)
-                                                            if current.field == key
-                                                                && current.order == SortOrder::Asc =>
-                                                        {
-                                                            view! { <span class="text-zinc-900 dark:text-zinc-100">"↑"</span> }.into_any()
+                                                    let chain = sorts.get();
+                                                    match chain
+                                                        .iter()
+                                                        .position(|sort| sort.field == key)
+                                                    {
+                                                        Some(index) => {
+                                                            let arrow = if chain[index].order
+                                                                == SortOrder::Desc
+                                                            {
+                                                                "↓"
+                                                            } else {
+                                                                "↑"
+                                                            };
+                                                            // Numbered badges show the
+                                                            // priority when several keys
+                                                            // are active.
+                                                            let priority = if chain.len() > 1 {
+                                                                format!("{}", index + 1)
+                                                            } else {
+                                                                String::new()
+                                                            };
+                                                            view! {
+                                                                <span class="flex items-center gap-0.5 text-zinc-900 dark:text-zinc-100">
+                                                                    <span>{arrow}</span>
+                                                                    {if priority.is_empty() {
+                                                                        view! { <span /> }.into_any()
+                                                                    } else {
+                                                                        view! {
+                                                                            <span class="rounded bg-indigo-500 px-1 text-[9px] font-bold leading-4 text-white">
+                                                                                {priority}
+                                                                            </span>
+                                                                        }
+                                                                        .into_any()
+                                                                    }}
+                                                                </span>
+                                                            }
+                                                            .into_any()
                                                         }
-                                                        Some(current)
-                                                            if current.field == key
-                                                                && current.order == SortOrder::Desc =>
-                                                        {
-                                                            view! { <span class="text-zinc-900 dark:text-zinc-100">"↓"</span> }.into_any()
-                                                        }
-                                                        _ if sortable => view! {
+                                                        None if sortable => view! {
                                                             <span class="text-zinc-300 dark:text-zinc-700">"↕"</span>
-                                                        }.into_any(),
+                                                        }
+                                                        .into_any(),
                                                         _ => view! { <span /> }.into_any(),
                                                     }
                                                 }}
                                             </div>
+                                            <span
+                                                class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize hover:bg-indigo-500/70"
+                                                title="Drag to resize"
+                                                on:click=move |event: web_sys::MouseEvent| {
+                                                    event.stop_propagation()
+                                                }
+                                                on:pointerdown=move |event: web_sys::PointerEvent| {
+                                                    event.stop_propagation();
+                                                    event.prevent_default();
+                                                    let start_x = event.client_x();
+                                                    let start_width = event
+                                                        .target()
+                                                        .and_then(|target| {
+                                                            target.dyn_into::<web_sys::Element>().ok()
+                                                        })
+                                                        .and_then(|element| {
+                                                            element.closest("th").ok().flatten()
+                                                        })
+                                                        .and_then(|header| {
+                                                            header.dyn_into::<web_sys::HtmlElement>().ok()
+                                                        })
+                                                        .map(|header| header.offset_width())
+                                                        .unwrap_or_default();
+                                                    if start_width > 0 {
+                                                        resize_drag.set(Some(ResizeDrag {
+                                                            key,
+                                                            start_x,
+                                                            start_width,
+                                                        }));
+                                                    }
+                                                    if let Some(target) = event.target() {
+                                                        if let Ok(element) =
+                                                            target.dyn_into::<web_sys::Element>()
+                                                        {
+                                                            let _ = element.set_pointer_capture(
+                                                                event.pointer_id(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                on:pointermove=move |event: web_sys::PointerEvent| {
+                                                    if let Some(drag) = resize_drag.get_untracked() {
+                                                        if drag.key == key {
+                                                            let width = (drag.start_width
+                                                                + event.client_x()
+                                                                - drag.start_x)
+                                                                .clamp(
+                                                                    COLUMN_MIN_WIDTH_PX as i32,
+                                                                    COLUMN_MAX_WIDTH_PX as i32,
+                                                                )
+                                                                as u32;
+                                                            column_layout.update(|layout| {
+                                                                layout
+                                                                    .widths
+                                                                    .insert(key.to_string(), width);
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                                on:pointerup=move |_event: web_sys::PointerEvent| {
+                                                    resize_drag.set(None)
+                                                }
+                                                on:pointercancel=move |_event: web_sys::PointerEvent| {
+                                                    resize_drag.set(None)
+                                                }
+                                            />
                                         </th>
                                     }
                                 })
@@ -328,7 +569,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                             if window.top_spacer_px > 0.0 {
                                 view! {
                                     <tr style=format!("height: {}px;", window.top_spacer_px)>
-                                        <td colspan=col_span class="border-0 p-0"></td>
+                                        <td colspan=col_span.get() class="border-0 p-0"></td>
                                     </tr>
                                 }.into_any()
                             } else {
@@ -338,7 +579,7 @@ pub fn virtual_data_grid<T: AdminResource>(
 
                         {move || {
                             let window = metrics.get();
-                            let cols = T::columns();
+                            let cols = ordered_columns.get();
                             let current_role = role.get();
                             let editable = can_edit.get();
                             let is_loading = loading.get();
@@ -347,7 +588,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                 if rows.is_empty() {
                                     return view! {
                                         <tr>
-                                            <td colspan=col_span class="p-12 text-center text-zinc-400">
+                                            <td colspan=col_span.get() class="p-12 text-center text-zinc-400">
                                                 {if is_loading {
                                                     view! {
                                                         <span class="inline-flex animate-pulse items-center gap-2 text-indigo-500 dark:text-indigo-400">
@@ -440,12 +681,26 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                                 class=move || {
                                                                     if is_hidden(key) {
                                                                         "hidden".to_string()
-                                                                    } else if density.get() == GridDensity::Compact {
-                                                                        "max-w-[18rem] truncate px-2 py-0.5 text-xs text-zinc-700 dark:text-zinc-300".to_string()
                                                                     } else {
-                                                                        "max-w-[18rem] truncate px-3 text-zinc-700 dark:text-zinc-300".to_string()
+                                                                        let mut classes = if density
+                                                                            .get()
+                                                                            == GridDensity::Compact
+                                                                        {
+                                                                            "max-w-[18rem] truncate px-2 py-0.5 text-xs text-zinc-700 dark:text-zinc-300"
+                                                                                .to_string()
+                                                                        } else {
+                                                                            "max-w-[18rem] truncate px-3 text-zinc-700 dark:text-zinc-300"
+                                                                                .to_string()
+                                                                        };
+                                                                        if is_pinned(key) {
+                                                                            classes.push_str(
+                                                                                " bg-white dark:bg-zinc-950",
+                                                                            );
+                                                                        }
+                                                                        classes
                                                                     }
                                                                 }
+                                                                style=move || column_style(key, false)
                                                                 on:dblclick=move |_| {
                                                                     if !editable
                                                                         || permission != FieldPermission::ReadWrite
@@ -559,7 +814,8 @@ pub fn virtual_data_grid<T: AdminResource>(
                                             {move || {
                                                 let detail = row_for_detail.clone();
                                                 is_expanded.get().then(|| {
-                                                    let fields = T::columns()
+                                                    let fields = ordered_columns
+                                                        .get()
                                                         .into_iter()
                                                         .map(|column| {
                                                             let raw = detail.field_value(column.key);
@@ -612,7 +868,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                     view! {
                                                         <tr class="bg-zinc-50/70 dark:bg-zinc-900/40">
                                                             <td></td>
-                                                            <td colspan=detail_span class="px-3 py-3">
+                                                            <td colspan=detail_span.get() class="px-3 py-3">
                                                                 <div class="mb-2 flex items-center gap-2 text-[11px] text-zinc-500">
                                                                     <span class="font-semibold uppercase tracking-wide">"Record"</span>
                                                                     <span class="font-mono">{detail.record_id().to_string()}</span>
@@ -644,7 +900,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                             if window.bottom_spacer_px > 0.0 {
                                 view! {
                                     <tr style=format!("height: {}px;", window.bottom_spacer_px)>
-                                        <td colspan=col_span class="border-0 p-0"></td>
+                                        <td colspan=col_span.get() class="border-0 p-0"></td>
                                     </tr>
                                 }.into_any()
                             } else {
@@ -657,14 +913,28 @@ pub fn virtual_data_grid<T: AdminResource>(
                         <tr>
                             <td></td>
                             <td class="px-3 py-2"></td>
-                            {columns
+                            {move || ordered_columns
+                                .get()
                                 .iter()
                                 .map(|column| {
                                     let key = column.key;
                                     view! {
-                                        <td class=move || {
-                                            if is_hidden(key) { "hidden".to_string() } else { "px-3 py-2".to_string() }
-                                        }>
+                                        <td
+                                            class=move || {
+                                                if is_hidden(key) {
+                                                    "hidden".to_string()
+                                                } else {
+                                                    let mut classes = "px-3 py-2".to_string();
+                                                    if is_pinned(key) {
+                                                        classes.push_str(
+                                                            " bg-zinc-50/95 dark:bg-zinc-900/95",
+                                                        );
+                                                    }
+                                                    classes
+                                                }
+                                            }
+                                            style=move || column_style(key, false)
+                                        >
                                             {move || {
                                                 let kind = aggregations.with(|kinds| {
                                                     kinds.get(key).copied().unwrap_or(AggregationKind::None)
@@ -727,4 +997,108 @@ fn render_cell_text(
         <span class="truncate" title=label>{value}</span>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use admin_core::resource::ColumnDef;
+
+    #[derive(Clone)]
+    struct TestResource;
+
+    impl AdminResource for TestResource {
+        const RESOURCE_NAME: &'static str = "test";
+        const RESOURCE_LABEL: &'static str = "Test";
+        const RESOURCE_ICON: &'static str = "T";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(0)
+        }
+
+        fn field_value(&self, _key: &str) -> String {
+            String::new()
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            ["id", "name", "status"]
+                .into_iter()
+                .map(|key| ColumnDef {
+                    key: Box::leak(key.to_string().into_boxed_str()),
+                    label: "",
+                    sortable: true,
+                    searchable: false,
+                    is_badge: false,
+                    readonly: false,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn order_columns_pins_first_then_layout_then_new_columns() {
+        // A resource with columns id, name, status (Item-like order below is
+        // not assumed — the test resource defines its own order).
+        let layout = ColumnLayout {
+            order: vec!["status".into(), "id".into(), "ghost".into()],
+            pinned: vec!["name".into()],
+            widths: HashMap::new(),
+        };
+        let ordered = order_columns::<TestResource>(&layout)
+            .into_iter()
+            .map(|column| column.key)
+            .collect::<Vec<_>>();
+        // Pinned prefix first, then the persisted order (unknown key
+        // dropped), then columns the layout has never seen.
+        assert_eq!(ordered, vec!["name", "status", "id"]);
+    }
+
+    #[test]
+    fn plain_click_cycles_and_replaces() {
+        // Nothing → this column asc.
+        assert_eq!(next_sort_chain(&[], "name", false), vec![Sort::asc("name")]);
+        // Sole column cycles asc → desc → off.
+        let asc = vec![Sort::asc("name")];
+        assert_eq!(
+            next_sort_chain(&asc, "name", false),
+            vec![Sort::desc("name")]
+        );
+        let desc = vec![Sort::desc("name")];
+        assert_eq!(next_sort_chain(&desc, "name", false), Vec::<Sort>::new());
+        // A different column replaces the chain entirely.
+        let multi = vec![Sort::asc("name"), Sort::desc("id")];
+        assert_eq!(
+            next_sort_chain(&multi, "status", false),
+            vec![Sort::asc("status")]
+        );
+        // Plain click on a column already in a multi-chain collapses to it.
+        assert_eq!(
+            next_sort_chain(&multi, "name", false),
+            vec![Sort::asc("name")]
+        );
+    }
+
+    #[test]
+    fn shift_click_builds_and_toggles_priority_chain() {
+        // Append as secondary key, then advance it, then remove it.
+        let step1 = next_sort_chain(&[Sort::asc("status")], "id", true);
+        assert_eq!(step1, vec![Sort::asc("status"), Sort::asc("id")]);
+        let step2 = next_sort_chain(&step1, "id", true);
+        assert_eq!(step2, vec![Sort::asc("status"), Sort::desc("id")]);
+        let step3 = next_sort_chain(&step2, "id", true);
+        assert_eq!(step3, vec![Sort::asc("status")]);
+        // Primary keys can be appended to as well.
+        let extended = next_sort_chain(&[], "status", true);
+        let extended = next_sort_chain(&extended, "name", true);
+        let extended = next_sort_chain(&extended, "id", true);
+        assert_eq!(
+            extended,
+            vec![Sort::asc("status"), Sort::asc("name"), Sort::asc("id")]
+        );
+        // Plain click on a different key still resets the whole chain.
+        assert_eq!(
+            next_sort_chain(&extended, "name", false),
+            vec![Sort::asc("name")]
+        );
+    }
 }

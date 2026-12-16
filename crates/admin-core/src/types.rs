@@ -170,10 +170,20 @@ impl QueryFilter {
 }
 
 /// The universal query envelope used by every `DataProvider`.
+///
+/// Multi-sort: `sort` always carries the primary (first) key so single-sort
+/// consumers keep working; `sorts` carries the full priority chain once it
+/// exceeds one key. Use [`GetListParams::set_sorts`] / [`GetListParams::sort_chain`]
+/// instead of writing the fields by hand — they keep the two representations
+/// consistent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GetListParams {
     pub pagination: Pagination,
     pub sort: Option<Sort>,
+    /// Full multi-sort chain (highest priority first) when it has more than
+    /// one key; empty for single- or no-sort queries.
+    #[serde(default)]
+    pub sorts: Vec<Sort>,
     pub filter: QueryFilter,
 }
 
@@ -182,8 +192,24 @@ impl GetListParams {
         Self {
             pagination: Pagination::new(page, per_page),
             sort: None,
+            sorts: Vec::new(),
             filter: QueryFilter::default(),
         }
+    }
+
+    /// The effective sort chain in priority order (possibly empty).
+    pub fn sort_chain(&self) -> Vec<Sort> {
+        if !self.sorts.is_empty() {
+            return self.sorts.clone();
+        }
+        self.sort.clone().into_iter().collect()
+    }
+
+    /// Replaces the sort chain, keeping `sort` mirroring the primary key and
+    /// only carrying `sorts` when the chain has more than one key.
+    pub fn set_sorts(&mut self, sorts: Vec<Sort>) {
+        self.sort = sorts.first().cloned();
+        self.sorts = if sorts.len() > 1 { sorts } else { Vec::new() };
     }
 
     pub fn with_page(mut self, page: u64) -> Self {
@@ -197,7 +223,12 @@ impl GetListParams {
     }
 
     pub fn with_sort(mut self, sort: Option<Sort>) -> Self {
-        self.sort = sort;
+        self.set_sorts(sort.into_iter().collect());
+        self
+    }
+
+    pub fn with_sorts(mut self, sorts: Vec<Sort>) -> Self {
+        self.set_sorts(sorts);
         self
     }
 
@@ -250,6 +281,12 @@ pub struct RestListQuery {
     pub per_page: Option<u64>,
     pub sort_field: Option<String>,
     pub sort_order: Option<SortOrder>,
+    /// Full multi-sort chain (highest priority first) when it has more than
+    /// one key; `sort_field`/`sort_order` always mirror the primary key so
+    /// single-sort consumers (SQL translators, OpenAPI) keep working. Empty
+    /// for single-sort queries, which then fall back to the legacy fields.
+    #[serde(default)]
+    pub sorts: Vec<Sort>,
     pub search: Option<String>,
     #[serde(default)]
     pub trash: crate::trash::TrashFilter,
@@ -257,13 +294,41 @@ pub struct RestListQuery {
     pub filters: HashMap<String, serde_json::Value>,
 }
 
+impl RestListQuery {
+    /// The effective sort chain in priority order (possibly empty).
+    pub fn sort_chain(&self) -> Vec<Sort> {
+        if !self.sorts.is_empty() {
+            return self.sorts.clone();
+        }
+        self.sort_field
+            .clone()
+            .map(|field| {
+                vec![Sort {
+                    field,
+                    order: self.sort_order.unwrap_or_default(),
+                }]
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replaces the sort chain, keeping the legacy `sort_field`/`sort_order`
+    /// fields mirroring the primary key and only carrying `sorts` when the
+    /// chain has more than one key.
+    pub fn set_sorts(&mut self, sorts: Vec<Sort>) {
+        self.sort_field = sorts.first().map(|sort| sort.field.clone());
+        self.sort_order = sorts.first().map(|sort| sort.order);
+        self.sorts = if sorts.len() > 1 { sorts } else { Vec::new() };
+    }
+}
+
 impl From<&GetListParams> for RestListQuery {
     fn from(params: &GetListParams) -> Self {
-        Self {
+        let mut query = Self {
             page: Some(params.pagination.page),
             per_page: Some(params.pagination.per_page),
-            sort_field: params.sort.as_ref().map(|s| s.field.clone()),
-            sort_order: params.sort.as_ref().map(|s| s.order),
+            sort_field: None,
+            sort_order: None,
+            sorts: Vec::new(),
             search: params.filter.search.clone(),
             trash: crate::trash::TrashFilter::ActiveOnly,
             filters: params
@@ -272,19 +337,19 @@ impl From<&GetListParams> for RestListQuery {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
-        }
+        };
+        query.set_sorts(params.sort_chain());
+        query
     }
 }
 
 impl RestListQuery {
     /// Converts the wire query back into the provider envelope.
     pub fn to_get_list_params(&self) -> GetListParams {
-        GetListParams {
+        let mut params = GetListParams {
             pagination: Pagination::new(self.page.unwrap_or(1), self.per_page.unwrap_or(25)),
-            sort: self.sort_field.clone().map(|field| Sort {
-                field,
-                order: self.sort_order.unwrap_or_default(),
-            }),
+            sort: None,
+            sorts: Vec::new(),
             filter: QueryFilter {
                 search: self.search.clone(),
                 fields: self
@@ -293,7 +358,9 @@ impl RestListQuery {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
             },
-        }
+        };
+        params.set_sorts(self.sort_chain());
+        params
     }
 }
 
@@ -356,6 +423,7 @@ mod tests {
         let params = GetListParams {
             pagination: Pagination::new(2, 50),
             sort: Some(Sort::desc("name")),
+            sorts: Vec::new(),
             filter: QueryFilter::search("acme"),
         };
 

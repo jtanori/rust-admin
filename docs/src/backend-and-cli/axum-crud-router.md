@@ -45,7 +45,12 @@ async fn main() {
 
 ```text
 GET /api/customers?page=2&per_page=50&sort_field=name&sort_order=Desc&search=wayne
+GET /api/customers?sort=status:asc&sort=id:desc
 ```
+
+The second URL is multi-sort: repeated `sort=<field>:<asc|desc>` pairs in
+priority order (the first pair is the primary key; the legacy
+`sort_field`/`sort_order` pair is also emitted so older servers keep working).
 
 `RestListQuery` is shared with the client crate:
 
@@ -53,8 +58,9 @@ GET /api/customers?page=2&per_page=50&sort_field=name&sort_order=Desc&search=way
 pub struct RestListQuery {
     pub page: Option<u64>,
     pub per_page: Option<u64>,
-    pub sort_field: Option<String>,
+    pub sort_field: Option<String>,   // primary key (mirrors `sorts[0]`)
     pub sort_order: Option<SortOrder>,
+    pub sorts: Vec<Sort>,             // full chain when it has 2+ keys
     pub search: Option<String>,
 }
 ```

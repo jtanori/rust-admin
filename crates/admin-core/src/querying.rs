@@ -7,7 +7,7 @@
 
 use crate::resource::AdminResource;
 use crate::trash::{is_soft_deleted, TrashFilter};
-use crate::types::{GetListResult, RestListQuery, SortOrder};
+use crate::types::{GetListResult, RestListQuery, Sort, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 
@@ -146,15 +146,26 @@ pub fn apply_list_query_refs<'a, T: AdminResource>(
         })
         .collect();
 
-    if let Some(field) = query.sort_field.as_ref() {
-        let descending = matches!(query.sort_order, Some(SortOrder::Desc));
+    // Multi-sort: compare by the first key, break ties with the second, and
+    // so on down the chain. An empty chain leaves the provider order alone.
+    let sort_chain = query.sort_chain();
+    if !sort_chain.is_empty() {
         filtered.sort_by(|left, right| {
-            let ordering = smart_cmp(&left.field_value(field), &right.field_value(field));
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
+            for sort in &sort_chain {
+                let ordering = smart_cmp(
+                    &left.field_value(&sort.field),
+                    &right.field_value(&sort.field),
+                );
+                let ordering = if matches!(sort.order, SortOrder::Desc) {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+                if !ordering.is_eq() {
+                    return ordering;
+                }
             }
+            std::cmp::Ordering::Equal
         });
     }
 
@@ -198,6 +209,20 @@ pub fn list_query_to_pairs(query: &RestListQuery) -> Vec<(String, String)> {
     if let Some(order) = query.sort_order {
         pairs.push(("sort_order".to_string(), order.as_str().to_string()));
     }
+    // Multi-sort rides on repeated `sort=<field>:<asc|desc>` pairs, emitted
+    // only when the chain exceeds one key so single-sort URLs stay
+    // byte-identical to the legacy contract. The legacy pair above keeps
+    // older servers applying at least the primary key.
+    let chain = query.sort_chain();
+    if chain.len() > 1 {
+        for sort in chain {
+            let order = match sort.order {
+                SortOrder::Asc => "asc",
+                SortOrder::Desc => "desc",
+            };
+            pairs.push(("sort".to_string(), format!("{}:{}", sort.field, order)));
+        }
+    }
     if let Some(search) = &query.search {
         if !search.trim().is_empty() {
             pairs.push(("search".to_string(), search.clone()));
@@ -225,6 +250,10 @@ where
     V: AsRef<str>,
 {
     let mut query = RestListQuery::default();
+    // Repeated `sort=` pairs carry the multi-sort chain in priority order,
+    // so they are collected separately (the input may be an unordered map
+    // for single-sort queries, where legacy pairs alone are enough).
+    let mut sort_pairs: Vec<Sort> = Vec::new();
     for (key, value) in pairs {
         let key = key.as_ref();
         let value = value.as_ref();
@@ -237,6 +266,20 @@ where
                 }
             }
             "sort_order" => query.sort_order = Some(SortOrder::from_str_loose(value)),
+            "sort" => {
+                // `<field>`, `<field>:asc` or `<field>:desc`; blank fields
+                // are ignored rather than producing a sort on "".
+                let (field, order) = match value.split_once(':') {
+                    Some((field, order)) => (field, SortOrder::from_str_loose(order)),
+                    None => (value, SortOrder::Asc),
+                };
+                if !field.trim().is_empty() {
+                    sort_pairs.push(Sort {
+                        field: field.to_string(),
+                        order,
+                    });
+                }
+            }
             "search" => {
                 if !value.is_empty() {
                     query.search = Some(value.to_string());
@@ -257,6 +300,11 @@ where
                 }
             }
         }
+    }
+    // An explicit `sort` chain wins over the legacy pair; `set_sorts` then
+    // re-mirrors the primary key into `sort_field`/`sort_order`.
+    if !sort_pairs.is_empty() {
+        query.set_sorts(sort_pairs);
     }
     query
 }
@@ -515,5 +563,81 @@ mod tests {
             decoded.filters.get("company_id"),
             Some(&Value::String("7".into()))
         );
+    }
+
+    #[test]
+    fn multi_sort_applies_keys_in_priority_order() {
+        // `status` ties for the two Active rows; the secondary `id:desc`
+        // key must break the tie (3 before 1) after the primary orders
+        // Active before Pending.
+        let mut query = RestListQuery::default();
+        query.set_sorts(vec![Sort::asc("status"), Sort::desc("id")]);
+        let ids: Vec<u64> = apply_list_query(&rows(), &query)
+            .data
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn sort_pairs_round_trip_multi_sort() {
+        let mut query = RestListQuery::default();
+        query.set_sorts(vec![
+            Sort::asc("status"),
+            Sort::desc("name"),
+            Sort::asc("id"),
+        ]);
+        assert_eq!(
+            query.sort_field.as_deref(),
+            Some("status"),
+            "primary mirrored"
+        );
+
+        let pairs = list_query_to_pairs(&query);
+        assert!(
+            !pairs.is_empty(),
+            "multi-sort emits pairs; single-sort URLs stay legacy-only"
+        );
+        let decoded = list_query_from_pairs(pairs);
+        assert_eq!(decoded.sort_chain(), query.sort_chain());
+        assert_eq!(decoded.sort_field.as_deref(), Some("status"));
+        assert_eq!(decoded.sort_order, Some(SortOrder::Asc));
+        assert_eq!(decoded.sorts.len(), 3);
+
+        // Single-sort queries keep the legacy contract: no `sort` pairs.
+        let single = RestListQuery {
+            sort_field: Some("name".into()),
+            sort_order: Some(SortOrder::Desc),
+            ..Default::default()
+        };
+        let pairs = list_query_to_pairs(&single);
+        assert!(!pairs.iter().any(|(key, _)| key == "sort"));
+        let decoded = list_query_from_pairs(pairs);
+        assert_eq!(decoded.sort_chain(), single.sort_chain());
+        assert!(decoded.sorts.is_empty());
+    }
+
+    #[test]
+    fn sort_pairs_keep_positional_priority_from_ordered_input() {
+        // Priority follows pair position, even interleaved with other keys.
+        let decoded = list_query_from_pairs(vec![
+            ("page", "1"),
+            ("sort", "status:asc"),
+            ("per_page", "25"),
+            ("sort", "id:desc"),
+        ]);
+        assert_eq!(
+            decoded.sort_chain(),
+            vec![Sort::asc("status"), Sort::desc("id")]
+        );
+        // Explicit `sort` pairs win over a conflicting legacy primary.
+        let decoded = list_query_from_pairs(vec![
+            ("sort_field", "name"),
+            ("sort_order", "Desc"),
+            ("sort", "status:asc"),
+        ]);
+        assert_eq!(decoded.sort_chain(), vec![Sort::asc("status")]);
+        assert_eq!(decoded.sort_field.as_deref(), Some("status"));
     }
 }

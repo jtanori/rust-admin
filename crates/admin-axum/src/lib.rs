@@ -49,7 +49,6 @@ use axum::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     convert::Infallible,
     ops::Deref,
     sync::{Arc, OnceLock},
@@ -295,7 +294,10 @@ pub struct ManyQuery {
 async fn list_records<T>(
     State(state): State<ResourceState<T>>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    // Ordered pairs, not a map: repeated `sort=` keys must keep their
+    // position to reconstruct the multi-sort chain (a HashMap would both
+    // collapse duplicates and scramble priority).
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<Json<GetListResult<T>>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
@@ -906,6 +908,51 @@ mod tests {
 
         let json = body_json(response).await;
         assert_eq!(json["data"][0]["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_sort_pairs_keep_priority_order() {
+        // Duplicate `sort` keys must survive extraction (a map would collapse
+        // them) and the FIRST pair is the primary key. id:desc → [2, 1];
+        // collapsing to the last pair (name:asc) would yield [1, 2].
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?sort=id:desc&sort=name:asc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        let ids: Vec<i64> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 1]);
+
+        // Reversed pair order flips the primary key: name:asc → [1, 2].
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?sort=name:asc&sort=id:desc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let json = body_json(response).await;
+        let ids: Vec<i64> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[tokio::test]

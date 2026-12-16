@@ -133,6 +133,32 @@ The grid asks `EnterprisePolicy::<T>::field_permission(role, key)` for every cel
 Row-level predicates run before an edit starts, so an Editor cannot modify a
 `Locked` row or an amount above the approval threshold.
 
+## Sorting and column controls
+
+Header clicks sort the list. A plain click replaces the sort with that
+column and cycles it **asc → desc → off**; **Shift+click** adds the column
+to a multi-sort chain — the header shows the priority as a numbered badge
+next to the arrow (`↑1`, `↓2`), and later keys only break ties of earlier
+ones. The chain travels as repeated `sort=<field>:<asc|desc>` query pairs
+(see [data provider](../core-concepts/data-provider.md)) and is applied
+before pagination by `apply_list_query`, so every backend agrees.
+
+Column presentation persists per resource in `WorkspacePreferences`
+(`ResourceUiConfig` → `ColumnLayout`):
+
+* **Reorder** — `‹` / `›` buttons per column in the column picker move the
+  column through the display order (pinned columns stay put until unpinned).
+* **Resize** — drag the right edge of a header cell; the width is stored in
+  `ColumnLayout.widths` and applied inline to the header, body and footer
+  cells of that column.
+* **Pin** — 📌 freezes a column to the left edge (`position: sticky` on the
+  header, body and footer cells, offsets measured from the fixed expand /
+  select columns). Pinning assigns an explicit width so later pins line up
+  exactly; unpinning keeps the width.
+* **Hide** — the existing checkbox hides columns; every `colspan` (spacers,
+  empty state, expanded detail row) counts **visible** columns only, so the
+  table stays aligned while columns are hidden.
+
 ## Row detail expansion
 
 The `▸` toggle on every row expands one inline detail row (one at a time, so

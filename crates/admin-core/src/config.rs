@@ -236,6 +236,24 @@ impl MutationMode {
     }
 }
 
+/// Per-resource column presentation for the data grid: display order,
+/// keys pinned to the left edge, and explicit pixel widths. Persisted
+/// through [`WorkspacePreferences`]; the grid reads it as one signal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnLayout {
+    /// Full display order (all column keys, materialized on first edit).
+    /// Keys missing from the grid's columns are ignored.
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// Keys frozen to the left edge, in pin order. Kept as a prefix of
+    /// `order` when pins are added.
+    #[serde(default)]
+    pub pinned: Vec<String>,
+    /// Explicit widths in px; columns without an entry stay auto-sized.
+    #[serde(default)]
+    pub widths: HashMap<String, u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceUiConfig {
     pub resource_name: String,
@@ -243,6 +261,12 @@ pub struct ResourceUiConfig {
     pub column_order: Vec<String>,
     /// `"grid" | "kanban" | "tree" | "calendar"`
     pub default_view: String,
+    /// Explicit column widths (px) for the data grid.
+    #[serde(default)]
+    pub column_widths: HashMap<String, u32>,
+    /// Column keys pinned to the left edge of the data grid.
+    #[serde(default)]
+    pub pinned_columns: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +313,33 @@ impl WorkspacePreferences {
 
     pub fn row_height_px(&self) -> f64 {
         self.density.row_height_px()
+    }
+
+    /// The persisted column layout (order, pins, widths) for a resource.
+    pub fn column_layout_for(&self, resource: &str) -> ColumnLayout {
+        self.resource_configs
+            .get(resource)
+            .map(|config| ColumnLayout {
+                order: config.column_order.clone(),
+                pinned: config.pinned_columns.clone(),
+                widths: config.column_widths.clone(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Persists a column layout, leaving the resource's other UI state alone.
+    pub fn set_column_layout(&mut self, resource: &str, layout: ColumnLayout) {
+        let config = self
+            .resource_configs
+            .entry(resource.to_string())
+            .or_insert_with(|| ResourceUiConfig {
+                resource_name: resource.to_string(),
+                default_view: "grid".to_string(),
+                ..Default::default()
+            });
+        config.column_order = layout.order;
+        config.pinned_columns = layout.pinned;
+        config.column_widths = layout.widths;
     }
 
     pub fn set_hidden_columns(&mut self, resource: &str, columns: Vec<String>) {
@@ -395,6 +446,45 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let back: WorkspacePreferences = serde_json::from_str(&json).unwrap();
         assert_eq!(back, prefs);
+    }
+
+    #[test]
+    fn preferences_round_trip_column_layout() {
+        let mut prefs = WorkspacePreferences::default();
+        let layout = ColumnLayout {
+            order: vec!["name".into(), "id".into(), "status".into()],
+            pinned: vec!["name".into()],
+            widths: HashMap::from([("name".to_string(), 220)]),
+        };
+        prefs.set_column_layout("orders", layout.clone());
+
+        assert_eq!(prefs.column_layout_for("orders"), layout);
+        assert_eq!(
+            prefs.column_layout_for("customers"),
+            ColumnLayout::default(),
+            "resources without a layout stay default"
+        );
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let back: WorkspacePreferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.column_layout_for("orders"), layout);
+    }
+
+    #[test]
+    fn resource_ui_config_without_column_layout_fields_deserializes() {
+        // Stored preferences from before multi-column controls only carry
+        // the original fields; the new ones must default instead of
+        // failing the whole load.
+        let legacy = r#"{
+            "resource_name": "orders",
+            "hidden_columns": ["internal_note"],
+            "column_order": [],
+            "default_view": "grid"
+        }"#;
+        let config: ResourceUiConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(config.hidden_columns, vec!["internal_note"]);
+        assert!(config.column_widths.is_empty());
+        assert!(config.pinned_columns.is_empty());
     }
 
     #[test]
