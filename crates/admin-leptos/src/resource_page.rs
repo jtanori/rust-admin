@@ -879,11 +879,26 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     // ---- Optimistic single-record save ----------------------------------
     let session_for_save = active_drawer_session.clone();
     let save_record = Callback::new(
-        move |(updated, written_draft, restored_draft): (T, Option<T>, Option<T>)| {
-            let id = updated.record_id();
-            let actor = auth.current_or_viewer();
+        move |(updated, origin_gen, written_draft, restored_draft): (
+            T,
+            ListGeneration,
+            Option<T>,
+            Option<T>,
+        )| {
             let expected_gen = current_source_generation();
             let epoch = expected_gen.source_epoch;
+            if epoch != origin_gen.source_epoch {
+                if origin_gen.revision == expected_gen.revision {
+                    query_client.with_value(QueryClient::invalidate_all);
+                }
+                toaster.warning(
+                    "Save cancelled",
+                    "The data source changed — reopen this record from the updated list before saving.",
+                );
+                return;
+            }
+            let id = updated.record_id();
+            let actor = auth.current_or_viewer();
             if in_flight_edits.with_value(|edits| edits.contains(&id, epoch)) {
                 toaster.info(
                     format!("Update pending on #{id}"),
@@ -1737,7 +1752,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if confirmed_discard {
                         discard_current_draft();
                     }
-                    save_record.run((snapshot, None, None));
+                    save_record.run((snapshot, generation, None, None));
                 }
             }
         },
@@ -2696,7 +2711,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             })
                             .flatten()
                             .unwrap_or((None, None));
-                        save_record.run((updated, written, restored));
+                        save_record.run((updated, open_gen, written, restored));
                     });
                     let warned_unsupported_draft = StoredValue::new(warned_unsupported);
                     let needs_autosave = StoredValue::new(false);
@@ -2830,10 +2845,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 let _ = needs_autosave.try_set_value(false);
                                 let expected_gen = current_source_generation();
                                 if expected_gen != open_gen {
-                                    let _ = autosave_status.try_set(AutoSaveStatus::Error(
-                                        "Data source changed — review and save manually."
-                                            .to_string(),
-                                    ));
+                                    let message = if expected_gen.source_epoch
+                                        != open_gen.source_epoch
+                                    {
+                                        if open_gen.revision == expected_gen.revision {
+                                            query_client.with_value(QueryClient::invalidate_all);
+                                        }
+                                        "Data source changed — reopen this record from the updated list before saving."
+                                    } else {
+                                        "List refreshed — review and save manually."
+                                    };
+                                    let _ = autosave_status
+                                        .try_set(AutoSaveStatus::Error(message.to_string()));
                                     return;
                                 }
                                 let epoch = expected_gen.source_epoch;
@@ -2943,9 +2966,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                         rows[position] = saved.clone();
                                                     }
                                                 });
-                                                query_client.optimistic_update(
+                                                query_client.patch_record_in_epoch(
                                                     T::RESOURCE_NAME,
                                                     &saved,
+                                                    epoch,
                                                 );
                                                 let undo_cmd = previous.map(|before| {
                                                     let diffs =
@@ -3071,7 +3095,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                 let _ = in_flight_snapshot.try_set(None);
                                                 let _ = autosave_status.try_set(
                                                     AutoSaveStatus::Error(
-                                                        "Data source changed while saving — please review and save again."
+                                                        "Data source changed while saving — reopen this record from the updated list to check its state."
                                                             .to_string(),
                                                     ),
                                                 );
