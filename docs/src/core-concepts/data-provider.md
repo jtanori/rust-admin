@@ -94,7 +94,10 @@ provider opts in by overriding it; the typed helper `invoke_rpc::<Req, Res>`
 serializes the request and deserializes the result.
 
 On the wire it is a single global `POST /_rpc` with an `{ action, payload }`
-envelope (action names are not resource-scoped), served by
+envelope (action names are not resource-scoped). The router passes the
+verified caller identity alongside it: providers that scope actions by
+role or user override `invoke_rpc_as(action, payload, caller)` (default:
+forward to `invoke_rpc_raw` unchanged). The route is served by
 `AdminAxumRouter::with_rpc_provider` — the route mounts only when a
 provider is registered, requires signed sessions unless
 `allow_rpc_in_development()` is set explicitly, and bounds concurrent

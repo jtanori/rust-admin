@@ -89,7 +89,10 @@ Dispatch runs on a process-wide executor thread: the provider's
 `async_trait(?Send)` future (WASM providers hold gloo/web-sys state) hops
 there so axum's `Send` requirement holds, and the runtime outlives
 individual calls — background tasks a provider starts with `tokio::spawn`
-keep running after the action returns.
+keep running after the action returns. Dispatch admission bounds the
+invocations themselves: work a provider detaches beyond its own call (its
+own tasks or threads) sits outside that bound, so providers that spawn
+such work are responsible for bounding it themselves.
 
 ## Query parameters
 
