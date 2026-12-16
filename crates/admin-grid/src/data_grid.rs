@@ -235,32 +235,35 @@ pub fn virtual_data_grid<T: AdminResource>(
     let is_pinned = move |key: &'static str| {
         column_layout.with(|layout| layout.pinned.iter().any(|pinned| pinned == key))
     };
-    // Left offset for a pinned column: the fixed leading cells plus every
-    // visible column before it. Pinned columns form the display prefix, so
-    // those are the other pins (whose widths are explicit).
+    // Sticky left offsets for the pinned prefix: the fixed leading cells
+    // plus every visible column before the pin. Computed once per layout or
+    // visibility change — one walk of the display order — instead of once
+    // per pinned cell per render (during a resize drag every width write
+    // would otherwise rebuild the whole order for every pinned cell).
+    let pinned_offsets = Memo::new(move |_| {
+        let layout = column_layout.get();
+        let hidden = hidden_columns.get();
+        let display = order_columns::<T>(&layout);
+        let mut offsets = HashMap::new();
+        let mut left = LEADING_COLUMNS_PX;
+        for column in &display {
+            if layout.pinned.iter().any(|pinned| pinned == column.key) {
+                offsets.insert(column.key, left);
+            }
+            if hidden.contains(column.key) {
+                continue;
+            }
+            left += layout
+                .widths
+                .get(column.key)
+                .copied()
+                .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
+        }
+        offsets
+    });
+    // Per-cell reader: a memo lookup only — no order rebuild, no clone.
     let pinned_offset = move |key: &'static str| -> Option<u32> {
-        // Borrow (with) rather than clone the layout: this runs once per
-        // cell per render and the widths map is the expensive part.
-        column_layout.with(|layout| {
-            if !layout.pinned.iter().any(|pinned| pinned == key) {
-                return None;
-            }
-            let display = order_columns::<T>(layout);
-            let position = display.iter().position(|column| column.key == key)?;
-            let hidden = hidden_columns.get();
-            let mut left = LEADING_COLUMNS_PX;
-            for column in display.iter().take(position) {
-                if hidden.contains(column.key) {
-                    continue;
-                }
-                left += layout
-                    .widths
-                    .get(column.key)
-                    .copied()
-                    .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
-            }
-            Some(left)
-        })
+        pinned_offsets.with(|offsets| offsets.get(key).copied())
     };
     // Inline style for a column's cells: explicit width when the header has
     // been resized, and sticky-left positioning when pinned.

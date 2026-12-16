@@ -46,20 +46,34 @@ let selection = SelectionController::new();
 
 view! {
     {virtual_data_grid::<Customer>(
-        filtered_rows,                       // Signal<Vec<Customer>>
-        Signal::derive(move || sort.get()),  // Signal<Option<Sort>>
-        Callback::new(move |next| set_sort.set(next)),
+        filtered_rows,                          // Signal<Vec<Customer>>
+        Signal::derive(move || sorts.get()),    // Signal<Vec<Sort>> — priority chain
+        Callback::new(move |next| set_sorts.set(next)),
         Callback::new(move |record| set_editing.set(Some(record))),
         Signal::derive(move || auth.role.get().can_edit()),
+        Signal::derive(move || loading.get()),
         Signal::derive(move || auth.role.get()),
         selection,
         Callback::new(move |(id, field, value)| { /* commit */ }),
-        540.0,  // viewport_height
-        48.0,   // row_height
-        6,      // overscan
+        540.0,                                  // viewport_height
+        48.0,                                   // row_height
+        6,                                      // overscan
+        Signal::derive(move || HashMap::new()), // aggregations
+        Signal::derive(move || hidden.get()),   // hidden_columns
+        column_layout,                          // RwSignal<ColumnLayout>
+        Signal::derive(move || GridDensity::Standard),
+        None,                                   // detail_renderer
     )}
 }
 ```
+
+> **Migration (multi-sort + column controls):** the sort argument is now
+> `Signal<Vec<Sort>>` (the full priority chain) with a matching
+> `Callback<Vec<Sort>>`, and `column_layout: RwSignal<ColumnLayout>` is
+> required — it carries display order, pinned keys and pixel widths and
+> should be persisted through `WorkspacePreferences`. A host app that only
+> ever uses one sort key can keep a one-element vector; there is no separate
+> single-sort signature.
 
 Signals drive everything: sorting, selection, editing state and permissions.
 Changing `filtered_rows` re-computes the window; scrolling only updates
@@ -67,13 +81,19 @@ Changing `filtered_rows` re-computes the window; scrolling only updates
 
 ## Sorting
 
-Clicking a sortable header cycles **Asc → Desc → None**:
+A plain header click **replaces** the chain with that column and cycles it
+**Asc → Desc → off**; **Shift+click** appends the column as a secondary key
+(advances it to `Desc`, then removes it) while the earlier keys stay put —
+the header shows the priority as a numbered badge (`↑1`, `↓2`):
 
 ```rust
-Some(sort) if sort.field == key && sort.order == SortOrder::Asc  => Sort::desc(key),
-Some(sort) if sort.field == key && sort.order == SortOrder::Desc => None,
-_                                                                => Sort::asc(key),
+next_sort_chain(&current, key, /* additive */ false) // plain click
+next_sort_chain(&current, key, /* additive */ true)  // Shift+click
 ```
+
+The chain travels to the server as repeated `sort=<field>:<asc|desc>` pairs
+in priority order (published as an OpenAPI array with `maxItems: 64`), and
+the grid refuses to grow a chain past that bound.
 
 The grid only emits a request; the provider decides how to sort. The Axum backend
 uses a numeric-aware comparator, so `"$1,200.00"` sorts above `"$900.00"`.
