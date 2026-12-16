@@ -269,7 +269,10 @@ where
             "sort" => {
                 // `<field>`, `<field>:asc` or `<field>:desc`; blank fields
                 // are ignored rather than producing a sort on "".
-                let (field, order) = match value.split_once(':') {
+                // Split on the LAST colon: direction is the trailing token,
+                // everything before it is the field (fields like `meta:score`
+                // keep their own colons intact).
+                let (field, order) = match value.rsplit_once(':') {
                     Some((field, order)) => (field, SortOrder::from_str_loose(order)),
                     None => (value, SortOrder::Asc),
                 };
@@ -639,5 +642,22 @@ mod tests {
         ]);
         assert_eq!(decoded.sort_chain(), vec![Sort::asc("status")]);
         assert_eq!(decoded.sort_field.as_deref(), Some("status"));
+    }
+
+    #[test]
+    fn repeated_sort_field_names_may_contain_colons() {
+        let query =
+            list_query_from_pairs(vec![("sort".to_string(), "meta:score:desc".to_string())]);
+        assert_eq!(
+            query.sort_chain(),
+            vec![Sort {
+                field: "meta:score".into(),
+                order: SortOrder::Desc,
+            }]
+        );
+        // Single-key chain lands in the legacy primary fields (canonical
+        // single-sort invariant); the colon survives into the field name.
+        assert_eq!(query.sort_field.as_deref(), Some("meta:score"));
+        assert!(query.sorts.is_empty());
     }
 }

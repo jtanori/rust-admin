@@ -57,17 +57,28 @@ macro_rules! dialect_builders {
                     }
                 }
 
-                if let Some(sort_column) = query.sort_field.as_ref() {
-                    if let Some(safe) = validate_column_identifier::<T>(sort_column) {
-                        let direction = match query.sort_order.unwrap_or(SortOrder::Asc) {
-                            SortOrder::Asc => "ASC",
-                            SortOrder::Desc => "DESC",
-                        };
-                        builder.push(format!(" ORDER BY {safe} {direction}"));
+                // Emit the full chain so secondary tie-breakers apply before
+                // LIMIT, validating every key against `T` (unknown keys are
+                // skipped; if nothing survives, fall back to the primary key).
+                let chain = query.sort_chain();
+                let mut emitted = false;
+                for sort in &chain {
+                    let Some(safe) = validate_column_identifier::<T>(&sort.field) else {
+                        continue;
+                    };
+                    let direction = match sort.order {
+                        SortOrder::Asc => "ASC",
+                        SortOrder::Desc => "DESC",
+                    };
+                    if emitted {
+                        builder.push(", ");
                     } else {
-                        builder.push(" ORDER BY id ASC");
+                        builder.push(" ORDER BY ");
+                        emitted = true;
                     }
-                } else {
+                    builder.push(format!("{safe} {direction}"));
+                }
+                if !emitted {
                     builder.push(" ORDER BY id ASC");
                 }
 
@@ -292,6 +303,32 @@ mod tests {
             .to_string();
         assert!(sql.contains("ORDER BY id ASC"));
         assert!(!sql.contains("DROP TABLE"));
+    }
+
+    #[test]
+    fn builds_multi_key_sort_chains_before_limit() {
+        let query = RestListQuery {
+            sorts: vec![
+                admin_core::Sort {
+                    field: "status".into(),
+                    order: SortOrder::Asc,
+                },
+                admin_core::Sort {
+                    field: "title".into(),
+                    order: SortOrder::Desc,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let sql = build_paginated_select_sql::<Invoice>("invoices", &query)
+            .sql()
+            .to_string();
+
+        assert!(sql.contains("ORDER BY status ASC, title DESC"), "{sql}");
+        let order_at = sql.find("ORDER BY").expect("ORDER BY clause");
+        let limit_at = sql.find("LIMIT").expect("LIMIT clause");
+        assert!(order_at < limit_at, "sort must run before pagination");
     }
 
     #[test]

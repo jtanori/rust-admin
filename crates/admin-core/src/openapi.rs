@@ -46,7 +46,7 @@ pub fn openapi_document(title: &str, version: &str, resources: &[ResourceDocumen
                         { "name": "search", "in": "query", "schema": { "type": "string" } },
                         { "name": "sort_field", "in": "query", "schema": { "type": "string" } },
                         { "name": "sort_order", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"] } },
-                        { "name": "sort", "in": "query", "description": "Repeated multi-sort key: <field>:<asc|desc>, priority order", "schema": { "type": "string" } },
+                        { "name": "sort", "in": "query", "description": "Repeated multi-sort key: <field>:<asc|desc>, priority follows pair order", "schema": { "type": "array", "items": { "type": "string" } }, "style": "form", "explode": true },
                         { "name": "trash", "in": "query", "schema": { "type": "string", "enum": ["active", "deleted", "all"] } }
                     ],
                     "responses": {

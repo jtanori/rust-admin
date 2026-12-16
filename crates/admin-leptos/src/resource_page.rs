@@ -279,11 +279,21 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         display
     }
 
+    // Saved layouts can reference columns the resource no longer declares
+    // (renamed or removed fields). Drop them first so pin counts and
+    // movement boundaries match what the grid actually renders.
+    fn drop_stale_layout_keys<T: AdminResource>(layout: &mut ColumnLayout) {
+        let declared = |key: &String| T::columns().iter().any(|column| column.key == key.as_str());
+        layout.pinned.retain(declared);
+        layout.order.retain(declared);
+    }
+
     // Column-menu actions: arrows shift a column within the unpinned
     // region; pinning moves it directly after the existing pins and pins
     // are only movable through the pin button itself.
     let move_column = move |(key, left): (String, bool)| {
         column_layout.update(|layout| {
+            drop_stale_layout_keys::<T>(layout);
             let mut display = materialize_column_order::<T>(layout);
             let Some(index) = display.iter().position(|entry| *entry == key) else {
                 return;
@@ -313,6 +323,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     };
     let toggle_pin = move |key: String| {
         column_layout.update(|layout| {
+            drop_stale_layout_keys::<T>(layout);
             if layout.pinned.contains(&key) {
                 layout.pinned.retain(|pinned| *pinned != key);
                 return;

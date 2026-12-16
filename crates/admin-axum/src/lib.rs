@@ -34,7 +34,8 @@ pub mod switch;
 use admin_auth::{AuthMode, AuthService, SessionSigner};
 use admin_core::querying::list_query_from_pairs;
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId, Role,
+    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
+    RestListQuery, Role,
 };
 use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
 use axum::{
@@ -291,6 +292,16 @@ pub struct ManyQuery {
     pub ids: String,
 }
 
+/// The grid emits at most one key per visible column; chains longer than
+/// this can only come from a pathological query string whose sole effect is
+/// inflating the per-row tie-break work before pagination.
+const MAX_SORT_CHAIN: usize = 64;
+
+/// Bounds a parsed list query's sort chain (see [`MAX_SORT_CHAIN`]).
+fn bound_sort_chain(query: &mut RestListQuery) {
+    query.sorts.truncate(MAX_SORT_CHAIN);
+}
+
 async fn list_records<T>(
     State(state): State<ResourceState<T>>,
     headers: HeaderMap,
@@ -303,7 +314,8 @@ where
     T: AdminResource + Serialize + DeserializeOwned,
 {
     state.ensure_read(&headers)?;
-    let query = list_query_from_pairs(params);
+    let mut query = list_query_from_pairs(params);
+    bound_sort_chain(&mut query);
     state.backend.list(&query).await.map(Json).map_err(to_http)
 }
 
@@ -781,6 +793,22 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tower::ServiceExt;
+
+    #[test]
+    fn bounds_pathological_sort_chains() {
+        let sorts = (0..80)
+            .map(|index| admin_core::Sort {
+                field: format!("field_{index}"),
+                order: admin_core::SortOrder::Asc,
+            })
+            .collect();
+        let mut query = RestListQuery {
+            sorts,
+            ..Default::default()
+        };
+        bound_sort_chain(&mut query);
+        assert_eq!(query.sorts.len(), MAX_SORT_CHAIN);
+    }
 
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
     struct Widget {

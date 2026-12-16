@@ -230,34 +230,52 @@ pub fn virtual_data_grid<T: AdminResource>(
     // visible column before it. Pinned columns form the display prefix, so
     // those are the other pins (whose widths are explicit).
     let pinned_offset = move |key: &'static str| -> Option<u32> {
-        let layout = column_layout.get();
-        if !layout.pinned.iter().any(|pinned| pinned == key) {
-            return None;
-        }
-        let display = order_columns::<T>(&layout);
-        let position = display.iter().position(|column| column.key == key)?;
-        let hidden = hidden_columns.get();
-        let mut left = LEADING_COLUMNS_PX;
-        for column in display.iter().take(position) {
-            if hidden.contains(column.key) {
-                continue;
+        // Borrow (with) rather than clone the layout: this runs once per
+        // cell per render and the widths map is the expensive part.
+        column_layout.with(|layout| {
+            if !layout.pinned.iter().any(|pinned| pinned == key) {
+                return None;
             }
-            left += layout
-                .widths
-                .get(column.key)
-                .copied()
-                .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
-        }
-        Some(left)
+            let display = order_columns::<T>(layout);
+            let position = display.iter().position(|column| column.key == key)?;
+            let hidden = hidden_columns.get();
+            let mut left = LEADING_COLUMNS_PX;
+            for column in display.iter().take(position) {
+                if hidden.contains(column.key) {
+                    continue;
+                }
+                left += layout
+                    .widths
+                    .get(column.key)
+                    .copied()
+                    .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
+            }
+            Some(left)
+        })
     };
     // Inline style for a column's cells: explicit width when the header has
     // been resized, and sticky-left positioning when pinned.
     let column_style = move |key: &'static str, header: bool| -> String {
+        let pinned = is_pinned(key);
+        // Pinned cells always carry an explicit width — a stored resize or
+        // the pinned default — so the rendered box matches the sticky `left`
+        // offsets, which are measured from exactly those numbers.
+        let width = column_layout.with(|layout| match layout.widths.get(key) {
+            Some(width) => Some(*width),
+            None if pinned => Some(PINNED_DEFAULT_WIDTH_PX),
+            None => None,
+        });
         let mut style = String::new();
-        if let Some(width) = column_layout.with(|layout| layout.widths.get(key).copied()) {
+        if let Some(width) = width {
             style.push_str(&format!(
                 "width: {width}px; min-width: {width}px; max-width: {width}px; "
             ));
+        }
+        if pinned {
+            // Auto table layout treats width hints on cells as advisory, so
+            // clip the content too: a long value must not outgrow the stored
+            // width and slide under the next sticky column.
+            style.push_str("overflow: hidden; text-overflow: ellipsis; white-space: nowrap; ");
         }
         if let Some(left) = pinned_offset(key) {
             let z_index = if header { 30 } else { 10 };
