@@ -320,6 +320,34 @@ impl DataProvider for RestDataProvider {
 
         Self::decode(response).await
     }
+
+    /// Forwards a custom action to the server's global `POST {base}/rpc`
+    /// endpoint as an `{ action, payload }` envelope; the response body is
+    /// the action's raw result.
+    async fn invoke_rpc_raw(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, DataError> {
+        let envelope = serde_json::json!({ "action": action, "payload": payload });
+
+        let mut request = self
+            .with_credentials_applied(Request::post(&format!("{}/rpc", self.base_url)))
+            .header("x-admin-role", self.current_role());
+
+        if self.is_chaos_enabled() {
+            request = request.header("x-simulate-error", "true");
+        }
+
+        let response = request
+            .json(&envelope)
+            .map_err(|error| DataError::Serialization(error.to_string()))?
+            .send()
+            .await
+            .map_err(|error| DataError::Network(error.to_string()))?;
+
+        Self::decode(response).await
+    }
 }
 
 type StateChangeHook = Arc<dyn Fn(bool) + Send + Sync>;
@@ -585,6 +613,18 @@ impl DataProvider for ResilientDataProvider {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Forwards to the remote provider with **no local fallback**: RPC
+    /// actions may be non-idempotent (see `DataProvider::invoke_rpc_raw`),
+    /// so a transport failure must surface to the caller instead of being
+    /// silently replayed against the fallback store.
+    async fn invoke_rpc_raw(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, DataError> {
+        self.remote.invoke_rpc_raw(action, payload).await
     }
 }
 

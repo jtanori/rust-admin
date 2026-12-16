@@ -40,6 +40,36 @@ async fn main() {
 | `PUT` | `/api/{res}/{id}` | update (Editor/Admin) |
 | `DELETE` | `/api/{res}/{id}` | delete (Admin) |
 | `GET` | `/api/events/live-stream` | SSE deltas for all resources |
+| `POST` | `/api/rpc` | custom action dispatch (Editor/Admin, `with_rpc_provider`) |
+
+## Custom actions (`POST /api/rpc`)
+
+Action names are provider-defined and not necessarily resource-scoped
+(`orders.refund`, `search.reindex`), so the endpoint is global:
+
+```text
+POST /api/rpc
+{ "action": "orders.refund", "payload": { "id": 42, "reason": "damaged" } }
+```
+
+The response body is the action's raw JSON result. Wire it up with a
+provider that implements `DataProvider::invoke_rpc_raw`:
+
+```rust
+AdminAxumRouter::new()
+    .with_rpc_provider(Arc::new(MyRpcProvider))
+    .register_resource(vec![/* ... */])
+    .into_router();
+```
+
+Semantics:
+
+* **501** when no provider is registered (the route always exists, so the
+  client contract stays stable).
+* **403** for Viewer — custom actions commonly mutate state, so the
+  endpoint requires a write-capable role (Editor/Admin).
+* Provider errors travel through the standard mapping: `NotFound` → 404,
+  `Serialization` → 400, everything else → 500.
 
 ## Query parameters
 

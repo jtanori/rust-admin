@@ -34,8 +34,8 @@ pub mod switch;
 use admin_auth::{AuthMode, AuthService, SessionSigner};
 use admin_core::querying::{list_query_from_pairs, MAX_SORT_CHAIN};
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
-    RestListQuery, Role,
+    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, DataProvider, GetListResult,
+    RecordId, RestListQuery, Role, SharedProvider,
 };
 use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
 use axum::{
@@ -253,6 +253,88 @@ impl<T: AdminResource> ResourceState<T> {
             None => ActiveBackend::Static(&self.backend),
         }
     }
+}
+
+/// State for the global `POST /api/rpc` custom-action endpoint.
+#[derive(Clone)]
+struct RpcState {
+    auth: auth::AuthGuard,
+    provider: Option<SharedProvider>,
+}
+
+/// Request envelope for `POST /api/rpc`: a provider-defined action name plus
+/// its JSON payload (`null` when the field is omitted).
+#[derive(Debug, Deserialize)]
+struct RpcRequest {
+    action: String,
+    #[serde(default)]
+    payload: Option<serde_json::Value>,
+}
+
+/// Drives a provider's `async_trait(?Send)` future to completion on a
+/// dedicated thread with its own current-thread runtime, and exposes the
+/// result as a `Send` future.
+///
+/// `DataProvider` is `?Send` so WASM providers (gloo/web-sys) can implement
+/// it, while axum handlers must return `Send` futures. The hop preserves
+/// both contracts without weakening either; custom actions are rare
+/// admin-level operations, so one short-lived thread per call is
+/// acceptable.
+fn dispatch_rpc(
+    provider: SharedProvider,
+    action: String,
+    payload: serde_json::Value,
+) -> impl std::future::Future<Output = Result<serde_json::Value, DataError>> + Send {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let result = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(provider.invoke_rpc_raw(&action, payload)),
+            Err(error) => Err(DataError::Custom(format!("rpc executor failed: {error}"))),
+        };
+        let _ = tx.send(result);
+    });
+    async move {
+        rx.await
+            .unwrap_or_else(|error| Err(DataError::Custom(format!("rpc dispatch failed: {error}"))))
+    }
+}
+
+/// Dispatches a custom action to the registered RPC provider.
+///
+/// Custom actions are not plain reads — they commonly mutate state — so the
+/// endpoint requires a write-capable role (Admin/Editor); a Viewer is denied
+/// with 403. Provider failures travel through [`to_http`] unchanged, and a
+/// missing provider answers `501` rather than pretending the route does not
+/// exist.
+async fn invoke_rpc(
+    State(state): State<RpcState>,
+    headers: HeaderMap,
+    Json(request): Json<RpcRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if chaos_requested(&headers) {
+        return Err(conflict());
+    }
+    let Some(provider) = state.provider.clone() else {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "no RPC provider is registered; call AdminAxumRouter::with_rpc_provider".to_string(),
+        ));
+    };
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
+    if !role.can_create() {
+        return Err(deny(role, "invoke rpc actions"));
+    }
+
+    let payload = request.payload.unwrap_or(serde_json::Value::Null);
+    dispatch_rpc(provider, request.action, payload)
+        .await
+        .map(Json)
+        .map_err(to_http)
 }
 
 /// Builds the per-resource router with every CRUD and batch endpoint, backed by
@@ -632,6 +714,9 @@ pub struct AdminAxumRouter {
     auth: auth::AuthGuard,
     auth_service: Option<AuthService>,
     cors: Option<CorsLayer>,
+    /// Provider serving the global `POST /api/rpc` custom-action endpoint
+    /// (see [`Self::with_rpc_provider`]).
+    rpc_provider: Option<SharedProvider>,
 }
 
 impl Default for AdminAxumRouter {
@@ -652,6 +737,7 @@ impl AdminAxumRouter {
             auth: auth::AuthGuard::development(),
             auth_service: None,
             cors: None,
+            rpc_provider: None,
         }
     }
 
@@ -724,6 +810,18 @@ impl AdminAxumRouter {
         self
     }
 
+    /// Serves `POST /api/rpc` custom actions from `provider`
+    /// (`DataProvider::invoke_rpc_raw`).
+    ///
+    /// Action names are provider-defined and not necessarily resource-scoped
+    /// (e.g. `orders.refund`, `search.reindex`), so the endpoint is global.
+    /// Without a provider the route still exists and answers `501`, keeping
+    /// the client contract stable instead of 404ing.
+    pub fn with_rpc_provider(mut self, provider: SharedProvider) -> Self {
+        self.rpc_provider = Some(provider);
+        self
+    }
+
     /// Access the connection registry before mounting (e.g. to pre-register a
     /// profile supplied by the host application).
     pub fn connection_registry(&self) -> ConnectionRegistry {
@@ -739,6 +837,16 @@ impl AdminAxumRouter {
                 .with_state(self.auth.clone());
             router = router.merge(live_router);
         }
+
+        // Custom actions are global: action names are provider-defined and
+        // not necessarily resource-scoped (e.g. `search.reindex`).
+        let rpc_router = Router::new()
+            .route("/api/rpc", post(invoke_rpc))
+            .with_state(RpcState {
+                auth: self.auth.clone(),
+                provider: self.rpc_provider,
+            });
+        router = router.merge(rpc_router);
 
         let switches = Arc::new(self.switches);
         let switch_lock = Arc::new(Mutex::new(()));
@@ -942,6 +1050,144 @@ mod tests {
 
         let json = body_json(response).await;
         assert_eq!(json["data"][0]["id"], 2);
+    }
+
+    /// Minimal RPC provider: echoes its payload, maps `boom` to a
+    /// `DataError::NotFound`, and rejects anything else.
+    struct EchoRpc;
+
+    #[async_trait::async_trait(?Send)]
+    impl DataProvider for EchoRpc {
+        async fn get_list_raw(
+            &self,
+            _resource: &str,
+            _params: admin_core::GetListParams,
+        ) -> Result<GetListResult<serde_json::Value>, DataError> {
+            Err(DataError::Custom("rpc-only provider".into()))
+        }
+
+        async fn get_one_raw(
+            &self,
+            _resource: &str,
+            _id: &RecordId,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::Custom("rpc-only provider".into()))
+        }
+
+        async fn create_raw(
+            &self,
+            _resource: &str,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::Custom("rpc-only provider".into()))
+        }
+
+        async fn update_raw(
+            &self,
+            _resource: &str,
+            _id: &RecordId,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            Err(DataError::Custom("rpc-only provider".into()))
+        }
+
+        async fn delete(&self, _resource: &str, _id: &RecordId) -> Result<(), DataError> {
+            Err(DataError::Custom("rpc-only provider".into()))
+        }
+
+        async fn invoke_rpc_raw(
+            &self,
+            action: &str,
+            payload: serde_json::Value,
+        ) -> Result<serde_json::Value, DataError> {
+            match action {
+                "echo" => Ok(payload),
+                "boom" => Err(DataError::NotFound("widget".into())),
+                _ => Err(DataError::Custom(format!("unknown action '{action}'"))),
+            }
+        }
+    }
+
+    fn app_with_rpc() -> Router {
+        AdminAxumRouter::new()
+            .with_rpc_provider(Arc::new(EchoRpc))
+            .register_resource(vec![Widget {
+                id: 1,
+                name: "Alpha".into(),
+                status: "Active".into(),
+            }])
+            .into_router()
+    }
+
+    async fn post_rpc(app: Router, body: &str) -> axum::response::Response {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rpc")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rpc_dispatches_and_round_trips_the_payload() {
+        let response = post_rpc(
+            app_with_rpc(),
+            r#"{"action":"echo","payload":{"id":7,"note":"refund"}}"#,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({ "id": 7, "note": "refund" })
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_without_a_registered_provider_is_not_implemented() {
+        let response = post_rpc(app(), r#"{"action":"echo","payload":null}"#).await;
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn rpc_requires_a_write_capable_role() {
+        let response = app_with_rpc()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/rpc")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Viewer")
+                    .body(Body::from(r#"{"action":"echo","payload":null}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let text = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&text).contains("rpc"),
+            "deny message names the capability"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_propagates_provider_errors() {
+        let response = post_rpc(app_with_rpc(), r#"{"action":"boom","payload":null}"#).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_a_malformed_envelope() {
+        let response = post_rpc(app_with_rpc(), r#"{"payload":{}}"#).await;
+        // axum's `Json` extractor rejects a missing `action` with 422.
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
