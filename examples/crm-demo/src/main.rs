@@ -6,7 +6,8 @@ use admin_core::{
 use admin_dashboard::DashboardOverview;
 use admin_grid::DetailRenderer;
 use admin_leptos::{
-    install_global_shortcuts, AuditController, AuthController, LiveFeed, ShortcutController,
+    install_beforeunload_guard, install_global_shortcuts, AuditController, AuthController,
+    LiveFeed, ShortcutController, UnsavedChangesDialog, UnsavedChangesGuard,
 };
 use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
@@ -77,6 +78,212 @@ fn path_for_route(route: &str) -> String {
     }
 }
 
+const HISTORY_INDEX_PREFIX: &str = "ra-nav-idx:";
+
+fn encode_history_index(index: u32) -> String {
+    format!("{HISTORY_INDEX_PREFIX}{index}")
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_history_index(raw: &str) -> Option<u32> {
+    raw.strip_prefix(HISTORY_INDEX_PREFIX)?.parse::<u32>().ok()
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn history_restore_delta(target_index: Option<u32>, current_index: Option<u32>) -> Option<i32> {
+    let delta = i64::from(target_index?) - i64::from(current_index?);
+    if delta == 0 {
+        return None;
+    }
+    i32::try_from(delta).ok()
+}
+
+fn history_state_for_index(index: u32) -> wasm_bindgen::JsValue {
+    wasm_bindgen::JsValue::from_str(&encode_history_index(index))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_history_index() -> Option<u32> {
+    let state = web_sys::window()?.history().ok()?.state().ok()?;
+    parse_history_index(&state.as_string()?)
+}
+
+fn push_history_route(route: &str, index: u32) {
+    let path = path_for_route(route);
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.push_state_with_url(&history_state_for_index(index), "", Some(&path));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn replace_history_route(route: &str, index: u32) {
+    let path = path_for_route(route);
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ =
+                history.replace_state_with_url(&history_state_for_index(index), "", Some(&path));
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredHistoryTarget {
+    route: String,
+    index: Option<u32>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HistoryRestoreState {
+    restoring_to: Option<u32>,
+    deferred_target: Option<DeferredHistoryTarget>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PopStateAction {
+    /// Self-triggered restoration landed; adopt `index` and do not re-dispatch.
+    Settled(u32),
+    /// Self-triggered restoration landed; now transition to the deferred target.
+    ApplyDeferred {
+        landed: u32,
+        target: DeferredHistoryTarget,
+    },
+    /// User-initiated or unrelated traversal; run normal popstate handling.
+    HandleUser,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl HistoryRestoreState {
+    fn clear(&mut self) {
+        self.restoring_to = None;
+        self.deferred_target = None;
+    }
+
+    /// Returns `true` if the target was deferred behind an in-flight restore.
+    fn defer_if_restoring(&mut self, route: &str, index: Option<u32>) -> bool {
+        let Some(pending) = self.restoring_to else {
+            return false;
+        };
+        if index == Some(pending) {
+            self.deferred_target = None;
+        } else {
+            self.deferred_target = Some(DeferredHistoryTarget {
+                route: route.to_string(),
+                index,
+            });
+        }
+        true
+    }
+
+    fn on_popstate(&mut self, landed_index: Option<u32>) -> PopStateAction {
+        let Some(expected) = self.restoring_to else {
+            return PopStateAction::HandleUser;
+        };
+        if landed_index == Some(expected) {
+            self.restoring_to = None;
+            if let Some(target) = self.deferred_target.take() {
+                PopStateAction::ApplyDeferred {
+                    landed: expected,
+                    target,
+                }
+            } else {
+                PopStateAction::Settled(expected)
+            }
+        } else {
+            self.clear();
+            PopStateAction::HandleUser
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn restore_history_entry(
+    route: &str,
+    target_index: u32,
+    current_index: Option<u32>,
+    restore_state: StoredValue<HistoryRestoreState>,
+    history_index: StoredValue<u32>,
+) {
+    let deferred =
+        restore_state.try_update_value(|state| state.defer_if_restoring(route, Some(target_index)));
+    if deferred == Some(true) {
+        return;
+    }
+    if let Some(delta) = history_restore_delta(Some(target_index), current_index) {
+        if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
+            restore_state.update_value(|state| {
+                state.restoring_to = Some(target_index);
+                state.deferred_target = None;
+            });
+            if history.go_with_delta(delta).is_ok() {
+                return;
+            }
+            restore_state.update_value(HistoryRestoreState::clear);
+        }
+    }
+    if route_for_path(&current_route()) != route {
+        let next = target_index.saturating_add(1);
+        push_history_route(route, next);
+        history_index.set_value(next);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_committed_pop(
+    route: &str,
+    to_index: Option<u32>,
+    current_index: Option<u32>,
+    restore_state: StoredValue<HistoryRestoreState>,
+    history_index: StoredValue<u32>,
+) {
+    let deferred =
+        restore_state.try_update_value(|state| state.defer_if_restoring(route, to_index));
+    if deferred == Some(true) {
+        return;
+    }
+    if let Some(target_idx) = to_index {
+        history_index.set_value(target_idx);
+        if current_index != Some(target_idx) {
+            if let Some(delta) = history_restore_delta(Some(target_idx), current_index) {
+                if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
+                    restore_state.update_value(|state| {
+                        state.restoring_to = Some(target_idx);
+                        state.deferred_target = None;
+                    });
+                    if history.go_with_delta(delta).is_ok() {
+                        return;
+                    }
+                    restore_state.update_value(HistoryRestoreState::clear);
+                }
+            }
+            replace_history_route(route, target_idx);
+        }
+    } else {
+        let idx = current_index.unwrap_or(0);
+        history_index.set_value(idx);
+        if route_for_path(&current_route()) != route {
+            replace_history_route(route, idx);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingNav {
+    Push(String),
+    #[cfg(target_arch = "wasm32")]
+    Pop {
+        from: String,
+        from_index: u32,
+        to: String,
+        to_index: Option<u32>,
+    },
+    Logout,
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let (simulate_error, set_simulate_error) = signal(false);
@@ -93,6 +300,7 @@ pub fn App() -> impl IntoView {
     let toaster = ToastController::new();
     let shortcuts = ShortcutController::new();
     let live_feed = LiveFeed::new();
+    let unsaved_guard = UnsavedChangesGuard::new();
     let (audit_open, set_audit_open) = signal(false);
 
     let boot = RwSignal::new(AuthBoot::Loading);
@@ -163,6 +371,7 @@ pub fn App() -> impl IntoView {
     });
 
     install_global_shortcuts(shortcuts);
+    install_beforeunload_guard(unsaved_guard);
 
     // Live deltas bump the affected resource's revision app-wide, so caches
     // derived from other pages (reference sub-tables under an expanded row)
@@ -195,6 +404,7 @@ pub fn App() -> impl IntoView {
     provide_context(toaster);
     provide_context(shortcuts);
     provide_context(live_feed);
+    provide_context(unsaved_guard);
     provide_context(resilient.clone());
 
     // Master-detail: the Customers grid's expanded row renders an Orders
@@ -222,24 +432,156 @@ pub fn App() -> impl IntoView {
     let (active_resource, set_active_resource) = signal(route_for_path(&current_route()));
     let cmd_open = shortcuts.command_palette;
 
-    let navigate = Callback::new(move |resource: String| {
-        let path = path_for_route(&resource);
-        set_active_resource.set(resource);
-        if let Some(window) = web_sys::window() {
-            if let Ok(history) = window.history() {
-                let _ = history.push_state_with_url(
-                    &wasm_bindgen::JsValue::NULL,
-                    "",
-                    Some(path.as_str()),
+    #[cfg(target_arch = "wasm32")]
+    let initial_history_index = {
+        if let Some(existing) = current_history_index() {
+            existing
+        } else {
+            if let Some(history) = web_sys::window().and_then(|window| window.history().ok()) {
+                let _ = history.replace_state_with_url(&history_state_for_index(0), "", None);
+            }
+            0
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let initial_history_index = 0u32;
+    let history_index = StoredValue::new(initial_history_index);
+    #[cfg(target_arch = "wasm32")]
+    let restore_state = StoredValue::new(HistoryRestoreState::default());
+
+    let pending_nav = StoredValue::new(Option::<PendingNav>::None);
+    let commit_nav = Callback::new(move |_| {
+        let Some(action) = pending_nav.try_update_value(Option::take).flatten() else {
+            return;
+        };
+        match action {
+            PendingNav::Push(resource) => {
+                #[cfg(target_arch = "wasm32")]
+                restore_state.update_value(HistoryRestoreState::clear);
+                let next_index = history_index.get_value().saturating_add(1);
+                history_index.set_value(next_index);
+                set_active_resource.set(resource.clone());
+                push_history_route(&resource, next_index);
+            }
+            #[cfg(target_arch = "wasm32")]
+            PendingNav::Pop { to, to_index, .. } => {
+                set_active_resource.set(to.clone());
+                apply_committed_pop(
+                    &to,
+                    to_index,
+                    current_history_index(),
+                    restore_state,
+                    history_index,
                 );
+            }
+            PendingNav::Logout => {
+                if let Some(user) = auth.current() {
+                    audit.log(
+                        &user,
+                        AuditAction::Logout,
+                        "session",
+                        user.id.clone(),
+                        "Signed out of the workspace",
+                        AuditStatus::Committed,
+                    );
+                }
+                if boot.get_untracked() == AuthBoot::Session {
+                    // Clear the server-side session cookie too; the
+                    // SSE effect closes the stream on sign-out.
+                    let client = AdminClient::new(API_BASE);
+                    leptos::task::spawn_local(async move {
+                        let _ = client.logout().await;
+                    });
+                }
+                auth.logout();
             }
         }
     });
+    let cancel_nav = Callback::new(move |_| {
+        let action = pending_nav.try_update_value(Option::take).flatten();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(PendingNav::Pop {
+            from, from_index, ..
+        }) = action
+        {
+            let cur_idx = current_history_index();
+            if cur_idx != Some(from_index) || route_for_path(&current_route()) != from {
+                restore_history_entry(&from, from_index, cur_idx, restore_state, history_index);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = action;
+    });
+    let request_nav = Callback::new(move |action: PendingNav| {
+        if unsaved_guard.prompt_open_signal().get_untracked() {
+            return;
+        }
+        pending_nav.set_value(Some(action));
+        unsaved_guard.confirm_or_run(commit_nav, Some(cancel_nav));
+    });
 
-    // Browser back/forward re-syncs the route signal.
-    let _popstate = StoredValue::new_local(window_event_listener_untyped("popstate", move |_| {
-        set_active_resource.set(route_for_path(&current_route()));
-    }));
+    let navigate = Callback::new(move |resource: String| {
+        if active_resource.get_untracked() == resource {
+            return;
+        }
+        request_nav.run(PendingNav::Push(resource));
+    });
+
+    // Browser back/forward re-syncs the route signal (guarded when dirty) and
+    // detaches on cleanup because `WindowListenerHandle` does not implement Drop.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let popstate_handle = window_event_listener_untyped("popstate", move |_| {
+            let landed_index = current_history_index();
+            let action = restore_state
+                .try_update_value(|state| state.on_popstate(landed_index))
+                .unwrap_or(PopStateAction::HandleUser);
+            match action {
+                PopStateAction::Settled(index) => {
+                    history_index.set_value(index);
+                    return;
+                }
+                PopStateAction::ApplyDeferred { landed, target } => {
+                    history_index.set_value(landed);
+                    apply_committed_pop(
+                        &target.route,
+                        target.index,
+                        Some(landed),
+                        restore_state,
+                        history_index,
+                    );
+                    return;
+                }
+                PopStateAction::HandleUser => {}
+            }
+            let target = route_for_path(&current_route());
+            let current = active_resource.get_untracked();
+            let from_index = history_index.get_value();
+            if unsaved_guard.prompt_open_signal().get_untracked() {
+                restore_history_entry(
+                    &current,
+                    from_index,
+                    landed_index,
+                    restore_state,
+                    history_index,
+                );
+                return;
+            }
+            if target == current {
+                if let Some(idx) = landed_index {
+                    history_index.set_value(idx);
+                }
+                return;
+            }
+            request_nav.run(PendingNav::Pop {
+                from: current,
+                from_index,
+                to: target,
+                to_index: landed_index,
+            });
+        });
+        on_cleanup(move || popstate_handle.remove());
+    }
 
     let resources = vec![
         ResourceMeta::new("dashboard", "Dashboard", "⊞"),
@@ -467,25 +809,7 @@ pub fn App() -> impl IntoView {
                     audit_count=Signal::derive(move || audit.events.with(Vec::len))
                     on_open_audit=Callback::new(move |_| set_audit_open.set(true))
                     on_logout=Callback::new(move |_| {
-                        if let Some(user) = auth.current() {
-                            audit.log(
-                                &user,
-                                AuditAction::Logout,
-                                "session",
-                                user.id.clone(),
-                                "Signed out of the workspace",
-                                AuditStatus::Committed,
-                            );
-                        }
-                        if boot.get_untracked() == AuthBoot::Session {
-                            // Clear the server-side session cookie too; the
-                            // SSE effect closes the stream on sign-out.
-                            let client = AdminClient::new(API_BASE);
-                            leptos::task::spawn_local(async move {
-                                let _ = client.logout().await;
-                            });
-                        }
-                        auth.logout();
+                        request_nav.run(PendingNav::Logout);
                     })
                     allow_role_switch=Signal::derive(move || boot.get() != AuthBoot::Session)
                     version="v0.14"
@@ -621,6 +945,11 @@ pub fn App() -> impl IntoView {
                     on_clear=Callback::new(move |_| audit.clear())
                 />
 
+                <UnsavedChangesDialog
+                    guard=unsaved_guard
+                    confirm_label="Leave without saving"
+                />
+
                 <Toaster />
             }
             .into_any()
@@ -631,4 +960,72 @@ pub fn App() -> impl IntoView {
 fn main() {
     console_error_panic_hook::set_once();
     leptos::mount::mount_to_body(App);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        encode_history_index, history_restore_delta, parse_history_index, DeferredHistoryTarget,
+        HistoryRestoreState, PopStateAction,
+    };
+
+    #[test]
+    fn history_index_round_trips_and_computes_restore_deltas() {
+        assert_eq!(encode_history_index(0), "ra-nav-idx:0");
+        assert_eq!(parse_history_index(&encode_history_index(42)), Some(42));
+        assert_eq!(parse_history_index("42"), None);
+        assert_eq!(parse_history_index("ra-nav-idx:-1"), None);
+        assert_eq!(parse_history_index("ra-nav-idx:abc"), None);
+
+        // Back from 2 to 1 restores with +1; forward from 1 to 3 restores with -2.
+        assert_eq!(history_restore_delta(Some(2), Some(1)), Some(1));
+        assert_eq!(history_restore_delta(Some(1), Some(3)), Some(-2));
+        assert_eq!(history_restore_delta(Some(2), Some(2)), None);
+        assert_eq!(history_restore_delta(Some(2), None), None);
+        assert_eq!(history_restore_delta(None, Some(1)), None);
+    }
+
+    #[test]
+    fn history_restore_state_defers_confirmed_leave_until_restore_lands() {
+        let mut state = HistoryRestoreState::default();
+        // Idle: does not defer, popstate is user-initiated.
+        assert!(!state.defer_if_restoring("products", Some(2)));
+        assert_eq!(state.on_popstate(Some(2)), PopStateAction::HandleUser);
+
+        // Overlapping Back queued a restore to Orders (3); Leave to Products (2)
+        // arrives before the restore's popstate fires.
+        state.restoring_to = Some(3);
+        assert!(state.defer_if_restoring("products", Some(2)));
+        assert_eq!(state.restoring_to, Some(3));
+
+        // When Orders (3) lands, it is suppressed and triggers the deferred
+        // transition to Products (2) with delta -1 (2 - 3).
+        assert_eq!(
+            state.on_popstate(Some(3)),
+            PopStateAction::ApplyDeferred {
+                landed: 3,
+                target: DeferredHistoryTarget {
+                    route: "products".to_string(),
+                    index: Some(2),
+                },
+            }
+        );
+        assert_eq!(history_restore_delta(Some(2), Some(3)), Some(-1));
+
+        // Second traversal settles at Products (2).
+        state.restoring_to = Some(2);
+        assert_eq!(state.on_popstate(Some(2)), PopStateAction::Settled(2));
+        assert_eq!(state, HistoryRestoreState::default());
+
+        // Deferring to the already-pending target clears any older deferred target.
+        state.restoring_to = Some(3);
+        assert!(state.defer_if_restoring("products", Some(2)));
+        assert!(state.defer_if_restoring("orders", Some(3)));
+        assert_eq!(state.deferred_target, None);
+
+        // An unexpected popstate resets pending state so explicit user navigation proceeds.
+        assert!(state.defer_if_restoring("products", Some(2)));
+        assert_eq!(state.on_popstate(Some(0)), PopStateAction::HandleUser);
+        assert_eq!(state, HistoryRestoreState::default());
+    }
 }

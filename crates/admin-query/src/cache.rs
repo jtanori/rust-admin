@@ -2,7 +2,7 @@
 
 use admin_core::{AdminResource, GetListParams, GetListResult, RecordId};
 use leptos::prelude::*;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -274,14 +274,12 @@ impl QueryClient {
         restored_any
     }
 
-    /// Applies an in-place mutation to every cached page of a resource.
-    pub fn optimistic_update<T: AdminResource + Serialize + DeserializeOwned>(
+    fn apply_record_update<T: AdminResource + Serialize + DeserializeOwned>(
         &self,
         resource: &str,
         updated: &T,
-    ) -> CacheSnapshot {
-        self.bump_resource(resource);
-        let snapshot = self.snapshot(resource);
+        expected_source_epoch: Option<u64>,
+    ) {
         let target_id = updated.record_id();
         let mut entries = lock(&self.entries);
 
@@ -289,9 +287,12 @@ impl QueryClient {
             if key.resource != resource {
                 continue;
             }
+            if expected_source_epoch.is_some_and(|epoch| stored.source_epoch != epoch) {
+                continue;
+            }
             let entry = &mut stored.entry;
 
-            let Ok(mut rows) = serde_json::from_value::<Vec<T>>(entry.payload.clone()) else {
+            let Ok(mut rows) = Vec::<T>::deserialize(&entry.payload) else {
                 continue;
             };
 
@@ -309,8 +310,34 @@ impl QueryClient {
                 }
             }
         }
+    }
 
-        drop(entries);
+    /// Patches `updated` in place across every cached page of `resource`
+    /// recorded under `source_epoch` and bumps the resource revision without
+    /// capturing a rollback snapshot.
+    ///
+    /// Prefer this after a write has already committed (for example background
+    /// autosave) so large cached pages do not pay for an unused snapshot clone
+    /// and entries from other provider epochs are left untouched.
+    pub fn patch_record_in_epoch<T: AdminResource + Serialize + DeserializeOwned>(
+        &self,
+        resource: &str,
+        updated: &T,
+        source_epoch: u64,
+    ) {
+        self.apply_record_update(resource, updated, Some(source_epoch));
+        self.bump_resource(resource);
+    }
+
+    /// Applies an in-place mutation to every cached page of a resource.
+    pub fn optimistic_update<T: AdminResource + Serialize + DeserializeOwned>(
+        &self,
+        resource: &str,
+        updated: &T,
+    ) -> CacheSnapshot {
+        self.bump_resource(resource);
+        let snapshot = self.snapshot(resource);
+        self.apply_record_update(resource, updated, None);
         snapshot
     }
 
@@ -720,5 +747,48 @@ mod tests {
             vec![expected]
         );
         assert_eq!(client.rollbacks.get_untracked(), 0);
+    }
+
+    #[test]
+    fn patch_record_in_epoch_updates_matching_epoch_and_bumps_revision() {
+        let client = QueryClient::new();
+        let key_e1 = QueryKey {
+            resource: "items".into(),
+            params_hash: "p1".into(),
+        };
+        let key_e2 = QueryKey {
+            resource: "items".into(),
+            params_hash: "p2".into(),
+        };
+        let initial = Item {
+            id: 1,
+            name: "old".into(),
+        };
+        let updated = Item {
+            id: 1,
+            name: "new".into(),
+        };
+        client.set_cached_list_in_epoch(key_e1.clone(), std::slice::from_ref(&initial), 1, 1);
+        client.set_cached_list_in_epoch(key_e2.clone(), std::slice::from_ref(&initial), 1, 2);
+
+        let rev_before = client.resource_revision("items");
+        client.patch_record_in_epoch("items", &updated, 2);
+        assert_eq!(client.resource_revision("items"), rev_before + 1);
+        assert_eq!(client.rollbacks.get_untracked(), 0);
+        assert_eq!(
+            client
+                .get_cached_list_in_epoch::<Item>(&key_e2, 2)
+                .unwrap()
+                .data,
+            vec![updated]
+        );
+        // Entry from epoch 1 is untouched.
+        assert_eq!(
+            client
+                .get_cached_list_in_epoch::<Item>(&key_e1, 1)
+                .unwrap()
+                .data,
+            vec![initial]
+        );
     }
 }
