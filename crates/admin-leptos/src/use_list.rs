@@ -1,8 +1,6 @@
 //! `use_list`: SWR-backed, reactive list controller.
 
-use admin_core::{
-    AdminResource, DataProviderExt, GetListParams, Pagination, QueryFilter, SharedProvider, Sort,
-};
+use admin_core::{AdminResource, DataProviderExt, GetListParams, SharedProvider, Sort};
 use admin_query::{QueryClient, QueryKey};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
@@ -32,8 +30,8 @@ pub struct ListController<T: 'static> {
     pub data_generation: ReadSignal<Option<ListGeneration>>,
     pub search: ReadSignal<String>,
     pub set_search: WriteSignal<String>,
-    pub sort: ReadSignal<Option<Sort>>,
-    pub set_sort: WriteSignal<Option<Sort>>,
+    pub sorts: ReadSignal<Vec<Sort>>,
+    pub set_sorts: WriteSignal<Vec<Sort>>,
     pub refetch: Action<(), ()>,
 }
 
@@ -56,7 +54,7 @@ where
     let (data_generation, set_data_generation) = signal(Option::<ListGeneration>::None);
     let (epoch_retry, set_epoch_retry) = signal(0u64);
     let (search, set_search) = signal(String::new());
-    let (sort, set_sort) = signal(Option::<Sort>::None);
+    let (sorts, set_sorts) = signal(Vec::<Sort>::new());
     let fetch_seq = Arc::new(AtomicU64::new(0));
     let fetch_seq_for_action = fetch_seq.clone();
 
@@ -70,7 +68,7 @@ where
         let provider = data_provider.clone();
         let query_client = query_client.clone();
         let current_search = search.get_untracked();
-        let current_sort = sort.get_untracked();
+        let current_sorts = sorts.get_untracked();
 
         async move {
             let is_current = || {
@@ -82,18 +80,9 @@ where
                 return;
             }
 
-            let params = GetListParams {
-                pagination: Pagination::new(1, max_records),
-                sort: current_sort,
-                filter: QueryFilter {
-                    search: if current_search.trim().is_empty() {
-                        None
-                    } else {
-                        Some(current_search)
-                    },
-                    fields: Default::default(),
-                },
-            };
+            let params = GetListParams::new(1, max_records)
+                .with_sorts(current_sorts)
+                .with_search(current_search);
 
             let key = QueryKey::new(resource, &params);
             let target_generation = ListGeneration {
@@ -167,7 +156,7 @@ where
         let fetch = fetch_data;
 
         let _ = search.get();
-        let _ = sort.get();
+        let _ = sorts.get();
 
         leptos::task::spawn_local(async move {
             TimeoutFuture::new(120).await;
@@ -203,8 +192,8 @@ where
         data_generation,
         search,
         set_search,
-        sort,
-        set_sort,
+        sorts,
+        set_sorts,
         refetch: fetch_data,
     }
 }

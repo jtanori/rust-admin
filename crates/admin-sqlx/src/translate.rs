@@ -133,6 +133,12 @@ pub fn mongo_find_command(query: &RestListQuery, search_fields: &[&str]) -> Valu
     let mut command = Map::new();
     command.insert("filter".into(), mongo_filter(query, search_fields));
 
+    // Single-key sort by contract: `Value::Object` is a BTreeMap here
+    // (serde_json runs without `preserve_order`), so a multi-key document
+    // would be alphabetized and silently reorder the requested priority.
+    // This translator is a non-linked utility — no driver in this build,
+    // `audit/` marks the adapter MISSING — so the integration is explicitly
+    // limited to the primary key; SQL and Firestore emit the full chain.
     if let Some(field) = query.sort_field.as_ref() {
         let direction = match query.sort_order.unwrap_or_default() {
             SortOrder::Asc => 1,
@@ -258,17 +264,27 @@ pub fn firestore_structured_query(
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(25).clamp(1, 100_000);
 
+    let chain = query.sort_chain();
+    let order_by = if chain.is_empty() {
+        Value::Null
+    } else {
+        json!(chain
+            .iter()
+            .map(|sort| {
+                let direction = match sort.order {
+                    SortOrder::Asc => "ASCENDING",
+                    SortOrder::Desc => "DESCENDING",
+                };
+                json!({ "field": { "fieldPath": sort.field }, "direction": direction })
+            })
+            .collect::<Vec<_>>())
+    };
+
     Ok(json!({
         "structuredQuery": {
             "from": [{ "collectionId": collection_id }],
             "where": where_clause,
-            "orderBy": query.sort_field.as_ref().map(|field| {
-                let direction = match query.sort_order.unwrap_or_default() {
-                    SortOrder::Asc => "ASCENDING",
-                    SortOrder::Desc => "DESCENDING",
-                };
-                json!([{ "field": { "fieldPath": field }, "direction": direction }])
-            }),
+            "orderBy": order_by,
             "offset": (page - 1) * per_page,
             "limit": per_page
         }
@@ -354,6 +370,33 @@ mod tests {
         assert!(filter.contains("\"name\""), "{filter}");
         assert!(filter.contains("\"email\""), "{filter}");
         assert!(filter.contains("$regex"), "{filter}");
+    }
+
+    #[test]
+    fn firestore_order_by_follows_the_chain() {
+        let query = RestListQuery {
+            sorts: vec![
+                admin_core::Sort {
+                    field: "status".into(),
+                    order: SortOrder::Asc,
+                },
+                admin_core::Sort {
+                    field: "id".into(),
+                    order: SortOrder::Desc,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let structured = firestore_structured_query(&query, "customers").unwrap();
+        let order_by = structured["structuredQuery"]["orderBy"]
+            .as_array()
+            .expect("orderBy array");
+        assert_eq!(order_by.len(), 2);
+        assert_eq!(order_by[0]["field"]["fieldPath"], "status");
+        assert_eq!(order_by[0]["direction"], "ASCENDING");
+        assert_eq!(order_by[1]["field"]["fieldPath"], "id");
+        assert_eq!(order_by[1]["direction"], "DESCENDING");
     }
 
     #[test]

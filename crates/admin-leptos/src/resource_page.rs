@@ -8,14 +8,17 @@
 //! revision history, and audit logging.
 
 use admin_core::aggregation::AggregationKind;
-use admin_core::config::GridDensity;
+use admin_core::config::{ColumnLayout, GridDensity};
 use admin_core::{
     compute_record_diff, AdminResource, AuditAction, AuditStatus, BatchDeleteRequest,
     BatchUpdateRequest, DataProviderExt, ExportFormat, ParsedSmartQuery, RecordId, RecordRevision,
     SavedViewPreset, SharedProvider,
 };
 use admin_forms::{use_form, FieldErrors, FormContext};
-use admin_grid::{virtual_data_grid, virtual_tree_grid, DetailRenderer, SelectionController};
+use admin_grid::{
+    virtual_data_grid, virtual_tree_grid, DetailRenderer, SelectionController,
+    PINNED_DEFAULT_WIDTH_PX,
+};
 use admin_query::QueryClient;
 use admin_ui::{
     load_preferences, load_saved_views_versioned, persist_preferences, persist_saved_views,
@@ -214,8 +217,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let data = controller.data;
     let set_data = controller.set_data;
     let total = controller.total;
-    let sort = controller.sort;
-    let set_sort = controller.set_sort;
+    let sorts = controller.sorts;
+    let set_sorts = controller.set_sorts;
     let search = controller.search;
     let set_search = controller.set_search;
     let is_revalidating = controller.is_revalidating;
@@ -249,6 +252,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             .into_iter()
             .collect::<HashSet<String>>(),
     );
+    let column_layout = RwSignal::new(preferences.get_value().column_layout_for(T::RESOURCE_NAME));
     let density = RwSignal::new(preferences.get_value().density);
     let aggregations = RwSignal::new(HashMap::<String, AggregationKind>::new());
     let import_open = RwSignal::new(false);
@@ -256,6 +260,88 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let dropped_import = RwSignal::new(Option::<(String, String)>::None);
     let pending_delete = RwSignal::new(Option::<(ListGeneration, Vec<RecordId>)>::None);
     let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
+
+    // Full display order for a layout: pinned prefix, persisted order,
+    // then columns the layout has not seen yet (new resource fields).
+    fn materialize_column_order<T: AdminResource>(layout: &ColumnLayout) -> Vec<String> {
+        let mut display: Vec<String> = Vec::new();
+        for candidate in layout
+            .pinned
+            .iter()
+            .map(String::as_str)
+            .chain(layout.order.iter().map(String::as_str))
+            .chain(T::columns().iter().map(|column| column.key))
+        {
+            if !display.iter().any(|entry| entry.as_str() == candidate) {
+                display.push(candidate.to_string());
+            }
+        }
+        display
+    }
+
+    // Saved layouts can reference columns the resource no longer declares
+    // (renamed or removed fields). Drop them first so pin counts and
+    // movement boundaries match what the grid actually renders.
+    fn drop_stale_layout_keys<T: AdminResource>(layout: &mut ColumnLayout) {
+        let declared = |key: &String| T::columns().iter().any(|column| column.key == key.as_str());
+        layout.pinned.retain(declared);
+        layout.order.retain(declared);
+    }
+
+    // Column-menu actions: arrows shift a column within the unpinned
+    // region; pinning moves it directly after the existing pins and pins
+    // are only movable through the pin button itself.
+    let move_column = move |(key, left): (String, bool)| {
+        column_layout.update(|layout| {
+            drop_stale_layout_keys::<T>(layout);
+            let mut display = materialize_column_order::<T>(layout);
+            let Some(index) = display.iter().position(|entry| *entry == key) else {
+                return;
+            };
+            if layout.pinned.contains(&key) {
+                return;
+            }
+            let target = if left {
+                if index == 0 {
+                    return;
+                }
+                let previous = index - 1;
+                // Never swap a column into the pinned prefix.
+                if previous < layout.pinned.len() {
+                    return;
+                }
+                previous
+            } else {
+                if index + 1 >= display.len() {
+                    return;
+                }
+                index + 1
+            };
+            display.swap(index, target);
+            layout.order = display;
+        });
+    };
+    let toggle_pin = move |key: String| {
+        column_layout.update(|layout| {
+            drop_stale_layout_keys::<T>(layout);
+            if layout.pinned.contains(&key) {
+                layout.pinned.retain(|pinned| *pinned != key);
+                return;
+            }
+            let mut display = materialize_column_order::<T>(layout);
+            let insert_at = layout.pinned.len().min(display.len());
+            display.retain(|entry| *entry != key);
+            display.insert(insert_at, key.clone());
+            layout.pinned.push(key.clone());
+            // An explicit width keeps the sticky offsets of every later pin
+            // exact (auto widths are unknowable to pure layout math).
+            layout
+                .widths
+                .entry(key.clone())
+                .or_insert(PINNED_DEFAULT_WIDTH_PX);
+            layout.order = display;
+        });
+    };
 
     let select_fields = T::editable_select_fields();
     let kanban_fields = select_fields.clone();
@@ -270,12 +356,38 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     );
     let view_mode = RwSignal::new(initial_view);
 
-    // Persist every presentation change so a reload restores it.
+    // Persist every presentation change so a reload restores it — one
+    // effect per field, each re-reading storage first. Writers outside this
+    // page (the theme toggle, Settings) persist without touching our
+    // signals, so a monolithic write would replay this tab's snapshot of
+    // unrelated fields over their newer values on every layout edit.
     Effect::new(move |_| {
-        let mut preferences = preferences.get_value();
+        let mut preferences = load_preferences();
         preferences.density = density.get();
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
+    Effect::new(move |_| {
+        let mut preferences = load_preferences();
         preferences
             .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
+    Effect::new(move |_| {
+        let mut preferences = load_preferences();
+        preferences.set_column_layout(T::RESOURCE_NAME, column_layout.get());
+        if !persist_preferences(&preferences) {
+            // Storage can be unavailable (private mode); the UI keeps working,
+            // it just will not survive a reload.
+        }
+    });
+    Effect::new(move |_| {
+        let mut preferences = load_preferences();
         preferences.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
         if !persist_preferences(&preferences) {
             // Storage can be unavailable (private mode); the UI keeps working,
@@ -1491,32 +1603,98 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
                             <div>
                                 <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Columns"</p>
-                                <div class="grid max-h-40 grid-cols-2 gap-1 overflow-y-auto">
+                                <div class="max-h-48 space-y-1 overflow-y-auto">
                                     {T::columns()
                                         .into_iter()
                                         .map(|column| {
-                                            let key = column.key.to_string();
-                                            let key_for_toggle = key.clone();
+                                            // One clone per view closure: each `move`
+                                            // closure owns its own copy of the key.
+                                            let key_for_toggle = column.key.to_string();
+                                            let key_for_change = key_for_toggle.clone();
+                                            let key_for_left_disabled = key_for_toggle.clone();
+                                            let key_for_left_click = key_for_toggle.clone();
+                                            let key_for_right_disabled = key_for_toggle.clone();
+                                            let key_for_right_click = key_for_toggle.clone();
+                                            let key_for_pin_class = key_for_toggle.clone();
+                                            let key_for_pin_title = key_for_toggle.clone();
+                                            let key_for_pin_click = key_for_toggle.clone();
                                             view! {
-                                                <label class="flex cursor-pointer items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
-                                                    <input
-                                                        type="checkbox"
-                                                        class="accent-indigo-500"
-                                                        prop:checked=move || !hidden_columns.with(|hidden| hidden.contains(&key_for_toggle))
-                                                        on:change=move |event| {
-                                                            let visible = event_target_checked(&event);
-                                                            let key = key.clone();
-                                                            hidden_columns.update(|hidden| {
-                                                                if visible {
-                                                                    hidden.remove(&key);
-                                                                } else {
-                                                                    hidden.insert(key);
-                                                                }
-                                                            });
+                                                <div class="flex items-center gap-1 text-zinc-600 dark:text-zinc-300">
+                                                    <label class="flex flex-1 cursor-pointer items-center gap-1.5">
+                                                        <input
+                                                            type="checkbox"
+                                                            class="accent-indigo-500"
+                                                            prop:checked=move || !hidden_columns.with(|hidden| hidden.contains(&key_for_toggle))
+                                                            on:change=move |event| {
+                                                                let visible = event_target_checked(&event);
+                                                                hidden_columns.update(|hidden| {
+                                                                    if visible {
+                                                                        hidden.remove(&key_for_change);
+                                                                    } else {
+                                                                        hidden.insert(key_for_change.clone());
+                                                                    }
+                                                                });
+                                                            }
+                                                        />
+                                                        <span class="truncate">{column.label}</span>
+                                                    </label>
+                                                    <button
+                                                        type="button"
+                                                        class="rounded px-1 text-xs hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-700"
+                                                        title="Move left"
+                                                        disabled=move || {
+                                                            column_layout.with(|layout| {
+                                                                layout.pinned.contains(&key_for_left_disabled)
+                                                            })
                                                         }
-                                                    />
-                                                    {column.label}
-                                                </label>
+                                                        on:click=move |_| {
+                                                            move_column((key_for_left_click.clone(), true))
+                                                        }
+                                                    >
+                                                        "‹"
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="rounded px-1 text-xs hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-700"
+                                                        title="Move right"
+                                                        disabled=move || {
+                                                            column_layout.with(|layout| {
+                                                                layout.pinned.contains(&key_for_right_disabled)
+                                                            })
+                                                        }
+                                                        on:click=move |_| {
+                                                            move_column((key_for_right_click.clone(), false))
+                                                        }
+                                                    >
+                                                        "›"
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || {
+                                                            if column_layout.with(|layout| {
+                                                                layout.pinned.contains(&key_for_pin_class)
+                                                            }) {
+                                                                "rounded bg-indigo-500 px-1 text-xs text-white"
+                                                                    .to_string()
+                                                            } else {
+                                                                "rounded px-1 text-xs hover:bg-zinc-200 dark:hover:bg-zinc-700"
+                                                                    .to_string()
+                                                            }
+                                                        }
+                                                        title=move || {
+                                                            if column_layout.with(|layout| {
+                                                                layout.pinned.contains(&key_for_pin_title)
+                                                            }) {
+                                                                "Unpin from left"
+                                                            } else {
+                                                                "Pin to left"
+                                                            }
+                                                        }
+                                                        on:click=move |_| toggle_pin(key_for_pin_click.clone())
+                                                    >
+                                                        "📌"
+                                                    </button>
+                                                </div>
                                             }
                                         })
                                         .collect_view()}
@@ -1779,8 +1957,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     <div>
                         {virtual_data_grid::<T>(
                             filtered,
-                            Signal::derive(move || sort.get()),
-                            Callback::new(move |next_sort| set_sort.set(next_sort)),
+                            Signal::derive(move || sorts.get()),
+                            Callback::new(move |next_sorts| set_sorts.set(next_sorts)),
                             Callback::new(move |record: T| editing.set(Some(record))),
                             can_edit,
                             Signal::derive(move || loading.get()),
@@ -1794,6 +1972,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             6,
                             Signal::derive(move || aggregations.get()),
                             Signal::derive(move || hidden_columns.get()),
+                            column_layout,
                             Signal::derive(move || density.get()),
                             detail_renderer,
                         )}

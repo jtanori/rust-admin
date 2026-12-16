@@ -101,7 +101,7 @@ Leptos 0.8 uses fine-grained signals. A few consequences shape the code:
 
 | Route | Purpose |
 | :--- | :--- |
-| `GET /api/{res}` | list with `page`, `per_page`, `sort_field`, `sort_order`, `search` |
+| `GET /api/{res}` | list with `page`, `per_page`, `sort_field`, `sort_order`, `search`, repeated `sort=` pairs (multi-sort) |
 | `GET /api/{res}/many?ids=1,2,3` | batched fetch for `DataLoader` |
 | `POST /api/{res}/batch-update` | atomic field update over IDs |
 | `POST /api/{res}/batch-delete` | atomic delete over IDs |

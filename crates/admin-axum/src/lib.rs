@@ -32,9 +32,10 @@ pub mod setup;
 pub mod switch;
 
 use admin_auth::{AuthMode, AuthService, SessionSigner};
-use admin_core::querying::list_query_from_pairs;
+use admin_core::querying::{list_query_from_pairs, MAX_SORT_CHAIN};
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId, Role,
+    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
+    RestListQuery, Role,
 };
 use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
 use axum::{
@@ -49,7 +50,6 @@ use axum::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     convert::Infallible,
     ops::Deref,
     sync::{Arc, OnceLock},
@@ -292,16 +292,30 @@ pub struct ManyQuery {
     pub ids: String,
 }
 
+/// Enforces [`MAX_SORT_CHAIN`] on a parsed list query.
+fn bound_sort_chain(query: &RestListQuery) -> Result<(), String> {
+    if query.sorts.len() > MAX_SORT_CHAIN {
+        return Err(format!(
+            "sort chain exceeds the maximum of {MAX_SORT_CHAIN} keys"
+        ));
+    }
+    Ok(())
+}
+
 async fn list_records<T>(
     State(state): State<ResourceState<T>>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    // Ordered pairs, not a map: repeated `sort=` keys must keep their
+    // position to reconstruct the multi-sort chain (a HashMap would both
+    // collapse duplicates and scramble priority).
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<Json<GetListResult<T>>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
     state.ensure_read(&headers)?;
     let query = list_query_from_pairs(params);
+    bound_sort_chain(&query).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state.backend.list(&query).await.map(Json).map_err(to_http)
 }
 
@@ -780,6 +794,28 @@ mod tests {
     use tokio::time::timeout;
     use tower::ServiceExt;
 
+    #[test]
+    fn bounds_pathological_sort_chains() {
+        let sorts = (0..80)
+            .map(|index| admin_core::Sort {
+                field: format!("field_{index}"),
+                order: admin_core::SortOrder::Asc,
+            })
+            .collect();
+        let query = RestListQuery {
+            sorts,
+            ..Default::default()
+        };
+        let error = bound_sort_chain(&query).expect_err("over-limit chain must be rejected");
+        assert!(error.contains(&MAX_SORT_CHAIN.to_string()), "{error}");
+
+        let within = RestListQuery {
+            sorts: query.sorts.into_iter().take(MAX_SORT_CHAIN).collect(),
+            ..Default::default()
+        };
+        assert!(bound_sort_chain(&within).is_ok());
+    }
+
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
     struct Widget {
         id: u64,
@@ -906,6 +942,51 @@ mod tests {
 
         let json = body_json(response).await;
         assert_eq!(json["data"][0]["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_sort_pairs_keep_priority_order() {
+        // Duplicate `sort` keys must survive extraction (a map would collapse
+        // them) and the FIRST pair is the primary key. id:desc → [2, 1];
+        // collapsing to the last pair (name:asc) would yield [1, 2].
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?sort=id:desc&sort=name:asc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        let ids: Vec<i64> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 1]);
+
+        // Reversed pair order flips the primary key: name:asc → [1, 2].
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/widgets?sort=name:asc&sort=id:desc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let json = body_json(response).await;
+        let ids: Vec<i64> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[tokio::test]
