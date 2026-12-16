@@ -79,17 +79,25 @@ pub(crate) fn extract_matching_reference_label(
     (option.id == *expected_id).then_some(option.label)
 }
 
-/// Returns `true` when `id` can be stored by the target field. When
-/// `numeric_only` is set (for `u64` / `Option<u64>` foreign keys), only numeric
-/// IDs (or numeric strings parseable as `u64`) are accepted.
+/// Returns `true` when `id` can be stored by the target field without changing
+/// its variant or formatting. When `numeric_only` is set (for `u64` /
+/// `Option<u64>` foreign keys), only native [`RecordId::Number`] values are
+/// accepted so string IDs like `"0042"` are never silently coerced to `42`.
 pub(crate) fn is_compatible_reference_id(id: &RecordId, numeric_only: bool) -> bool {
-    if !numeric_only {
-        return true;
-    }
-    match id {
-        RecordId::Number(_) => true,
-        RecordId::String(text) => text.parse::<u64>().is_ok(),
-    }
+    !numeric_only || matches!(id, RecordId::Number(_))
+}
+
+/// Returns `true` when a still-current async request (`token == latest`)
+/// observes a different `live_epoch` than `stored_epoch`, meaning it may clear
+/// that stale cached entry without overwriting state from a newer request or
+/// source epoch.
+fn should_clear_stale_epoch_entry(
+    token: u64,
+    latest: u64,
+    stored_epoch: u64,
+    live_epoch: u64,
+) -> bool {
+    token == latest && stored_epoch != live_epoch
 }
 
 /// Returns `true` when additional server pages remain after fetching
@@ -111,25 +119,15 @@ pub(crate) fn has_more_pages(
 }
 
 /// Appends newly fetched `incoming` options to `existing`, skipping IDs already
-/// present so shifting rows across pages do not duplicate entries.
+/// tracked in `seen` so shifting rows across pages do not duplicate entries
+/// without rebuilding the deduplication index on every page.
 pub(crate) fn merge_reference_page(
     existing: &mut Vec<ReferenceOption>,
+    seen: &mut HashSet<RecordId>,
     incoming: Vec<ReferenceOption>,
 ) {
-    let mut seen: HashSet<(bool, String)> = existing
-        .iter()
-        .map(|option| {
-            (
-                matches!(option.id, RecordId::Number(_)),
-                option.id.to_string(),
-            )
-        })
-        .collect();
     for option in incoming {
-        if seen.insert((
-            matches!(option.id, RecordId::Number(_)),
-            option.id.to_string(),
-        )) {
+        if seen.insert(option.id.clone()) {
             existing.push(option);
         }
     }
@@ -232,9 +230,9 @@ pub fn ReferenceAutocompleteInput(
     /// without a [`QueryClient`] cache invalidation.
     #[prop(into, optional)]
     source_epoch: Option<Signal<u64>>,
-    /// When `true`, only numeric `RecordId`s (or decimal `u64` strings) are
-    /// shown and selectable, preventing incompatible selections on integer
-    /// foreign-key fields.
+    /// When `true`, only native [`RecordId::Number`] values are shown and
+    /// selectable, preventing incompatible or lossy string-ID selections (such
+    /// as `"0042"` → `42`) on integer foreign-key fields.
     #[prop(default = false)]
     numeric_only: bool,
     #[prop(into, optional)] placeholder: Option<String>,
@@ -272,6 +270,7 @@ pub fn ReferenceAutocompleteInput(
     let has_more = RwSignal::new(false);
     let total_count = RwSignal::new(Option::<u64>::None);
     let options = RwSignal::new(Vec::<ReferenceOption>::new());
+    let seen_option_ids = StoredValue::new(HashSet::<RecordId>::new());
     // `(source_epoch, invalidation_revision, query)` under which `options` were loaded.
     let options_generation = RwSignal::new(Option::<(u64, u64, String)>::None);
     // `(id, label, source_epoch, invalidation_revision)` for the selected value.
@@ -308,6 +307,19 @@ pub fn ReferenceAutocompleteInput(
         current_epoch()
     };
 
+    let clear_resolved_if_stale = move |token: u64, latest: u64, live_epoch: u64| {
+        let should_clear = resolved
+            .try_with_untracked(|slot| {
+                slot.as_ref().is_some_and(|(_, _, stored_epoch, _)| {
+                    should_clear_stale_epoch_entry(token, latest, *stored_epoch, live_epoch)
+                })
+            })
+            .unwrap_or(false);
+        if should_clear {
+            let _ = resolved.try_set(None);
+        }
+    };
+
     // Drop cached options and labels whenever the global query cache invalidates
     // or an optional reactive `source_epoch` signal advances.
     Effect::new(move |prev: Option<(u64, u64)>| {
@@ -317,6 +329,7 @@ pub fn ReferenceAutocompleteInput(
             search_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
             resolve_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
             options.set(Vec::new());
+            seen_option_ids.update_value(HashSet::clear);
             options_generation.set(None);
             resolved.set(None);
             page.set(1);
@@ -349,6 +362,8 @@ pub fn ReferenceAutocompleteInput(
             })
         });
         if already_resolved {
+            // Supersede any in-flight lookup for a previously selected ID.
+            resolve_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
             return;
         }
 
@@ -362,6 +377,8 @@ pub fn ReferenceAutocompleteInput(
                     .find(|option| option.id == id)
                     .map(|option| option.label.clone())
             }) {
+                // Supersede any in-flight lookup before storing the cached label.
+                resolve_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
                 resolved.set(Some((id, found, start_epoch, rev)));
                 return;
             }
@@ -388,8 +405,11 @@ pub fn ReferenceAutocompleteInput(
             let latest = counter.load(Ordering::SeqCst);
             if is_stale_response(token, latest, start_epoch, live_epoch, rev, live_rev) {
                 if start_epoch != live_epoch {
-                    let _ = resolved.try_set(None);
+                    clear_resolved_if_stale(token, latest, live_epoch);
                 }
+                return;
+            }
+            if value.try_get_untracked().flatten().as_ref() != Some(&id_for_fetch) {
                 return;
             }
             if let Ok(record) = result {
@@ -441,6 +461,7 @@ pub fn ReferenceAutocompleteInput(
                 return;
             }
             options.set(Vec::new());
+            seen_option_ids.update_value(HashSet::clear);
             options_generation.set(None);
             highlighted.set(None);
             has_more.set(false);
@@ -468,6 +489,25 @@ pub fn ReferenceAutocompleteInput(
         let query_for_request = term.clone();
 
         leptos::task::spawn_local(async move {
+            let clear_stale_search_state = |latest: u64, live_epoch: u64| {
+                let clear_options = options_generation
+                    .try_with_untracked(|slot| {
+                        slot.as_ref().is_some_and(|(stored_epoch, _, _)| {
+                            should_clear_stale_epoch_entry(token, latest, *stored_epoch, live_epoch)
+                        })
+                    })
+                    .unwrap_or(false);
+                if clear_options {
+                    let _ = options.try_set(Vec::new());
+                    let _ = seen_option_ids.try_update_value(HashSet::clear);
+                    let _ = options_generation.try_set(None);
+                    let _ = highlighted.try_set(None);
+                    let _ = has_more.try_set(false);
+                    let _ = total_count.try_set(None);
+                }
+                clear_resolved_if_stale(token, latest, live_epoch);
+            };
+
             if delay > 0 {
                 TimeoutFuture::new(delay).await;
             }
@@ -484,6 +524,9 @@ pub fn ReferenceAutocompleteInput(
             let latest = counter.load(Ordering::SeqCst);
             if is_stale_response(token, latest, start_epoch, live_epoch, rev, live_rev) {
                 if token == latest {
+                    if start_epoch != live_epoch {
+                        clear_stale_search_state(latest, live_epoch);
+                    }
                     let _ = loading.try_set(false);
                 }
                 return;
@@ -505,15 +548,10 @@ pub fn ReferenceAutocompleteInput(
             let live_epoch = client.source_epoch();
             let latest = counter.load(Ordering::SeqCst);
             if is_stale_response(token, latest, start_epoch, live_epoch, rev, live_rev) {
-                if start_epoch != live_epoch {
-                    let _ = options.try_set(Vec::new());
-                    let _ = options_generation.try_set(None);
-                    let _ = resolved.try_set(None);
-                    let _ = highlighted.try_set(None);
-                    let _ = has_more.try_set(false);
-                    let _ = total_count.try_set(None);
-                }
                 if token == latest {
+                    if start_epoch != live_epoch {
+                        clear_stale_search_state(latest, live_epoch);
+                    }
                     let _ = loading.try_set(false);
                 }
                 return;
@@ -534,7 +572,10 @@ pub fn ReferenceAutocompleteInput(
                         .collect();
                     let more = has_more_pages(effective_page, page_limit, raw_len, total);
                     if appending {
-                        let _ = options.try_update(|list| merge_reference_page(list, parsed));
+                        let _ = seen_option_ids.try_update_value(|seen| {
+                            let _ =
+                                options.try_update(|list| merge_reference_page(list, seen, parsed));
+                        });
                         if highlighted.try_get_untracked().flatten().is_none()
                             && options
                                 .try_with_untracked(|list| !list.is_empty())
@@ -543,8 +584,12 @@ pub fn ReferenceAutocompleteInput(
                             let _ = highlighted.try_set(Some(0));
                         }
                     } else {
-                        let next_highlight = (!parsed.is_empty()).then_some(0);
-                        let _ = options.try_set(parsed);
+                        let mut fresh = Vec::with_capacity(parsed.len());
+                        let mut fresh_seen = HashSet::with_capacity(parsed.len());
+                        merge_reference_page(&mut fresh, &mut fresh_seen, parsed);
+                        let next_highlight = (!fresh.is_empty()).then_some(0);
+                        let _ = seen_option_ids.try_update_value(|slot| *slot = fresh_seen);
+                        let _ = options.try_set(fresh);
                         let _ = highlighted.try_set(next_highlight);
                     }
                     let _ = options_generation.try_set(Some((start_epoch, rev, term)));
@@ -554,6 +599,7 @@ pub fn ReferenceAutocompleteInput(
                 Err(err) => {
                     if !appending {
                         let _ = options.try_set(Vec::new());
+                        let _ = seen_option_ids.try_update_value(HashSet::clear);
                         let _ = options_generation.try_set(None);
                         let _ = highlighted.try_set(None);
                         let _ = has_more.try_set(false);
@@ -616,6 +662,7 @@ pub fn ReferenceAutocompleteInput(
                     .is_some_and(|(e, r, _)| *e != epoch || *r != rev)
             });
             options.set(Vec::new());
+            seen_option_ids.update_value(HashSet::clear);
             options_generation.set(None);
             highlighted.set(None);
             page.set(1);
@@ -725,6 +772,7 @@ pub fn ReferenceAutocompleteInput(
                         // Immediately invalidate options produced by the previous query so
                         // Enter or pointer clicks during debounce cannot select stale results.
                         options.set(Vec::new());
+                        seen_option_ids.update_value(HashSet::clear);
                         options_generation.set(None);
                         highlighted.set(None);
                         page.set(1);
@@ -1079,8 +1127,12 @@ mod tests {
     #[test]
     fn numeric_compatibility_and_pagination_helpers_behave_safely() {
         assert!(is_compatible_reference_id(&RecordId::Number(7), true));
-        assert!(is_compatible_reference_id(
+        assert!(!is_compatible_reference_id(
             &RecordId::String("42".into()),
+            true
+        ));
+        assert!(!is_compatible_reference_id(
+            &RecordId::String("0042".into()),
             true
         ));
         assert!(!is_compatible_reference_id(
@@ -1096,12 +1148,24 @@ mod tests {
         assert!(!has_more_pages(2, 20, 1, 21));
         assert!(!has_more_pages(1, 20, 0, 50));
 
-        let mut merged = vec![ReferenceOption {
-            id: RecordId::Number(1),
-            label: "One".into(),
-        }];
+        // Only the still-current request observing an epoch mismatch may clear a cached entry.
+        assert!(!should_clear_stale_epoch_entry(1, 2, 1, 2));
+        assert!(!should_clear_stale_epoch_entry(2, 2, 2, 2));
+        assert!(should_clear_stale_epoch_entry(1, 1, 1, 2));
+
+        let mut merged = Vec::new();
+        let mut seen = HashSet::new();
         merge_reference_page(
             &mut merged,
+            &mut seen,
+            vec![ReferenceOption {
+                id: RecordId::Number(1),
+                label: "One".into(),
+            }],
+        );
+        merge_reference_page(
+            &mut merged,
+            &mut seen,
             vec![
                 ReferenceOption {
                     id: RecordId::Number(1),
@@ -1118,6 +1182,7 @@ mod tests {
             ],
         );
         assert_eq!(merged.len(), 3);
+        assert_eq!(seen.len(), 3);
         assert_eq!(merged[0].label, "One");
         assert_eq!(merged[1].id, RecordId::String("1".into()));
         assert_eq!(merged[2].id, RecordId::Number(2));

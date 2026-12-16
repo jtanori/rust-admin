@@ -238,6 +238,162 @@ fn resolve_tag_candidate(
     allow_custom.then(|| (trimmed.to_string(), false))
 }
 
+/// Reads the UTF-16 caret/selection range from an `HtmlInputElement` event
+/// target, returning `(None, None)` when unavailable.
+fn target_selection_range(event: &web_sys::Event) -> (Option<usize>, Option<usize>) {
+    let input = event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok());
+    let start = input
+        .as_ref()
+        .and_then(|el| el.selection_start().ok().flatten())
+        .map(|idx| idx as usize);
+    let end = input
+        .as_ref()
+        .and_then(|el| el.selection_end().ok().flatten())
+        .map(|idx| idx as usize);
+    (start, end)
+}
+
+/// Indexed view over `SelectOption` entries preserving the exact resolution
+/// precedence and ambiguity semantics of [`resolve_tag_candidate`] in O(1) per
+/// candidate during batch pastes.
+struct SuggestionIndex<'a> {
+    options: &'a [SelectOption],
+    exact_value: HashMap<&'a str, &'a str>,
+    exact_label: HashMap<&'a str, &'a str>,
+    /// Maps ASCII-lowercased value/label to `Some(index)` when unique or `None`
+    /// when two distinct options collide.
+    ci: HashMap<String, Option<usize>>,
+}
+
+impl<'a> SuggestionIndex<'a> {
+    fn new(options: &'a [SelectOption]) -> Self {
+        let mut exact_value = HashMap::with_capacity(options.len());
+        let mut exact_label = HashMap::with_capacity(options.len());
+        let mut ci: HashMap<String, Option<usize>> = HashMap::with_capacity(options.len() * 2);
+        for (idx, option) in options.iter().enumerate() {
+            exact_value
+                .entry(option.value.as_str())
+                .or_insert(option.value.as_str());
+            exact_label
+                .entry(option.label.as_str())
+                .or_insert(option.value.as_str());
+            for key in [
+                option.value.to_ascii_lowercase(),
+                option.label.to_ascii_lowercase(),
+            ] {
+                ci.entry(key)
+                    .and_modify(|slot| {
+                        if *slot != Some(idx) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(idx));
+            }
+        }
+        Self {
+            options,
+            exact_value,
+            exact_label,
+            ci,
+        }
+    }
+
+    fn resolve(&self, raw: &str, allow_custom: bool) -> Option<(String, bool)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(&value) = self.exact_value.get(trimmed) {
+            return Some((value.to_string(), true));
+        }
+        if let Some(&value) = self.exact_label.get(trimmed) {
+            return Some((value.to_string(), true));
+        }
+        if let Some(slot) = self.ci.get(&trimmed.to_ascii_lowercase()) {
+            return slot.map(|idx| (self.options[idx].value.clone(), true));
+        }
+        allow_custom.then(|| (trimmed.to_string(), false))
+    }
+}
+
+/// Resolves and appends a batch of `candidates` into `tags`, stopping as soon
+/// as `max_tags` is reached. For multi-item batches (such as multiline pastes),
+/// builds membership and suggestion indexes once to avoid quadratic rescans.
+fn append_tag_candidates(
+    tags: &mut Vec<String>,
+    candidates: &[String],
+    suggestions: &[SelectOption],
+    allow_custom: bool,
+    max_tags: Option<usize>,
+) -> bool {
+    if candidates.is_empty() || max_tags.is_some_and(|limit| tags.len() >= limit) {
+        return false;
+    }
+    if candidates.len() == 1 {
+        let Some((resolved, is_predefined)) =
+            resolve_tag_candidate(&candidates[0], suggestions, allow_custom)
+        else {
+            return false;
+        };
+        return append_tag_with_mode(tags, &resolved, max_tags, is_predefined);
+    }
+
+    let mut exact_seen: HashSet<String> = HashSet::with_capacity(tags.len());
+    let mut lower_seen: HashSet<String> = HashSet::with_capacity(tags.len());
+    for existing in tags.iter() {
+        exact_seen.insert(existing.clone());
+        lower_seen.insert(existing.to_ascii_lowercase());
+    }
+    let suggestion_index = (!suggestions.is_empty()).then(|| SuggestionIndex::new(suggestions));
+    let mut changed = false;
+
+    for raw in candidates {
+        if max_tags.is_some_and(|limit| tags.len() >= limit) {
+            break;
+        }
+        let resolved = match &suggestion_index {
+            Some(index) => index.resolve(raw, allow_custom),
+            None => {
+                let trimmed = raw.trim();
+                (allow_custom && !trimmed.is_empty()).then(|| (trimmed.to_string(), false))
+            }
+        };
+        let Some((value, is_predefined)) = resolved else {
+            continue;
+        };
+        let normalized = if is_predefined {
+            value.as_str()
+        } else {
+            value.trim()
+        };
+        if normalized.trim().is_empty() {
+            continue;
+        }
+        if is_predefined {
+            if exact_seen.contains(normalized) {
+                continue;
+            }
+            exact_seen.insert(normalized.to_string());
+            lower_seen.insert(normalized.to_ascii_lowercase());
+            tags.push(normalized.to_string());
+            changed = true;
+        } else {
+            let lower = normalized.to_ascii_lowercase();
+            if lower_seen.contains(&lower) {
+                continue;
+            }
+            lower_seen.insert(lower);
+            exact_seen.insert(normalized.to_string());
+            tags.push(normalized.to_string());
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 /// Multi-select chip/tag input for `Vec<String>`.
 ///
 /// Supports Enter / comma submission, comma- and newline-separated clipboard
@@ -294,17 +450,7 @@ pub fn MultiTagSelectInput(
             .map(|signal| signal.get_untracked())
             .unwrap_or_default();
         let mut next = values.get_untracked();
-        let mut changed = false;
-        for raw in candidates {
-            if let Some((resolved, is_predefined)) =
-                resolve_tag_candidate(&raw, &option_list, allow_custom)
-            {
-                if append_tag_with_mode(&mut next, &resolved, max_tags, is_predefined) {
-                    changed = true;
-                }
-            }
-        }
-        if changed {
+        if append_tag_candidates(&mut next, &candidates, &option_list, allow_custom, max_tags) {
             on_change.run(next);
         }
     };
@@ -455,17 +601,7 @@ pub fn MultiTagSelectInput(
                             return;
                         }
                         event.prevent_default();
-                        let input = event
-                            .target()
-                            .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok());
-                        let start = input
-                            .as_ref()
-                            .and_then(|el| el.selection_start().ok().flatten())
-                            .map(|idx| idx as usize);
-                        let end = input
-                            .as_ref()
-                            .and_then(|el| el.selection_end().ok().flatten())
-                            .map(|idx| idx as usize);
+                        let (start, end) = target_selection_range(&event);
                         let combined = splice_utf16_text(&draft.get_untracked(), &pasted, start, end);
                         let (completed, tail) = split_completed_tags(&combined);
                         draft.set(tail);
@@ -532,16 +668,19 @@ pub fn MultiTagSelectInput(
                                 highlighted.set(None);
                             }
                         }
-                        "," => {
+                        "," if !event.ctrl_key()
+                            && !event.meta_key()
+                            && !event.alt_key()
+                            && !event.is_composing() =>
+                        {
                             event.prevent_default();
-                            let current = draft.get_untracked();
-                            let parts: Vec<String> = current
-                                .split([',', '\n'])
-                                .map(str::to_string)
-                                .collect();
-                            commit_candidates(parts);
-                            draft.set(String::new());
+                            let (start, end) = target_selection_range(&event);
+                            let combined =
+                                splice_utf16_text(&draft.get_untracked(), ",", start, end);
+                            let (completed, tail) = split_completed_tags(&combined);
+                            draft.set(tail);
                             highlighted.set(None);
+                            commit_candidates(completed);
                         }
                         "Backspace" => {
                             if draft.with_untracked(String::is_empty) && !is_disabled_untracked() {
@@ -1159,5 +1298,65 @@ mod tests {
             split_completed_tags("alpha\nbeta"),
             (vec!["alpha".into()], "beta".into())
         );
+        // Typing a comma at the caret splits around the caret or replaces the selection.
+        assert_eq!(
+            split_completed_tags(&splice_utf16_text("alphabeta", ",", Some(5), Some(5))),
+            (vec!["alpha".into()], "beta".into())
+        );
+        assert_eq!(
+            split_completed_tags(&splice_utf16_text("alXYbeta", ",", Some(2), Some(4))),
+            (vec!["al".into()], "beta".into())
+        );
+        assert_eq!(
+            split_completed_tags(&splice_utf16_text("alpha", ",", Some(5), Some(5))),
+            (vec!["alpha".into()], String::new())
+        );
+    }
+
+    #[test]
+    fn append_tag_candidates_indexes_batches_and_respects_cap() {
+        let options = vec![
+            SelectOption::new("US", "Upper"),
+            SelectOption::new("us", "Lower"),
+            SelectOption::new("eu", "EU"),
+        ];
+        let mut tags = vec!["existing".to_string()];
+        let candidates: Vec<String> = [
+            "EXISTING", "US", "us", "Us", "Eu", "fresh", "FRESH", "extra",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert!(append_tag_candidates(
+            &mut tags,
+            &candidates,
+            &options,
+            true,
+            Some(5)
+        ));
+        // "EXISTING" deduped case-insensitively; "US" and "us" kept distinct;
+        // "Us" skipped as ambiguous; "Eu" resolves uniquely to "eu"; "fresh" fills cap of 5;
+        // "FRESH" and "extra" skipped past cap.
+        assert_eq!(tags, vec!["existing", "US", "us", "eu", "fresh"]);
+
+        // Already at cap returns false without mutating.
+        assert!(!append_tag_candidates(
+            &mut tags,
+            &["more".into(), "items".into()],
+            &options,
+            true,
+            Some(5)
+        ));
+
+        // Disallowing custom tags drops unknown entries while accepting predefined matches.
+        let mut strict = Vec::new();
+        assert!(append_tag_candidates(
+            &mut strict,
+            &["unknown".into(), "Upper".into(), "eu".into()],
+            &options,
+            false,
+            None
+        ));
+        assert_eq!(strict, vec!["US", "eu"]);
     }
 }

@@ -107,6 +107,19 @@ fn reference_fields_and_columns_reflect_metadata() {
         .find(|col| col.key == "tags")
         .expect("tags column present");
     assert!(tags_col.readonly);
+    // Typed `RecordId` / `Option<RecordId>` references also stay read-only in
+    // the plain-text grid so numeric-looking strings are never reparsed into
+    // `RecordId::Number` on inline edit; edit them via the form picker instead.
+    let parent_col = Ticket::columns()
+        .into_iter()
+        .find(|col| col.key == "parent_ticket")
+        .expect("parent_ticket column present");
+    assert!(parent_col.readonly);
+    let customer_col = Ticket::columns()
+        .into_iter()
+        .find(|col| col.key == "customer_id")
+        .expect("customer_id column present");
+    assert!(!customer_col.readonly);
 }
 
 #[test]
@@ -200,6 +213,12 @@ pub struct Approval {
     pub id: u64,
     #[admin(label = "Decision", required)]
     pub decision: Option<bool>,
+    #[admin(label = "Reviewer", reference = "users", required)]
+    pub reviewer_id: Option<u64>,
+    #[admin(label = "Org", reference = "orgs", required)]
+    pub org_slug: Option<String>,
+    #[admin(label = "Target", reference = "tickets", required)]
+    pub target_ref: Option<RecordId>,
     #[admin(label = "Steps", input = "array", required, min_length = 2)]
     pub steps: Vec<String>,
 }
@@ -209,13 +228,56 @@ fn validate_and_setter_enforce_required_nullable_bool_and_nonblank_min_length() 
     let mut approval = Approval::default();
     let errors = Approval::validate_resource(&approval).expect_err("unset decision + empty steps");
     assert!(errors.contains_key("decision"));
+    assert!(errors.contains_key("reviewer_id"));
+    assert!(errors.contains_key("org_slug"));
+    assert!(errors.contains_key("target_ref"));
     assert!(errors.contains_key("steps"));
 
     approval.decision = Some(false);
+    approval.reviewer_id = Some(9);
+    approval.org_slug = Some("acme".into());
+    approval.target_ref = Some(RecordId::String("t-1".into()));
     approval.steps = vec!["one".into(), "   ".into(), "".into()];
     let errors = Approval::validate_resource(&approval).expect_err("only 1 nonblank step");
     assert!(!errors.contains_key("decision"));
+    assert!(!errors.contains_key("reviewer_id"));
+    assert!(!errors.contains_key("org_slug"));
+    assert!(!errors.contains_key("target_ref"));
     assert!(errors.contains_key("steps"));
+
+    // Batch/setter rejects clearing required nullable fields without mutating.
+    for clear in ["", "   ", "none", "null", "unset"] {
+        assert!(!approval.set_field_value("decision", clear));
+        assert_eq!(approval.decision, Some(false));
+    }
+    assert!(approval.set_field_value("decision", "true"));
+    assert_eq!(approval.decision, Some(true));
+    assert!(approval.set_field_value("decision", "false"));
+    assert_eq!(approval.decision, Some(false));
+
+    assert!(!approval.set_field_value("reviewer_id", ""));
+    assert!(!approval.set_field_value("reviewer_id", "   "));
+    assert_eq!(approval.reviewer_id, Some(9));
+    assert!(approval.set_field_value("reviewer_id", "12"));
+    assert_eq!(approval.reviewer_id, Some(12));
+
+    assert!(!approval.set_field_value("org_slug", "  "));
+    assert_eq!(approval.org_slug.as_deref(), Some("acme"));
+    assert!(approval.set_field_value("org_slug", "beta"));
+    assert_eq!(approval.org_slug.as_deref(), Some("beta"));
+
+    assert!(!approval.set_field_value("target_ref", "  "));
+    assert_eq!(approval.target_ref, Some(RecordId::String("t-1".into())));
+    assert!(approval.set_field_value("target_ref", "t-2"));
+    assert_eq!(approval.target_ref, Some(RecordId::String("t-2".into())));
+
+    // Required non-optional `u64` reference also rejects clearing to `0`.
+    let mut ticket = Ticket {
+        customer_id: 5,
+        ..Ticket::default()
+    };
+    assert!(!ticket.set_field_value("customer_id", "0"));
+    assert_eq!(ticket.customer_id, 5);
 
     // Setter enforces `min_length = 2` before mutating.
     assert!(!approval.set_field_value("steps", "only-one, "));

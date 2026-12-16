@@ -150,8 +150,15 @@ fn parse_field(attrs: &[Attribute]) -> syn::Result<FieldSpec> {
                 let lit: syn::LitInt = meta.value()?.parse()?;
                 spec.min_length = Some(lit.base10_parse()?);
             } else if meta.path.is_ident("select") {
-                let raw = meta.value()?.parse::<LitStr>()?.value();
-                spec.select_options = Some(parse_options(&raw));
+                let lit: LitStr = meta.value()?.parse()?;
+                let options = parse_options(&lit.value());
+                if options.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        "`#[admin(select = \"...\")]` requires at least one option",
+                    ));
+                }
+                spec.select_options = Some(options);
             } else if meta.path.is_ident("reference") {
                 let lit: LitStr = meta.value()?.parse()?;
                 let trimmed = lit.value().trim().to_string();
@@ -371,7 +378,6 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         };
         let kind = field_kind(&field.ty, &spec);
         let label = spec.label.clone().unwrap_or_else(|| humanize(&name));
-        let field_id = format!("field-{name}");
 
         if spec.id {
             id_ident = Some(ident.clone());
@@ -424,10 +430,17 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             let is_badge = spec.select_options.is_some() && kind != FieldKind::StringList;
             let sortable = spec.sortable;
             let searchable = spec.searchable;
-            // String lists render comma-joined in the grid; keep them read-only
-            // for plain text inline editing so items containing commas are never
-            // split on Enter/Tab/blur. They remain editable via the form inputs.
-            let readonly = spec.readonly || spec.id || kind == FieldKind::StringList;
+            // String lists render comma-joined in the grid and untyped
+            // `RecordId` references render without their String/Number tag;
+            // keep both read-only for plain-text inline editing so commas or
+            // numeric-looking string IDs are never corrupted on save. They
+            // remain editable via their typed form inputs.
+            let is_record_id_ref = matches!(
+                ref_type,
+                Some(ReferenceType::RecordId | ReferenceType::OptionRecordId)
+            );
+            let readonly =
+                spec.readonly || spec.id || kind == FieldKind::StringList || is_record_id_ref;
             column_defs.push(quote! {
                 ::admin_core::ColumnDef {
                     key: #name,
@@ -472,23 +485,40 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
         // ---- set_field_value() --------------------------------------------
         if !spec.readonly && !spec.hidden && !spec.id {
+            let clear_none = if spec.required {
+                quote! { false }
+            } else {
+                quote! {
+                    self.#ident = ::std::option::Option::None;
+                    true
+                }
+            };
             let arm = if let Some(rt) = ref_type {
                 match rt {
-                    ReferenceType::U64 => quote! {
-                        #name => match value.trim().parse::<u64>() {
-                            Ok(parsed) => {
-                                self.#ident = parsed;
-                                true
+                    ReferenceType::U64 => {
+                        let reject_zero = spec.required.then(|| {
+                            quote! {
+                                if parsed == 0 {
+                                    return false;
+                                }
                             }
-                            Err(_) => false,
+                        });
+                        quote! {
+                            #name => match value.trim().parse::<u64>() {
+                                Ok(parsed) => {
+                                    #reject_zero
+                                    self.#ident = parsed;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
                         }
-                    },
+                    }
                     ReferenceType::OptionU64 => quote! {
                         #name => {
                             let trimmed = value.trim();
                             if trimmed.is_empty() {
-                                self.#ident = ::std::option::Option::None;
-                                true
+                                #clear_none
                             } else {
                                 match trimmed.parse::<u64>() {
                                     Ok(parsed) => {
@@ -500,20 +530,30 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                             }
                         }
                     },
-                    ReferenceType::String => quote! {
-                        #name => {
-                            self.#ident = value.to_string();
-                            true
+                    ReferenceType::String => {
+                        let reject_blank = spec.required.then(|| {
+                            quote! {
+                                if value.trim().is_empty() {
+                                    return false;
+                                }
+                            }
+                        });
+                        quote! {
+                            #name => {
+                                #reject_blank
+                                self.#ident = value.to_string();
+                                true
+                            }
                         }
-                    },
+                    }
                     ReferenceType::OptionString => quote! {
                         #name => {
                             if value.trim().is_empty() {
-                                self.#ident = ::std::option::Option::None;
+                                #clear_none
                             } else {
                                 self.#ident = ::std::option::Option::Some(value.to_string());
+                                true
                             }
-                            true
                         }
                     },
                     ReferenceType::RecordId => quote! {
@@ -534,7 +574,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         #name => {
                             let trimmed = value.trim();
                             if trimmed.is_empty() {
-                                self.#ident = ::std::option::Option::None;
+                                #clear_none
                             } else {
                                 self.#ident = ::std::option::Option::Some(
                                     trimmed
@@ -542,8 +582,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                                         .map(::admin_core::RecordId::Number)
                                         .unwrap_or_else(|_| ::admin_core::RecordId::String(trimmed.to_string())),
                                 );
+                                true
                             }
-                            true
                         }
                     },
                 }
@@ -583,8 +623,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     FieldKind::NullableBool => quote! {
                         #name => match value.trim().to_ascii_lowercase().as_str() {
                             "" | "none" | "null" | "unset" => {
-                                self.#ident = ::std::option::Option::None;
-                                true
+                                #clear_none
                             }
                             "true" | "1" | "yes" | "on" => {
                                 self.#ident = ::std::option::Option::Some(true);
@@ -773,8 +812,14 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             continue;
         }
 
-        let error_id = format!("field-{name}-error");
-        let label_id = format!("field-{name}-label");
+        let field_id =
+            quote! { form_id_prefix.with_value(|prefix| format!("{prefix}-field-{}", #name)) };
+        let error_id = quote! {
+            form_id_prefix.with_value(|prefix| format!("{prefix}-field-{}-error", #name))
+        };
+        let label_id = quote! {
+            form_id_prefix.with_value(|prefix| format!("{prefix}-field-{}-label", #name))
+        };
 
         let error_signal = quote! {
             ::leptos::prelude::Signal::derive({
@@ -858,19 +903,15 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         ::std::option::Option::Some(::admin_core::RecordId::Number(n)) => {
                             form.set_values.update(|c| c.#ident = n);
                         }
-                        ::std::option::Option::Some(::admin_core::RecordId::String(ref s)) => {
-                            if let ::std::result::Result::Ok(n) = s.parse::<u64>() {
-                                form.set_values.update(|c| c.#ident = n);
-                            } else {
-                                form.set_field_touched(#name);
-                                form.set_errors.update(|errors| {
-                                    errors.insert(
-                                        #name.to_string(),
-                                        ::std::vec![format!("{} requires a numeric ID", #label)],
-                                    );
-                                });
-                                return;
-                            }
+                        ::std::option::Option::Some(::admin_core::RecordId::String(_)) => {
+                            form.set_field_touched(#name);
+                            form.set_errors.update(|errors| {
+                                errors.insert(
+                                    #name.to_string(),
+                                    ::std::vec![format!("{} requires a numeric ID", #label)],
+                                );
+                            });
+                            return;
                         }
                         ::std::option::Option::None => {
                             form.set_values.update(|c| c.#ident = 0);
@@ -882,19 +923,15 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         ::std::option::Option::Some(::admin_core::RecordId::Number(n)) => {
                             form.set_values.update(|c| c.#ident = ::std::option::Option::Some(n));
                         }
-                        ::std::option::Option::Some(::admin_core::RecordId::String(ref s)) => {
-                            if let ::std::result::Result::Ok(n) = s.parse::<u64>() {
-                                form.set_values.update(|c| c.#ident = ::std::option::Option::Some(n));
-                            } else {
-                                form.set_field_touched(#name);
-                                form.set_errors.update(|errors| {
-                                    errors.insert(
-                                        #name.to_string(),
-                                        ::std::vec![format!("{} requires a numeric ID", #label)],
-                                    );
-                                });
-                                return;
-                            }
+                        ::std::option::Option::Some(::admin_core::RecordId::String(_)) => {
+                            form.set_field_touched(#name);
+                            form.set_errors.update(|errors| {
+                                errors.insert(
+                                    #name.to_string(),
+                                    ::std::vec![format!("{} requires a numeric ID", #label)],
+                                );
+                            });
+                            return;
                         }
                         ::std::option::Option::None => {
                             form.set_values.update(|c| c.#ident = ::std::option::Option::None);
@@ -926,8 +963,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             let widget = if let Some(lf) = &spec.reference_label {
                 quote! {
                     <admin_ui::ReferenceAutocompleteInput
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         resource=#target_resource.to_string()
                         label_field=#lf.to_string()
                         numeric_only=#numeric_only
@@ -947,8 +984,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             } else {
                 quote! {
                     <admin_ui::ReferenceAutocompleteInput
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         resource=#target_resource.to_string()
                         numeric_only=#numeric_only
                         value=#ref_value_signal
@@ -968,9 +1005,9 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label for_id=#field_id>{#label}</admin_ui::Label>
                     #widget
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
             continue;
@@ -996,18 +1033,18 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             if spec.input_type.as_deref() == Some("array") {
                 form_fields.push(quote! {
                     <admin_ui::FormItem>
-                        <admin_ui::Label id=#label_id.to_string()>{#label}</admin_ui::Label>
+                        <admin_ui::Label id=#label_id>{#label}</admin_ui::Label>
                         <admin_ui::ArrayStringInput
-                            id=#field_id.to_string()
+                            id=#field_id
                             aria_label=#label.to_string()
-                            aria_labelledby=#label_id.to_string()
-                            described_by=#error_id.to_string()
+                            aria_labelledby=#label_id
+                            described_by=#error_id
                             items=#list_signal
                             on_change=#list_change
                             on_blur=#blur_handler
                             has_error=#error_signal
                         />
-                        <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                        <admin_ui::FormMessage id=#error_id error=#message_signal />
                     </admin_ui::FormItem>
                 });
                 continue;
@@ -1027,8 +1064,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     .collect();
                 quote! {
                     <admin_ui::MultiTagSelectInput
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         values=#list_signal
                         on_change=#list_change
                         on_blur=#blur_handler
@@ -1040,8 +1077,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             } else {
                 quote! {
                     <admin_ui::MultiTagSelectInput
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         values=#list_signal
                         on_change=#list_change
                         on_blur=#blur_handler
@@ -1052,9 +1089,9 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label for_id=#field_id>{#label}</admin_ui::Label>
                     #widget
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
             continue;
@@ -1063,9 +1100,9 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         if kind == FieldKind::Bool {
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label for_id=#field_id>{#label}</admin_ui::Label>
                     <admin_ui::Switch
-                        id=#field_id.to_string()
+                        id=#field_id
                         checked=::leptos::prelude::Signal::derive({
                             let form = form.get_value();
                             move || form.values.get().#ident
@@ -1079,7 +1116,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                             }
                         })
                     />
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
             continue;
@@ -1088,11 +1125,11 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         if kind == FieldKind::NullableBool {
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label id=#label_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label id=#label_id>{#label}</admin_ui::Label>
                     <admin_ui::NullableBooleanInput
-                        id=#field_id.to_string()
-                        aria_labelledby=#label_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        aria_labelledby=#label_id
+                        described_by=#error_id
                         value=::leptos::prelude::Signal::derive({
                             let form = form.get_value();
                             move || form.values.get().#ident
@@ -1107,7 +1144,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         on_blur=#blur_handler
                         has_error=#error_signal
                     />
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
             continue;
@@ -1144,9 +1181,9 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label for_id=#field_id>{#label}</admin_ui::Label>
                     <admin_ui::Select
-                        id=#field_id.to_string()
+                        id=#field_id
                         value=#value_signal
                         on_change=::leptos::prelude::Callback::new({
                             let form = form.get_value();
@@ -1159,7 +1196,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                         has_error=#error_signal
                         options=::std::vec![#(#option_tokens),*]
                     />
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
         } else if kind == FieldKind::Text
@@ -1180,8 +1217,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             let picker = match spec.input_type.as_deref() {
                 Some("date") => quote! {
                     <admin_ui::DatePicker
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         value=#value_signal
                         on_change=#string_change
                         on_blur=#blur_handler
@@ -1190,8 +1227,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 },
                 Some("time") => quote! {
                     <admin_ui::TimePicker
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         value=#value_signal
                         on_change=#string_change
                         on_blur=#blur_handler
@@ -1200,8 +1237,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 },
                 Some("datetime" | "datetime-local") => quote! {
                     <admin_ui::DateTimePicker
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         value=#value_signal
                         on_change=#string_change
                         on_blur=#blur_handler
@@ -1210,8 +1247,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 },
                 Some("color") => quote! {
                     <admin_ui::ColorPicker
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         value=#value_signal
                         on_change=#string_change
                         on_blur=#blur_handler
@@ -1222,9 +1259,9 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             };
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label for_id=#field_id>{#label}</admin_ui::Label>
                     #picker
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
         } else {
@@ -1265,17 +1302,17 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
             form_fields.push(quote! {
                 <admin_ui::FormItem>
-                    <admin_ui::Label for_id=#field_id.to_string()>{#label}</admin_ui::Label>
+                    <admin_ui::Label for_id=#field_id>{#label}</admin_ui::Label>
                     <admin_ui::Input
-                        id=#field_id.to_string()
-                        described_by=#error_id.to_string()
+                        id=#field_id
+                        described_by=#error_id
                         input_type=#input_type.to_string()
                         value=#value_signal
                         on_input=#input_handler
                         on_blur=#blur_handler
                         has_error=#error_signal
                     />
-                    <admin_ui::FormMessage id=#error_id.to_string() error=#message_signal />
+                    <admin_ui::FormMessage id=#error_id error=#message_signal />
                 </admin_ui::FormItem>
             });
         }
@@ -1321,6 +1358,13 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         },
         None => quote! {},
     };
+
+    let form_id_binding = (!form_fields.is_empty()).then(|| {
+        quote! {
+            let form_id_prefix =
+                ::leptos::prelude::StoredValue::new(::admin_ui::next_control_id("ra-form"));
+        }
+    });
 
     let expanded = quote! {
         const _: () = {
@@ -1393,6 +1437,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 form: ::admin_forms::FormContext<#struct_name>,
             ) -> impl IntoView {
                 let form = ::leptos::prelude::StoredValue::new(form);
+                #form_id_binding
                 ::leptos::view! {
                     <div class="space-y-4">
                         #(#form_fields)*
@@ -1526,10 +1571,13 @@ mod tests {
         assert!(text.contains("aria_labelledby"));
         assert!(text.contains("described_by"));
         assert!(text.contains("requires a numeric ID"));
+        assert!(text.contains("next_control_id"));
+        assert!(text.contains("form_id_prefix"));
+        assert!(!text.contains("RecordId :: String (ref s)"));
     }
 
     #[test]
-    fn rejects_invalid_reference_annotations() {
+    fn rejects_invalid_reference_and_select_annotations() {
         let bad_type: DeriveInput = syn::parse_quote! {
             pub struct Bad {
                 #[admin(reference = "customers")]
@@ -1553,5 +1601,21 @@ mod tests {
             }
         };
         assert!(expand(&orphan_label).is_err());
+
+        let empty_select_list: DeriveInput = syn::parse_quote! {
+            pub struct EmptySelectList {
+                #[admin(select = "")]
+                pub tags: Vec<String>,
+            }
+        };
+        assert!(expand(&empty_select_list).is_err());
+
+        let blank_select_str: DeriveInput = syn::parse_quote! {
+            pub struct BlankSelectStr {
+                #[admin(select = " , , ")]
+                pub status: String,
+            }
+        };
+        assert!(expand(&blank_select_str).is_err());
     }
 }

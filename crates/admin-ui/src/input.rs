@@ -5,7 +5,8 @@ use crate::utils::FOCUS_RING;
 
 static CONTROL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn next_control_id(prefix: &str) -> String {
+/// Generates a unique, process-wide DOM element ID using `prefix`.
+pub fn next_control_id(prefix: &str) -> String {
     format!(
         "{prefix}-{}",
         CONTROL_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
