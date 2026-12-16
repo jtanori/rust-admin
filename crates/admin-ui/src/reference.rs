@@ -35,14 +35,60 @@ fn value_to_display(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Restricts which [`RecordId`] variants [`ReferenceAutocompleteInput`]
+/// displays and accepts so typed foreign-key fields round-trip without losing
+/// their variant or empty-sentinel meaning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReferenceIdFilter {
+    /// Accept any [`RecordId`] (`RecordId` / `Option<RecordId>` fields).
+    #[default]
+    Any,
+    /// Accept any native [`RecordId::Number`] (`Option<u64>` fields).
+    Number,
+    /// Accept non-zero native [`RecordId::Number`] (bare `u64` fields where `0`
+    /// denotes an unset reference).
+    NonZeroNumber,
+    /// Accept only native [`RecordId::String`] (`String` / `Option<String>`
+    /// fields) so numeric IDs are never coerced into strings that fail exact-ID
+    /// lookup.
+    String,
+}
+
+impl ReferenceIdFilter {
+    /// Returns `true` when `id` matches this filter.
+    pub fn accepts(self, id: &RecordId) -> bool {
+        match (self, id) {
+            (Self::Any, _) | (Self::Number, RecordId::Number(_)) => true,
+            (Self::NonZeroNumber, RecordId::Number(n)) => *n != 0,
+            (Self::String, RecordId::String(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Extracts `(id, display_label)` from a raw JSON record returned by a
-/// `DataProvider`.
+/// `DataProvider`, reading the primary key from `"id"`.
 pub fn extract_reference_option(
     record: &serde_json::Value,
     label_field: Option<&str>,
 ) -> Option<ReferenceOption> {
+    extract_reference_option_with_id(record, "id", label_field)
+}
+
+/// Extracts `(id, display_label)` from a raw JSON record returned by a
+/// `DataProvider`, reading the primary key from `id_field`.
+pub fn extract_reference_option_with_id(
+    record: &serde_json::Value,
+    id_field: &str,
+    label_field: Option<&str>,
+) -> Option<ReferenceOption> {
     let map = record.as_object()?;
-    let id = match map.get("id")? {
+    let id_key = if id_field.trim().is_empty() {
+        "id"
+    } else {
+        id_field.trim()
+    };
+    let id = match map.get(id_key)? {
         serde_json::Value::Number(num) => num
             .as_u64()
             .map(RecordId::Number)
@@ -73,18 +119,11 @@ pub fn extract_reference_option(
 pub(crate) fn extract_matching_reference_label(
     record: &serde_json::Value,
     expected_id: &RecordId,
+    id_field: &str,
     label_field: Option<&str>,
 ) -> Option<String> {
-    let option = extract_reference_option(record, label_field)?;
+    let option = extract_reference_option_with_id(record, id_field, label_field)?;
     (option.id == *expected_id).then_some(option.label)
-}
-
-/// Returns `true` when `id` can be stored by the target field without changing
-/// its variant or formatting. When `numeric_only` is set (for `u64` /
-/// `Option<u64>` foreign keys), only native [`RecordId::Number`] values are
-/// accepted so string IDs like `"0042"` are never silently coerced to `42`.
-pub(crate) fn is_compatible_reference_id(id: &RecordId, numeric_only: bool) -> bool {
-    !numeric_only || matches!(id, RecordId::Number(_))
 }
 
 /// Returns `true` when a still-current async request (`token == latest`)
@@ -118,19 +157,23 @@ pub(crate) fn has_more_pages(
     fetched < total
 }
 
-/// Appends newly fetched `incoming` options to `existing`, skipping IDs already
-/// tracked in `seen` so shifting rows across pages do not duplicate entries
-/// without rebuilding the deduplication index on every page.
-pub(crate) fn merge_reference_page(
-    existing: &mut Vec<ReferenceOption>,
+/// Filters `incoming` options against `seen`, assigning consecutive indices
+/// starting at `start_idx` and returning only the newly added `(index, Arc)`
+/// entries so callers can extend the list without re-indexing or cloning
+/// previously loaded rows.
+pub(crate) fn collect_new_reference_rows(
+    start_idx: usize,
     seen: &mut HashSet<RecordId>,
     incoming: Vec<ReferenceOption>,
-) {
+) -> Vec<(usize, Arc<ReferenceOption>)> {
+    let mut added = Vec::new();
     for option in incoming {
         if seen.insert(option.id.clone()) {
-            existing.push(option);
+            let idx = start_idx + added.len();
+            added.push((idx, Arc::new(option)));
         }
     }
+    added
 }
 
 /// Computes the next highlighted dropdown index for ArrowUp / ArrowDown wrapping.
@@ -223,6 +266,10 @@ pub fn ReferenceAutocompleteInput(
     #[prop(into)] resource: String,
     #[prop(into)] value: Signal<Option<RecordId>>,
     #[prop(into)] on_change: Callback<Option<RecordId>>,
+    /// Serialized primary-key property name on the target resource (defaults to
+    /// `"id"` for resources using `#[admin(id)] id: ...`).
+    #[prop(default = "id".to_string(), into)]
+    id_field: String,
     #[prop(into, optional)] label_field: Option<String>,
     #[prop(optional)] provider: Option<SharedProvider>,
     /// Optional reactive source-epoch signal (for example from a resilient
@@ -230,11 +277,10 @@ pub fn ReferenceAutocompleteInput(
     /// without a [`QueryClient`] cache invalidation.
     #[prop(into, optional)]
     source_epoch: Option<Signal<u64>>,
-    /// When `true`, only native [`RecordId::Number`] values are shown and
-    /// selectable, preventing incompatible or lossy string-ID selections (such
-    /// as `"0042"` → `42`) on integer foreign-key fields.
-    #[prop(default = false)]
-    numeric_only: bool,
+    /// Restricts which [`RecordId`] variants are offered and selectable so
+    /// typed foreign-key fields round-trip without coercion or sentinel loss.
+    #[prop(default = ReferenceIdFilter::Any)]
+    id_filter: ReferenceIdFilter,
     #[prop(into, optional)] placeholder: Option<String>,
     #[prop(into, optional)] on_blur: Option<Callback<()>>,
     #[prop(into, optional)] id: Option<String>,
@@ -251,6 +297,12 @@ pub fn ReferenceAutocompleteInput(
         use_context::<QueryClient>().map(|client| client.invalidation_revision);
 
     let resource_value = StoredValue::new(resource.clone());
+    let normalized_id_field = id_field.trim();
+    let id_field_value = StoredValue::new(if normalized_id_field.is_empty() {
+        "id".to_string()
+    } else {
+        normalized_id_field.to_string()
+    });
     let label_field_value = StoredValue::new(label_field);
     let page_limit = page_size.clamp(1, 100);
 
@@ -269,8 +321,11 @@ pub fn ReferenceAutocompleteInput(
     let page = RwSignal::new(1u64);
     let has_more = RwSignal::new(false);
     let total_count = RwSignal::new(Option::<u64>::None);
-    let options = RwSignal::new(Vec::<ReferenceOption>::new());
+    // Append-only `(index, Arc<ReferenceOption>)` within each `list_generation`
+    // so keyed `<For>` reuses already-rendered rows without cloning strings.
+    let options = RwSignal::new(Vec::<(usize, Arc<ReferenceOption>)>::new());
     let seen_option_ids = StoredValue::new(HashSet::<RecordId>::new());
+    let list_generation = StoredValue::new(0u64);
     // `(source_epoch, invalidation_revision, query)` under which `options` were loaded.
     let options_generation = RwSignal::new(Option::<(u64, u64, String)>::None);
     // `(id, label, source_epoch, invalidation_revision)` for the selected value.
@@ -320,6 +375,16 @@ pub fn ReferenceAutocompleteInput(
         }
     };
 
+    let reset_options = move || {
+        seen_option_ids.update_value(HashSet::clear);
+        list_generation.update_value(|generation| *generation = generation.wrapping_add(1));
+        options.set(Vec::new());
+        options_generation.set(None);
+        highlighted.set(None);
+        has_more.set(false);
+        total_count.set(None);
+    };
+
     // Drop cached options and labels whenever the global query cache invalidates
     // or an optional reactive `source_epoch` signal advances.
     Effect::new(move |prev: Option<(u64, u64)>| {
@@ -328,15 +393,10 @@ pub fn ReferenceAutocompleteInput(
         if prev.is_some_and(|prior| prior != (rev, ext_epoch)) {
             search_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
             resolve_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
-            options.set(Vec::new());
-            seen_option_ids.update_value(HashSet::clear);
-            options_generation.set(None);
+            reset_options();
             resolved.set(None);
             page.set(1);
-            has_more.set(false);
-            total_count.set(None);
             error.set(None);
-            highlighted.set(None);
             loading.set(false);
         }
         (rev, ext_epoch)
@@ -374,8 +434,8 @@ pub fn ReferenceAutocompleteInput(
         if options_match_source {
             if let Some(found) = options.with_untracked(|list| {
                 list.iter()
-                    .find(|option| option.id == id)
-                    .map(|option| option.label.clone())
+                    .find(|(_, option)| option.id == id)
+                    .map(|(_, option)| option.label.clone())
             }) {
                 // Supersede any in-flight lookup before storing the cached label.
                 resolve_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst));
@@ -387,6 +447,7 @@ pub fn ReferenceAutocompleteInput(
         let counter = resolve_seq.get_value();
         let token = counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let target_resource = resource_value.get_value();
+        let target_id_field = id_field_value.get_value();
         let target_label_field = label_field_value.get_value();
         let id_for_fetch = id.clone();
 
@@ -416,6 +477,7 @@ pub fn ReferenceAutocompleteInput(
                 if let Some(label) = extract_matching_reference_label(
                     &record,
                     &id_for_fetch,
+                    &target_id_field,
                     target_label_field.as_deref(),
                 ) {
                     let _ = resolved.try_set(Some((id_for_fetch, label, start_epoch, rev)));
@@ -460,12 +522,7 @@ pub fn ReferenceAutocompleteInput(
                 page.set(1);
                 return;
             }
-            options.set(Vec::new());
-            seen_option_ids.update_value(HashSet::clear);
-            options_generation.set(None);
-            highlighted.set(None);
-            has_more.set(false);
-            total_count.set(None);
+            reset_options();
         }
         if resolved.with_untracked(|slot| {
             slot.as_ref()
@@ -485,10 +542,21 @@ pub fn ReferenceAutocompleteInput(
             debounce_ms
         };
         let target_resource = resource_value.get_value();
+        let target_id_field = id_field_value.get_value();
         let target_label_field = label_field_value.get_value();
         let query_for_request = term.clone();
 
         leptos::task::spawn_local(async move {
+            let try_reset_options = || {
+                let _ = seen_option_ids.try_update_value(HashSet::clear);
+                let _ = list_generation
+                    .try_update_value(|generation| *generation = generation.wrapping_add(1));
+                let _ = options.try_set(Vec::new());
+                let _ = options_generation.try_set(None);
+                let _ = highlighted.try_set(None);
+                let _ = has_more.try_set(false);
+                let _ = total_count.try_set(None);
+            };
             let clear_stale_search_state = |latest: u64, live_epoch: u64| {
                 let clear_options = options_generation
                     .try_with_untracked(|slot| {
@@ -498,12 +566,7 @@ pub fn ReferenceAutocompleteInput(
                     })
                     .unwrap_or(false);
                 if clear_options {
-                    let _ = options.try_set(Vec::new());
-                    let _ = seen_option_ids.try_update_value(HashSet::clear);
-                    let _ = options_generation.try_set(None);
-                    let _ = highlighted.try_set(None);
-                    let _ = has_more.try_set(false);
-                    let _ = total_count.try_set(None);
+                    try_reset_options();
                 }
                 clear_resolved_if_stale(token, latest, live_epoch);
             };
@@ -566,16 +629,25 @@ pub fn ReferenceAutocompleteInput(
                         .data
                         .iter()
                         .filter_map(|record| {
-                            extract_reference_option(record, target_label_field.as_deref())
+                            extract_reference_option_with_id(
+                                record,
+                                &target_id_field,
+                                target_label_field.as_deref(),
+                            )
                         })
-                        .filter(|option| is_compatible_reference_id(&option.id, numeric_only))
+                        .filter(|option| id_filter.accepts(&option.id))
                         .collect();
                     let more = has_more_pages(effective_page, page_limit, raw_len, total);
                     if appending {
-                        let _ = seen_option_ids.try_update_value(|seen| {
-                            let _ =
-                                options.try_update(|list| merge_reference_page(list, seen, parsed));
-                        });
+                        let start_idx = options.try_with_untracked(Vec::len).unwrap_or(0);
+                        let added = seen_option_ids
+                            .try_update_value(|seen| {
+                                collect_new_reference_rows(start_idx, seen, parsed)
+                            })
+                            .unwrap_or_default();
+                        if !added.is_empty() {
+                            let _ = options.try_update(|list| list.extend(added));
+                        }
                         if highlighted.try_get_untracked().flatten().is_none()
                             && options
                                 .try_with_untracked(|list| !list.is_empty())
@@ -584,11 +656,13 @@ pub fn ReferenceAutocompleteInput(
                             let _ = highlighted.try_set(Some(0));
                         }
                     } else {
-                        let mut fresh = Vec::with_capacity(parsed.len());
                         let mut fresh_seen = HashSet::with_capacity(parsed.len());
-                        merge_reference_page(&mut fresh, &mut fresh_seen, parsed);
+                        let fresh = collect_new_reference_rows(0, &mut fresh_seen, parsed);
                         let next_highlight = (!fresh.is_empty()).then_some(0);
                         let _ = seen_option_ids.try_update_value(|slot| *slot = fresh_seen);
+                        let _ = list_generation.try_update_value(|generation| {
+                            *generation = generation.wrapping_add(1);
+                        });
                         let _ = options.try_set(fresh);
                         let _ = highlighted.try_set(next_highlight);
                     }
@@ -598,12 +672,7 @@ pub fn ReferenceAutocompleteInput(
                 }
                 Err(err) => {
                     if !appending {
-                        let _ = options.try_set(Vec::new());
-                        let _ = seen_option_ids.try_update_value(HashSet::clear);
-                        let _ = options_generation.try_set(None);
-                        let _ = highlighted.try_set(None);
-                        let _ = has_more.try_set(false);
-                        let _ = total_count.try_set(None);
+                        try_reset_options();
                     }
                     let _ = error.try_set(Some(err.to_string()));
                 }
@@ -631,8 +700,8 @@ pub fn ReferenceAutocompleteInput(
         if matches_source {
             if let Some(label) = options.with(|list| {
                 list.iter()
-                    .find(|option| option.id == id)
-                    .map(|option| option.label.clone())
+                    .find(|(_, option)| option.id == id)
+                    .map(|(_, option)| option.label.clone())
             }) {
                 return label;
             }
@@ -646,7 +715,7 @@ pub fn ReferenceAutocompleteInput(
     };
 
     let select_option = move |option: ReferenceOption| {
-        if is_disabled_untracked() || !is_compatible_reference_id(&option.id, numeric_only) {
+        if is_disabled_untracked() || !id_filter.accepts(&option.id) {
             return;
         }
         let epoch = current_epoch();
@@ -661,13 +730,8 @@ pub fn ReferenceAutocompleteInput(
                 slot.as_ref()
                     .is_some_and(|(e, r, _)| *e != epoch || *r != rev)
             });
-            options.set(Vec::new());
-            seen_option_ids.update_value(HashSet::clear);
-            options_generation.set(None);
-            highlighted.set(None);
+            reset_options();
             page.set(1);
-            has_more.set(false);
-            total_count.set(None);
             if source_changed {
                 resolved.set(None);
                 error.set(Some(
@@ -771,13 +835,8 @@ pub fn ReferenceAutocompleteInput(
                         query.set(next_query);
                         // Immediately invalidate options produced by the previous query so
                         // Enter or pointer clicks during debounce cannot select stale results.
-                        options.set(Vec::new());
-                        seen_option_ids.update_value(HashSet::clear);
-                        options_generation.set(None);
-                        highlighted.set(None);
+                        reset_options();
                         page.set(1);
-                        has_more.set(false);
-                        total_count.set(None);
                         error.set(None);
                         if !open.get_untracked() && !is_disabled_untracked() {
                             open.set(true);
@@ -826,7 +885,9 @@ pub fn ReferenceAutocompleteInput(
                                 return;
                             }
                             let chosen = highlighted.get_untracked().and_then(|idx| {
-                                options.with_untracked(|list| list.get(idx).cloned())
+                                options.with_untracked(|list| {
+                                    list.get(idx).map(|(_, option)| (**option).clone())
+                                })
                             });
                             if let Some(option) = chosen {
                                 select_option(option);
@@ -890,13 +951,10 @@ pub fn ReferenceAutocompleteInput(
                         class="absolute left-0 right-0 z-40 mt-1 max-h-56 overflow-y-auto rounded-md border border-zinc-200 bg-white p-1 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
                     >
                         {move || {
-                            let list = options.get();
-                            let err_msg = error.get();
-                            let is_loading = loading.get();
-                            let more = has_more.get();
-                            let total = total_count.get();
-
-                            if list.is_empty() {
+                            options.with(Vec::is_empty).then(|| {
+                                let err_msg = error.get();
+                                let is_loading = loading.get();
+                                let more = has_more.get();
                                 if let Some(message) = err_msg {
                                     return view! {
                                         <div class="flex items-center justify-between gap-2 px-2 py-2 text-rose-600 dark:text-rose-400">
@@ -920,7 +978,7 @@ pub fn ReferenceAutocompleteInput(
                                 } else {
                                     "No matching records."
                                 };
-                                return view! {
+                                view! {
                                     <div>
                                         <div class="px-2 py-2 text-zinc-400">{status}</div>
                                         {(more && !is_loading).then(|| view! {
@@ -939,98 +997,112 @@ pub fn ReferenceAutocompleteInput(
                                         })}
                                     </div>
                                 }
-                                .into_any();
-                            }
+                                .into_any()
+                            })
+                        }}
 
-                            let loaded_len = list.len();
-                            let current_id = value.get();
-                            let prefix = listbox_id.get_value();
-                            let rows = list
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, option)| {
-                                    let option_id = format!("{prefix}-opt-{idx}");
-                                    let is_selected = current_id.as_ref() == Some(&option.id);
-                                    let display_id = option.id.to_string();
-                                    let display_label = option.label.clone();
-                                    let option_for_click = option;
-                                    view! {
-                                        <button
-                                            id=option_id
-                                            type="button"
-                                            role="option"
-                                            aria-selected=if is_selected { "true" } else { "false" }
-                                            class=move || {
-                                                let active = highlighted.get() == Some(idx);
-                                                let tone = if active {
-                                                    "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
-                                                } else if is_selected {
-                                                    "bg-zinc-100 font-medium text-zinc-900 dark:bg-zinc-800 dark:text-zinc-50"
-                                                } else {
-                                                    "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                                                };
-                                                format!(
-                                                    "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left {tone}"
-                                                )
+                        <For
+                            each=move || options.get()
+                            key=move |(_, option)| (list_generation.get_value(), option.id.clone())
+                            children=move |(idx, option)| {
+                                let option_id =
+                                    listbox_id.with_value(|prefix| format!("{prefix}-opt-{idx}"));
+                                let id_for_aria = option.id.clone();
+                                let id_for_class = option.id.clone();
+                                let display_id = option.id.to_string();
+                                let display_label = option.label.clone();
+                                let option_for_click = option;
+                                view! {
+                                    <button
+                                        id=option_id
+                                        type="button"
+                                        role="option"
+                                        aria-selected=move || {
+                                            if value.with(|v| v.as_ref() == Some(&id_for_aria)) {
+                                                "true"
+                                            } else {
+                                                "false"
                                             }
-                                            on:mouseenter=move |_| highlighted.set(Some(idx))
-                                            on:mousedown=move |event| event.prevent_default()
-                                            on:click=move |_| select_option(option_for_click.clone())
-                                        >
-                                            <span class="truncate">{display_label}</span>
-                                            <span class="shrink-0 font-mono text-[10px] text-zinc-400">
-                                                "#" {display_id}
-                                            </span>
-                                        </button>
-                                    }
-                                })
-                                .collect_view();
-
-                            let has_page_error = err_msg.is_some();
-                            view! {
-                                <div>
-                                    {rows}
-                                    {err_msg.map(|message| view! {
-                                        <div class="mt-1 flex items-center justify-between gap-2 border-t border-zinc-100 px-2 py-1.5 text-rose-600 dark:border-zinc-800 dark:text-rose-400">
-                                            <span class="truncate">{message}</span>
-                                            <button
-                                                type="button"
-                                                class="shrink-0 cursor-pointer underline"
-                                                on:mousedown=move |event| event.prevent_default()
-                                                on:click=move |_| trigger_retry()
-                                            >
-                                                "Retry"
-                                            </button>
-                                        </div>
-                                    })}
-                                    {(more && !has_page_error).then(|| {
-                                        let footer_label = if is_loading {
-                                            "Loading more…".to_string()
-                                        } else if let Some(total_rows) = total {
-                                            format!("Load more ({loaded_len} of {total_rows})")
-                                        } else {
-                                            "Load more".to_string()
-                                        };
-                                        view! {
-                                            <button
-                                                type="button"
-                                                disabled=is_loading
-                                                class="mt-1 w-full cursor-pointer rounded border-t border-zinc-100 px-2 py-1.5 text-center text-[11px] font-medium text-indigo-600 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-800 dark:text-indigo-400 dark:hover:bg-zinc-800"
-                                                on:mousedown=move |event| event.prevent_default()
-                                                on:click=move |_| {
-                                                    if !loading.get_untracked() && has_more.get_untracked() {
-                                                        error.set(None);
-                                                        page.update(|current| *current = current.saturating_add(1));
-                                                    }
-                                                }
-                                            >
-                                                {footer_label}
-                                            </button>
                                         }
-                                    })}
-                                </div>
+                                        class=move || {
+                                            let active = highlighted.get() == Some(idx);
+                                            let is_selected =
+                                                value.with(|v| v.as_ref() == Some(&id_for_class));
+                                            let tone = if active {
+                                                "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                                            } else if is_selected {
+                                                "bg-zinc-100 font-medium text-zinc-900 dark:bg-zinc-800 dark:text-zinc-50"
+                                            } else {
+                                                "text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                                            };
+                                            format!(
+                                                "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left {tone}"
+                                            )
+                                        }
+                                        on:mouseenter=move |_| highlighted.set(Some(idx))
+                                        on:mousedown=move |event| event.prevent_default()
+                                        on:click=move |_| select_option((*option_for_click).clone())
+                                    >
+                                        <span class="truncate">{display_label}</span>
+                                        <span class="shrink-0 font-mono text-[10px] text-zinc-400">
+                                            "#" {display_id}
+                                        </span>
+                                    </button>
+                                }
                             }
-                            .into_any()
+                        />
+
+                        {move || {
+                            let loaded_len = options.with(Vec::len);
+                            (loaded_len > 0).then(|| {
+                                let err_msg = error.get();
+                                let has_page_error = err_msg.is_some();
+                                let is_loading = loading.get();
+                                let more = has_more.get();
+                                let total = total_count.get();
+                                view! {
+                                    <div>
+                                        {err_msg.map(|message| view! {
+                                            <div class="mt-1 flex items-center justify-between gap-2 border-t border-zinc-100 px-2 py-1.5 text-rose-600 dark:border-zinc-800 dark:text-rose-400">
+                                                <span class="truncate">{message}</span>
+                                                <button
+                                                    type="button"
+                                                    class="shrink-0 cursor-pointer underline"
+                                                    on:mousedown=move |event| event.prevent_default()
+                                                    on:click=move |_| trigger_retry()
+                                                >
+                                                    "Retry"
+                                                </button>
+                                            </div>
+                                        })}
+                                        {(more && !has_page_error).then(|| {
+                                            let footer_label = if is_loading {
+                                                "Loading more…".to_string()
+                                            } else if let Some(total_rows) = total {
+                                                format!("Load more ({loaded_len} of {total_rows})")
+                                            } else {
+                                                "Load more".to_string()
+                                            };
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    disabled=is_loading
+                                                    class="mt-1 w-full cursor-pointer rounded border-t border-zinc-100 px-2 py-1.5 text-center text-[11px] font-medium text-indigo-600 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-800 dark:text-indigo-400 dark:hover:bg-zinc-800"
+                                                    on:mousedown=move |event| event.prevent_default()
+                                                    on:click=move |_| {
+                                                        if !loading.get_untracked() && has_more.get_untracked() {
+                                                            error.set(None);
+                                                            page.update(|current| *current = current.saturating_add(1));
+                                                        }
+                                                    }
+                                                >
+                                                    {footer_label}
+                                                </button>
+                                            }
+                                        })}
+                                    </div>
+                                }
+                            })
                         }}
                     </div>
                 })
@@ -1106,43 +1178,72 @@ mod tests {
     fn extract_matching_reference_label_rejects_mismatched_id() {
         let record = json!({"id": "item", "name": "Wrong Record"});
         assert_eq!(
-            extract_matching_reference_label(&record, &RecordId::String("item#1".into()), None),
+            extract_matching_reference_label(
+                &record,
+                &RecordId::String("item#1".into()),
+                "id",
+                None
+            ),
             None
         );
         assert_eq!(
-            extract_matching_reference_label(&record, &RecordId::String("item".into()), None),
+            extract_matching_reference_label(&record, &RecordId::String("item".into()), "id", None),
             Some("Wrong Record".into())
         );
         let numeric = json!({"id": 7, "name": "Acme"});
         assert_eq!(
-            extract_matching_reference_label(&numeric, &RecordId::Number(7), None),
+            extract_matching_reference_label(&numeric, &RecordId::Number(7), "id", None),
             Some("Acme".into())
         );
         assert_eq!(
-            extract_matching_reference_label(&numeric, &RecordId::String("7".into()), None),
+            extract_matching_reference_label(&numeric, &RecordId::String("7".into()), "id", None),
+            None
+        );
+        // Custom serialized primary-key field name (e.g. `#[admin(id)] sku: String`).
+        let by_sku = json!({"sku": "A-1", "title": "Widget"});
+        assert_eq!(
+            extract_reference_option_with_id(&by_sku, "sku", Some("title")),
+            Some(ReferenceOption {
+                id: RecordId::String("A-1".into()),
+                label: "Widget".into(),
+            })
+        );
+        assert_eq!(
+            extract_matching_reference_label(
+                &by_sku,
+                &RecordId::String("A-1".into()),
+                "sku",
+                Some("title")
+            ),
+            Some("Widget".into())
+        );
+        assert_eq!(
+            extract_matching_reference_label(
+                &by_sku,
+                &RecordId::String("A-1".into()),
+                "id",
+                Some("title")
+            ),
             None
         );
     }
 
     #[test]
-    fn numeric_compatibility_and_pagination_helpers_behave_safely() {
-        assert!(is_compatible_reference_id(&RecordId::Number(7), true));
-        assert!(!is_compatible_reference_id(
-            &RecordId::String("42".into()),
-            true
-        ));
-        assert!(!is_compatible_reference_id(
-            &RecordId::String("0042".into()),
-            true
-        ));
-        assert!(!is_compatible_reference_id(
-            &RecordId::String("ext-1".into()),
-            true
-        ));
-        assert!(is_compatible_reference_id(
-            &RecordId::String("ext-1".into()),
-            false
-        ));
+    fn id_filter_and_pagination_helpers_behave_safely() {
+        assert!(ReferenceIdFilter::Any.accepts(&RecordId::Number(0)));
+        assert!(ReferenceIdFilter::Any.accepts(&RecordId::String("ext-1".into())));
+
+        assert!(ReferenceIdFilter::Number.accepts(&RecordId::Number(0)));
+        assert!(ReferenceIdFilter::Number.accepts(&RecordId::Number(7)));
+        assert!(!ReferenceIdFilter::Number.accepts(&RecordId::String("42".into())));
+        assert!(!ReferenceIdFilter::Number.accepts(&RecordId::String("0042".into())));
+
+        assert!(!ReferenceIdFilter::NonZeroNumber.accepts(&RecordId::Number(0)));
+        assert!(ReferenceIdFilter::NonZeroNumber.accepts(&RecordId::Number(7)));
+        assert!(!ReferenceIdFilter::NonZeroNumber.accepts(&RecordId::String("7".into())));
+
+        assert!(ReferenceIdFilter::String.accepts(&RecordId::String("ext-1".into())));
+        assert!(!ReferenceIdFilter::String.accepts(&RecordId::Number(42)));
 
         assert!(has_more_pages(1, 20, 20, 21));
         assert!(!has_more_pages(2, 20, 1, 21));
@@ -1153,18 +1254,17 @@ mod tests {
         assert!(!should_clear_stale_epoch_entry(2, 2, 2, 2));
         assert!(should_clear_stale_epoch_entry(1, 1, 1, 2));
 
-        let mut merged = Vec::new();
         let mut seen = HashSet::new();
-        merge_reference_page(
-            &mut merged,
+        let mut merged = collect_new_reference_rows(
+            0,
             &mut seen,
             vec![ReferenceOption {
                 id: RecordId::Number(1),
                 label: "One".into(),
             }],
         );
-        merge_reference_page(
-            &mut merged,
+        let page2 = collect_new_reference_rows(
+            merged.len(),
             &mut seen,
             vec![
                 ReferenceOption {
@@ -1181,10 +1281,14 @@ mod tests {
                 },
             ],
         );
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].0, 1);
+        assert_eq!(page2[1].0, 2);
+        merged.extend(page2);
         assert_eq!(merged.len(), 3);
         assert_eq!(seen.len(), 3);
-        assert_eq!(merged[0].label, "One");
-        assert_eq!(merged[1].id, RecordId::String("1".into()));
-        assert_eq!(merged[2].id, RecordId::Number(2));
+        assert_eq!(merged[0].1.label, "One");
+        assert_eq!(merged[1].1.id, RecordId::String("1".into()));
+        assert_eq!(merged[2].1.id, RecordId::Number(2));
     }
 }

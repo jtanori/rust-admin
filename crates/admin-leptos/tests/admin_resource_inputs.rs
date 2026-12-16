@@ -143,15 +143,16 @@ fn field_value_and_set_field_value_round_trip_new_types() {
     assert!(ticket.set_field_value("org_id", ""));
     assert_eq!(ticket.org_id, None);
 
-    assert!(ticket.set_field_value("parent_ticket", "99"));
-    assert_eq!(ticket.parent_ticket, Some(RecordId::Number(99)));
-    assert!(ticket.set_field_value("parent_ticket", "ext-abc"));
-    assert_eq!(
-        ticket.parent_ticket,
-        Some(RecordId::String("ext-abc".to_string()))
-    );
-    assert!(ticket.set_field_value("parent_ticket", ""));
-    assert_eq!(ticket.parent_ticket, None);
+    // Untyped `RecordId` / `Option<RecordId>` references reject plain-text
+    // `set_field_value` writes so numeric-looking strings cannot lose their
+    // `RecordId::String` variant; `field_value` still formats the existing ID.
+    ticket.parent_ticket = Some(RecordId::String("0042".to_string()));
+    assert_eq!(ticket.field_value("parent_ticket"), "0042");
+    for raw in ["0042", "99", "ext-abc", ""] {
+        assert!(!ticket.set_field_value("parent_ticket", raw));
+        assert_eq!(ticket.parent_ticket, Some(RecordId::String("0042".into())));
+    }
+    ticket.parent_ticket = None;
 
     assert!(ticket.set_field_value("escalated", "true"));
     assert!(ticket.escalated);
@@ -266,10 +267,21 @@ fn validate_and_setter_enforce_required_nullable_bool_and_nonblank_min_length() 
     assert!(approval.set_field_value("org_slug", "beta"));
     assert_eq!(approval.org_slug.as_deref(), Some("beta"));
 
-    assert!(!approval.set_field_value("target_ref", "  "));
-    assert_eq!(approval.target_ref, Some(RecordId::String("t-1".into())));
-    assert!(approval.set_field_value("target_ref", "t-2"));
-    assert_eq!(approval.target_ref, Some(RecordId::String("t-2".into())));
+    // Required `Option<RecordId>` rejects blank string IDs while accepting `Number(0)`.
+    approval.target_ref = Some(RecordId::String("   ".into()));
+    let blank_ref_errors =
+        Approval::validate_resource(&approval).expect_err("blank RecordId string should fail");
+    assert!(blank_ref_errors.contains_key("target_ref"));
+    approval.target_ref = Some(RecordId::Number(0));
+    let zero_ref_errors = Approval::validate_resource(&approval).expect_err("steps still invalid");
+    assert!(!zero_ref_errors.contains_key("target_ref"));
+    approval.target_ref = Some(RecordId::String("t-1".into()));
+
+    // Untyped `Option<RecordId>` rejects all plain-text `set_field_value` writes.
+    for raw in ["  ", "t-2", "0042"] {
+        assert!(!approval.set_field_value("target_ref", raw));
+        assert_eq!(approval.target_ref, Some(RecordId::String("t-1".into())));
+    }
 
     // Required non-optional `u64` reference also rejects clearing to `0`.
     let mut ticket = Ticket {
