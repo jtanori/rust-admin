@@ -22,6 +22,17 @@ use thiserror::Error;
 /// 0.8 must be `Send + Sync`.
 pub type SharedProvider = Arc<dyn DataProvider + Send + Sync>;
 
+/// Verified identity the server passes into custom-action dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcCaller {
+    /// The role the router authenticated for this request — session mode
+    /// reads it from the signed session, never from a client assertion.
+    pub role: crate::auth::Role,
+    /// Session user id when signed sessions identified the caller;
+    /// `None` in development-header mode.
+    pub subject: Option<String>,
+}
+
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum DataError {
     #[error("Resource not found: {0}")]
@@ -191,6 +202,23 @@ pub trait DataProvider: 'static {
         Err(DataError::Custom(format!(
             "RPC action '{action}' is not supported by this provider"
         )))
+    }
+
+    /// Like [`DataProvider::invoke_rpc_raw`], but receives the verified
+    /// caller identity the router authenticated for the request.
+    ///
+    /// Providers that expose role- or user-scoped actions should override
+    /// this and enforce `caller` themselves; the default forwards to
+    /// [`DataProvider::invoke_rpc_raw`] without identity so existing
+    /// implementations keep working unchanged.
+    async fn invoke_rpc_as(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+        caller: RpcCaller,
+    ) -> Result<serde_json::Value, DataError> {
+        let _ = caller;
+        self.invoke_rpc_raw(action, payload).await
     }
 }
 
@@ -392,6 +420,15 @@ impl<P: DataProvider + ?Sized> DataProvider for std::rc::Rc<P> {
     ) -> Result<serde_json::Value, DataError> {
         (**self).invoke_rpc_raw(action, payload).await
     }
+
+    async fn invoke_rpc_as(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+        caller: RpcCaller,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self).invoke_rpc_as(action, payload, caller).await
+    }
 }
 
 #[async_trait(?Send)]
@@ -490,6 +527,15 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, DataError> {
         (**self).invoke_rpc_raw(action, payload).await
+    }
+
+    async fn invoke_rpc_as(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+        caller: RpcCaller,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self).invoke_rpc_as(action, payload, caller).await
     }
 }
 

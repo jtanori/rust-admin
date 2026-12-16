@@ -35,7 +35,7 @@ use admin_auth::{AuthMode, AuthService, SessionSigner};
 use admin_core::querying::{list_query_from_pairs, MAX_SORT_CHAIN};
 use admin_core::{
     AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, DataProvider, GetListResult,
-    RecordId, RestListQuery, Role, SharedProvider,
+    RecordId, RestListQuery, Role, RpcCaller, SharedProvider,
 };
 use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
 use axum::{
@@ -287,6 +287,8 @@ struct RpcJob {
     provider: SharedProvider,
     action: String,
     payload: serde_json::Value,
+    /// Verified identity the router authenticated for this request.
+    caller: RpcCaller,
     /// Dropped only when the job's task completes (see [`RpcState::semaphore`]).
     _permit: tokio::sync::OwnedSemaphorePermit,
     reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, DataError>>,
@@ -300,39 +302,54 @@ struct RpcJob {
 /// a channel. The runtime outlives individual calls: tasks a provider
 /// spawns with `tokio::spawn` keep running after the action returns
 /// instead of being cancelled by a dropped per-call runtime.
-fn rpc_executor() -> &'static tokio::sync::mpsc::UnboundedSender<RpcJob> {
+fn rpc_executor() -> Result<&'static tokio::sync::mpsc::UnboundedSender<RpcJob>, DataError> {
     static EXECUTOR: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcJob>> = OnceLock::new();
-    EXECUTOR.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RpcJob>();
-        std::thread::Builder::new()
-            .name("rust-admin-rpc".to_string())
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("rpc executor runtime");
-                runtime.block_on(async move {
-                    // `invoke_rpc_raw` futures are `?Send`, so jobs run via
-                    // `spawn_local` on this thread's LocalSet; the runtime
-                    // itself keeps provider-spawned `tokio::spawn` tasks
-                    // alive for the life of the process.
-                    let local = tokio::task::LocalSet::new();
-                    local
-                        .run_until(async move {
-                            while let Some(job) = rx.recv().await {
-                                tokio::task::spawn_local(async move {
-                                    let result =
-                                        job.provider.invoke_rpc_raw(&job.action, job.payload).await;
-                                    let _ = job.reply.send(result);
-                                });
-                            }
-                        })
-                        .await;
-                });
-            })
-            .expect("rpc executor thread");
-        tx
-    })
+    if let Some(tx) = EXECUTOR.get() {
+        return Ok(tx);
+    }
+    // Fallible startup: build the runtime and spawn the worker BEFORE
+    // publishing the sender, so a failed initialization is reported to
+    // this caller and retried by the next one instead of caching a
+    // disconnected channel that turns every later RPC into a 500.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RpcJob>();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| DataError::Custom(format!("rpc executor runtime: {error}")))?;
+    std::thread::Builder::new()
+        .name("rust-admin-rpc".to_string())
+        .spawn(move || {
+            runtime.block_on(async move {
+                // `invoke_rpc_*` futures are `?Send`, so jobs run via
+                // `spawn_local` on this thread's LocalSet; the runtime
+                // itself keeps provider-spawned `tokio::spawn` tasks alive
+                // for the life of the process.
+                let local = tokio::task::LocalSet::new();
+                local
+                    .run_until(async move {
+                        while let Some(job) = rx.recv().await {
+                            tokio::task::spawn_local(async move {
+                                // Edition-2021 precise capture: name the
+                                // permit so it moves into the task and is
+                                // held until the action finishes — the
+                                // four-action limit must cover execution,
+                                // not just dequeue.
+                                let _permit = job._permit;
+                                let result = job
+                                    .provider
+                                    .invoke_rpc_as(&job.action, job.payload, job.caller)
+                                    .await;
+                                let _ = job.reply.send(result);
+                            });
+                        }
+                    })
+                    .await;
+            });
+        })
+        .map_err(|error| DataError::Custom(format!("rpc executor thread: {error}")))?;
+    // Concurrent first calls may each build a worker; the loser's sender
+    // drops here, its receiver closes, and that thread exits immediately.
+    Ok(EXECUTOR.get_or_init(|| tx))
 }
 
 /// Enqueues an admitted action on the [`rpc_executor`] and awaits its
@@ -341,20 +358,33 @@ fn dispatch_rpc(
     provider: SharedProvider,
     action: String,
     payload: serde_json::Value,
+    caller: RpcCaller,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> impl std::future::Future<Output = Result<serde_json::Value, DataError>> + Send {
+) -> Result<
+    impl std::future::Future<Output = Result<serde_json::Value, DataError>> + Send,
+    (StatusCode, String),
+> {
+    let executor = rpc_executor().map_err(to_http)?;
     let (reply, rx) = tokio::sync::oneshot::channel();
-    let _ = rpc_executor().send(RpcJob {
-        provider,
-        action,
-        payload,
-        _permit: permit,
-        reply,
-    });
-    async move {
+    executor
+        .send(RpcJob {
+            provider,
+            action,
+            payload,
+            caller,
+            _permit: permit,
+            reply,
+        })
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rpc executor is not running".to_string(),
+            )
+        })?;
+    Ok(async move {
         rx.await
             .unwrap_or_else(|error| Err(DataError::Custom(format!("rpc dispatch failed: {error}"))))
-    }
+    })
 }
 
 /// Dispatches a custom action to the registered RPC provider.
@@ -395,11 +425,21 @@ async fn invoke_rpc(
         )
     })?;
 
+    let caller = RpcCaller {
+        role,
+        subject: state.auth.user(&headers).map(|user| user.id),
+    };
     let payload = request.payload.unwrap_or(serde_json::Value::Null);
-    dispatch_rpc(state.provider.clone(), request.action, payload, permit)
-        .await
-        .map(Json)
-        .map_err(to_http)
+    dispatch_rpc(
+        state.provider.clone(),
+        request.action,
+        payload,
+        caller,
+        permit,
+    )?
+    .await
+    .map(Json)
+    .map_err(to_http)
 }
 
 /// Builds the per-resource router with every CRUD and batch endpoint, backed by
@@ -408,6 +448,12 @@ pub fn create_admin_router<T>(backend: Arc<dyn StorageBackend<T>>, auth: auth::A
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
+    assert_ne!(
+        T::RESOURCE_NAME,
+        "_rpc",
+        "`_rpc` is reserved for custom-action dispatch (POST /api/_rpc); \
+         rename the resource before registering it"
+    );
     router_with_state(ResourceState {
         backend,
         auth: Arc::new(auth),
@@ -857,10 +903,20 @@ impl AdminAxumRouter {
     }
 
     /// Mounts `/api/{RESOURCE_NAME}` for `T` over the in-memory store.
+    ///
+    /// The name `_rpc` is reserved: `POST /api/_rpc` is the custom-action
+    /// endpoint, and allowing a resource there would make a client's RPC
+    /// envelope land in the collection-create route instead.
     pub fn register_resource<T>(mut self, seed: Vec<T>) -> Self
     where
         T: AdminResource + Serialize + DeserializeOwned,
     {
+        assert_ne!(
+            T::RESOURCE_NAME,
+            "_rpc",
+            "`_rpc` is reserved for custom-action dispatch (POST /api/_rpc); \
+             rename the resource before registering it"
+        );
         let path = format!("/api/{}", T::RESOURCE_NAME);
         let switchable = Arc::new(switch::SwitchableBackend::<T>::new(Arc::new(
             InMemoryBackend::new(seed.clone()),
@@ -1157,6 +1213,9 @@ mod tests {
         /// When set, the `slow` action parks on this watch channel until
         /// the test opens it (used to hold admission permits).
         gate: Option<Arc<tokio::sync::watch::Sender<bool>>>,
+        /// When set, the `slow` action increments it before parking so a
+        /// test can observe that the executor dequeued the job.
+        started: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
 
     #[async_trait::async_trait(?Send)]
@@ -1207,6 +1266,9 @@ mod tests {
                 "echo" => Ok(payload),
                 "boom" => Err(DataError::NotFound("widget".into())),
                 "slow" => {
+                    if let Some(started) = &self.started {
+                        started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     if let Some(gate) = &self.gate {
                         let mut rx = gate.subscribe();
                         if !*rx.borrow() {
@@ -1229,11 +1291,29 @@ mod tests {
                 _ => Err(DataError::Custom(format!("unknown action '{action}'"))),
             }
         }
+
+        async fn invoke_rpc_as(
+            &self,
+            action: &str,
+            payload: serde_json::Value,
+            caller: RpcCaller,
+        ) -> Result<serde_json::Value, DataError> {
+            if action == "whoami" {
+                return Ok(serde_json::json!({
+                    "role": caller.role.as_str(),
+                    "subject": caller.subject,
+                }));
+            }
+            self.invoke_rpc_raw(action, payload).await
+        }
     }
 
     fn app_with_rpc() -> Router {
         AdminAxumRouter::new()
-            .with_rpc_provider(Arc::new(EchoRpc { gate: None }))
+            .with_rpc_provider(Arc::new(EchoRpc {
+                gate: None,
+                started: None,
+            }))
             .allow_rpc_in_development()
             .register_resource(vec![Widget {
                 id: 1,
@@ -1285,7 +1365,10 @@ mod tests {
         // Provider registered, but no `allow_rpc_in_development`: the route
         // exists and must refuse to dispatch in development-header mode.
         let app = AdminAxumRouter::new()
-            .with_rpc_provider(Arc::new(EchoRpc { gate: None }))
+            .with_rpc_provider(Arc::new(EchoRpc {
+                gate: None,
+                started: None,
+            }))
             .register_resource(vec![Widget {
                 id: 1,
                 name: "Alpha".into(),
@@ -1353,6 +1436,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_passes_verified_identity_to_the_provider() {
+        let response = app_with_rpc()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/_rpc")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Editor")
+                    .body(Body::from(r#"{"action":"whoami","payload":null}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Development-header mode carries no session subject.
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({ "role": "Editor", "subject": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_admission_holds_permits_while_actions_run() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let _gate_rx = gate_rx;
+        let gate = Arc::new(gate_tx);
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = AdminAxumRouter::new()
+            .with_rpc_provider(Arc::new(EchoRpc {
+                gate: Some(gate.clone()),
+                started: Some(started.clone()),
+            }))
+            .allow_rpc_in_development()
+            .register_resource(vec![Widget {
+                id: 1,
+                name: "Alpha".into(),
+                status: "Active".into(),
+            }])
+            .into_router();
+
+        let mut tasks = Vec::new();
+        for _ in 0..MAX_CONCURRENT_RPC {
+            let app = app.clone();
+            tasks.push(tokio::spawn(async move {
+                post_rpc(app, r#"{"action":"slow","payload":{}}"#)
+                    .await
+                    .status()
+            }));
+        }
+
+        // Wait until the executor has DEQUEUED all four jobs (they are now
+        // running and — with the permit moved into the spawned future —
+        // still holding their admission permits).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(std::sync::atomic::Ordering::SeqCst) < MAX_CONCURRENT_RPC {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "executor never dequeued the four jobs"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // A fifth request must be rejected while the four still run.
+        let fifth = post_rpc(app.clone(), r#"{"action":"slow","payload":{}}"#).await;
+        assert_eq!(fifth.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        gate.send(true).unwrap();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
     async fn rpc_admission_is_bounded() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
         // Keep a receiver alive so `send` always succeeds.
@@ -1361,6 +1517,7 @@ mod tests {
         let app = AdminAxumRouter::new()
             .with_rpc_provider(Arc::new(EchoRpc {
                 gate: Some(gate.clone()),
+                started: None,
             }))
             .allow_rpc_in_development()
             .register_resource(vec![Widget {

@@ -280,6 +280,17 @@ impl<P: DataProvider> DataProvider for LifecycleDataProvider<P> {
     async fn invoke_rpc_raw(&self, action: &str, payload: Value) -> Result<Value, DataError> {
         self.inner.invoke_rpc_raw(action, payload).await
     }
+
+    async fn invoke_rpc_as(
+        &self,
+        action: &str,
+        payload: Value,
+        caller: crate::data_provider::RpcCaller,
+    ) -> Result<Value, DataError> {
+        // Forward the identity-aware entry point directly: routing through
+        // `invoke_rpc_raw` here would skip an inner override of this method.
+        self.inner.invoke_rpc_as(action, payload, caller).await
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +441,42 @@ mod tests {
                 .push(format!("inner:rpc:{action}:{payload}"));
             Ok(json!({ "ok": true, "echo": payload }))
         }
+
+        async fn invoke_rpc_as(
+            &self,
+            action: &str,
+            _payload: Value,
+            caller: crate::data_provider::RpcCaller,
+        ) -> Result<Value, DataError> {
+            self.events.lock().unwrap().push(format!(
+                "inner:rpc_as:{action}:{}:{}",
+                caller.role.as_str(),
+                caller.subject.as_deref().unwrap_or("-")
+            ));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[test]
+    fn invoke_rpc_as_forwards_the_verified_caller_to_an_inner_override() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let wrapped = LifecycleDataProvider::new(StubProvider::with_events(events.clone(), vec![]));
+        let caller = crate::data_provider::RpcCaller {
+            role: crate::auth::Role::Admin,
+            subject: Some("user-7".into()),
+        };
+
+        let reply =
+            block_on_ready(wrapped.invoke_rpc_as("orders.refund", json!({ "id": 1 }), caller))
+                .expect("rpc_as succeeds");
+
+        assert_eq!(reply, json!({ "ok": true }));
+        // The identity-aware entry point must reach an inner override of
+        // `invoke_rpc_as` itself, not slip through `invoke_rpc_raw`.
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["inner:rpc_as:orders.refund:Admin:user-7"]
+        );
     }
 
     #[test]
