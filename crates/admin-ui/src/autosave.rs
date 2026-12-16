@@ -59,12 +59,16 @@ fn draft_matches<T: DeserializeOwned + PartialEq>(raw: &str, expected: &T) -> bo
     )
 }
 
-/// Removes the draft stored under `key` only when it decodes as the current
-/// schema version and its payload equals `expected`.
+/// Removes the draft stored under `key` when the currently stored entry
+/// decodes as the current schema version and its payload equals `expected`.
 ///
-/// Prevents a completing async save from wiping a newer edit saved in the
-/// meantime, and preserves drafts with unsupported schema versions. Returns
-/// `true` only when a matching entry was actually removed.
+/// This is a best-effort, single-tab check-then-remove: `localStorage` is
+/// synchronous and offers no atomic cross-tab compare-and-delete, so two
+/// same-origin tabs sharing a key can still race between reads, writes, and
+/// removal. Within a single tab it prevents a completing async save from
+/// wiping a newer edit, and it preserves drafts with unsupported schema
+/// versions. Returns `true` when the inspected entry matched `expected` and
+/// `remove_item` succeeded.
 pub fn clear_form_draft_if_matches<T: DeserializeOwned + PartialEq>(
     key: &str,
     expected: &T,

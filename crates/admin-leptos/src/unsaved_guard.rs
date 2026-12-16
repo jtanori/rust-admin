@@ -254,8 +254,8 @@ impl UnsavedChangesGuard {
 /// Attaches a browser `beforeunload` listener that prompts before tab close or
 /// reload whenever `guard` has at least one dirty source.
 ///
-/// The listener is stored in the current Leptos `Owner` via
-/// `StoredValue::new_local` and detached automatically when that owner is
+/// The listener is detached via `on_cleanup` (calling
+/// `WindowListenerHandle::remove`) when the current Leptos `Owner` is
 /// disposed. No-op outside `wasm32` (or when `window` is unavailable).
 pub fn install_beforeunload_guard(guard: UnsavedChangesGuard) {
     #[cfg(target_arch = "wasm32")]
@@ -274,7 +274,7 @@ pub fn install_beforeunload_guard(guard: UnsavedChangesGuard) {
                 before_unload.set_return_value("");
             }
         });
-        let _ = StoredValue::new_local(handle);
+        on_cleanup(move || handle.remove());
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
