@@ -6,6 +6,7 @@ pub mod keyboard;
 pub mod realtime;
 pub mod resource_page;
 pub mod undo_stack;
+pub mod unsaved_guard;
 pub mod use_list;
 
 pub use admin_macros::AdminResource;
@@ -15,4 +16,5 @@ pub use keyboard::*;
 pub use realtime::*;
 pub use resource_page::*;
 pub use undo_stack::*;
+pub use unsaved_guard::*;
 pub use use_list::*;

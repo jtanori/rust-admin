@@ -171,6 +171,7 @@ name = "admin-ui"
 version = "0.1.0"
 dependencies = [
  "admin-core",
+ "admin-forms",
  "admin-query",
  "gloo-net",
  "gloo-timers",
