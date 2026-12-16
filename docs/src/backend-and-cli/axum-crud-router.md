@@ -40,15 +40,18 @@ async fn main() {
 | `PUT` | `/api/{res}/{id}` | update (Editor/Admin) |
 | `DELETE` | `/api/{res}/{id}` | delete (Admin) |
 | `GET` | `/api/events/live-stream` | SSE deltas for all resources |
-| `POST` | `/api/rpc` | custom action dispatch (Editor/Admin, `with_rpc_provider`) |
+| `POST` | `/api/_rpc` | custom action dispatch (Editor/Admin, `with_rpc_provider`) |
 
-## Custom actions (`POST /api/rpc`)
+## Custom actions (`POST /api/_rpc`)
 
 Action names are provider-defined and not necessarily resource-scoped
-(`orders.refund`, `search.reindex`), so the endpoint is global:
+(`orders.refund`, `search.reindex`), so the endpoint is global. It lives in
+the reserved `_rpc` namespace — disjoint from resource routes, so a
+resource legitimately named `rpc` keeps owning `POST /api/rpc` — and the
+route is **mounted only when a provider is registered**:
 
 ```text
-POST /api/rpc
+POST /api/_rpc
 { "action": "orders.refund", "payload": { "id": 42, "reason": "damaged" } }
 ```
 
@@ -64,12 +67,25 @@ AdminAxumRouter::new()
 
 Semantics:
 
-* **501** when no provider is registered (the route always exists, so the
-  client contract stays stable).
+* **404** when no provider is registered — the route simply does not
+  exist, so disabling RPC leaves route ownership exactly as it was.
+* **401** in development-header mode unless the router explicitly opted in
+  with `allow_rpc_in_development()`. Signed-session mode always requires a
+  real session. Registering a provider can therefore never grant
+  unauthenticated dispatch by default: development-header mode trusts
+  client-supplied roles (defaulting to Admin) and is a demo affordance.
 * **403** for Viewer — custom actions commonly mutate state, so the
   endpoint requires a write-capable role (Editor/Admin).
+* **503** when `MAX_CONCURRENT_RPC` actions are already running; admission
+  permits are held for the whole execution, not just while a caller waits.
 * Provider errors travel through the standard mapping: `NotFound` → 404,
   `Serialization` → 400, everything else → 500.
+
+Dispatch runs on a process-wide executor thread: the provider's
+`async_trait(?Send)` future (WASM providers hold gloo/web-sys state) hops
+there so axum's `Send` requirement holds, and the runtime outlives
+individual calls — background tasks a provider starts with `tokio::spawn`
+keep running after the action returns.
 
 ## Query parameters
 

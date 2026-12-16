@@ -93,9 +93,12 @@ default implementation rejects every action with `DataError::Custom`, so a
 provider opts in by overriding it; the typed helper `invoke_rpc::<Req, Res>`
 serializes the request and deserializes the result.
 
-On the wire it is a single global `POST /rpc` with an `{ action, payload }`
+On the wire it is a single global `POST /_rpc` with an `{ action, payload }`
 envelope (action names are not resource-scoped), served by
-`AdminAxumRouter::with_rpc_provider` — see
+`AdminAxumRouter::with_rpc_provider` — the route mounts only when a
+provider is registered, requires signed sessions unless
+`allow_rpc_in_development()` is set explicitly, and bounds concurrent
+actions — see
 [the axum router](../backend-and-cli/axum-crud-router.md). Because RPC
 actions may trigger non-idempotent side effects, `ResilientDataProvider`
 forwards them to the remote provider and **never** falls back to the local
@@ -149,7 +152,7 @@ It sends:
   follows pair order; single-sort queries keep the legacy pair only).
 * `GET /{resource}/many?ids=1,2,3`
 * `POST /{resource}/batch-update` and `/batch-delete`.
-* `POST /rpc` — global custom-action envelope `{ action, payload }` (see
+* `POST /_rpc` — global custom-action envelope `{ action, payload }` (see
   [`invoke_rpc`](#custom-actions-invoke_rpc)).
 
 ## Resilient provider (REST + fallback)

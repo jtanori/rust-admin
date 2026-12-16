@@ -321,7 +321,7 @@ impl DataProvider for RestDataProvider {
         Self::decode(response).await
     }
 
-    /// Forwards a custom action to the server's global `POST {base}/rpc`
+    /// Forwards a custom action to the server's global `POST {base}/_rpc`
     /// endpoint as an `{ action, payload }` envelope; the response body is
     /// the action's raw result.
     async fn invoke_rpc_raw(
@@ -332,7 +332,7 @@ impl DataProvider for RestDataProvider {
         let envelope = serde_json::json!({ "action": action, "payload": payload });
 
         let mut request = self
-            .with_credentials_applied(Request::post(&format!("{}/rpc", self.base_url)))
+            .with_credentials_applied(Request::post(&format!("{}/_rpc", self.base_url)))
             .header("x-admin-role", self.current_role());
 
         if self.is_chaos_enabled() {
