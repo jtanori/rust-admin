@@ -55,7 +55,7 @@ impl ListErrorKind {
                     Self::Other
                 }
             }
-            DataError::Serialization(_) => Self::Other,
+            DataError::Serialization(_) | DataError::Conflict(_) => Self::Other,
         }
     }
 }

@@ -12,9 +12,12 @@
 //! applied by [`admin_core::querying::apply_list_query`] after loading the
 //! resource's rows, so the three backends can never disagree.
 
-use crate::backend::StorageBackend;
+use crate::backend::{missing_deleted_at_field, soft_delete_unsupported, StorageBackend};
 use admin_core::config::{ConnectionStatus, DatabaseDriver};
 use admin_core::querying::apply_list_query;
+use admin_core::trash::{
+    is_soft_deleted, iso_timestamp_now, restore_in_place, soft_delete_in_place,
+};
 use admin_core::{
     AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
     RestListQuery,
@@ -23,6 +26,7 @@ use async_trait::async_trait;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::QueryBuilder;
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -301,6 +305,24 @@ macro_rules! sql_driver_ops {
                 builder.push_bind(resource.to_string());
                 builder.push(" AND id = ");
                 builder.push_bind(id.to_string());
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected() > 0)
+            }
+
+            pub async fn delete_if_payload_unchanged(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+                expected: &str,
+            ) -> Result<bool, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "DELETE FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder.push(" AND payload = ");
+                builder.push_bind(expected.to_string());
                 let result = builder.build().execute(pool).await.map_err(map_err)?;
                 Ok(result.rows_affected() > 0)
             }
@@ -631,12 +653,94 @@ fn alias_conflict<T: serde::de::DeserializeOwned>(
     }
 }
 
+const MAX_TRASH_CAS_ATTEMPTS: usize = 8;
+
 fn deleted_at_of<T: AdminResource>(record: &T) -> Option<String> {
-    let raw = record.field_value("deleted_at");
-    if raw.trim().is_empty() || raw == "null" {
-        None
-    } else {
-        Some(raw)
+    is_soft_deleted(record).then(|| record.field_value("deleted_at"))
+}
+
+impl<T> SqlBackend<T>
+where
+    T: AdminResource + serde::Serialize + serde::de::DeserializeOwned,
+{
+    async fn fetch_payload(&self, key: &str) -> Result<Option<String>, DataError> {
+        match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::get_payload(pool, self.resource, key).await,
+            SqlPool::Postgres(pool) => postgres_ops::get_payload(pool, self.resource, key).await,
+        }
+    }
+
+    async fn cas_update_payload(
+        &self,
+        key: &str,
+        payload: &str,
+        deleted_at: Option<&str>,
+        expected: &str,
+    ) -> Result<bool, DataError> {
+        match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::update_if_payload_unchanged(
+                    pool,
+                    self.resource,
+                    key,
+                    payload,
+                    deleted_at,
+                    expected,
+                )
+                .await
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::update_if_payload_unchanged(
+                    pool,
+                    self.resource,
+                    key,
+                    payload,
+                    deleted_at,
+                    expected,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn cas_delete_payload(&self, key: &str, expected: &str) -> Result<bool, DataError> {
+        match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::delete_if_payload_unchanged(pool, self.resource, key, expected).await
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::delete_if_payload_unchanged(pool, self.resource, key, expected).await
+            }
+        }
+    }
+
+    async fn soft_delete_one(&self, id: &RecordId, timestamp: &str) -> Result<(), DataError> {
+        let key = id.to_string();
+        for _ in 0..MAX_TRASH_CAS_ATTEMPTS {
+            let Some(expected) = self.fetch_payload(&key).await? else {
+                return Err(DataError::NotFound(key));
+            };
+            let mut record: T = serde_json::from_str(&expected)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            if is_soft_deleted(&record) {
+                return Err(DataError::NotFound(key));
+            }
+            if !soft_delete_in_place(&mut record, timestamp) {
+                return Err(missing_deleted_at_field::<T>());
+            }
+            let next_payload = serde_json::to_string(&record)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            let deleted_at = deleted_at_of(&record);
+            if self
+                .cas_update_payload(&key, &next_payload, deleted_at.as_deref(), &expected)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(DataError::Conflict(format!(
+            "concurrent modification while soft-deleting record #{key}"
+        )))
     }
 }
 
@@ -763,6 +867,10 @@ where
     }
 
     async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
+        if T::supports_soft_delete() {
+            let timestamp = iso_timestamp_now();
+            return self.soft_delete_one(id, &timestamp).await;
+        }
         let key = id.to_string();
         let deleted = match &self.pool {
             SqlPool::Sqlite(pool) => sqlite_ops::delete(pool, self.resource, &key).await?,
@@ -776,6 +884,22 @@ where
     }
 
     async fn batch_delete(&self, req: &BatchDeleteRequest) -> Result<usize, DataError> {
+        if T::supports_soft_delete() {
+            let timestamp = iso_timestamp_now();
+            let mut seen = HashSet::with_capacity(req.ids.len());
+            let mut moved = 0usize;
+            for id in &req.ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                match self.soft_delete_one(id, &timestamp).await {
+                    Ok(()) => moved += 1,
+                    Err(DataError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(moved);
+        }
         let ids: Vec<String> = req.ids.iter().map(ToString::to_string).collect();
         let removed = match &self.pool {
             SqlPool::Sqlite(pool) => sqlite_ops::delete_many(pool, self.resource, &ids).await?,
@@ -816,6 +940,104 @@ where
             }
         }
         Ok(count)
+    }
+
+    async fn restore(&self, id: &RecordId) -> Result<T, DataError> {
+        if !T::supports_soft_delete() {
+            return Err(soft_delete_unsupported::<T>("restore"));
+        }
+        let key = id.to_string();
+        for _ in 0..MAX_TRASH_CAS_ATTEMPTS {
+            let Some(expected) = self.fetch_payload(&key).await? else {
+                return Err(DataError::NotFound(key));
+            };
+            let mut record: T = serde_json::from_str(&expected)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            if !is_soft_deleted(&record) {
+                return Err(DataError::Conflict(format!(
+                    "record #{key} in {} is not in the recycle bin",
+                    self.resource
+                )));
+            }
+            if !restore_in_place(&mut record) {
+                return Err(missing_deleted_at_field::<T>());
+            }
+            let next_payload = serde_json::to_string(&record)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            if self
+                .cas_update_payload(&key, &next_payload, None, &expected)
+                .await?
+            {
+                return Ok(record);
+            }
+        }
+        Err(DataError::Conflict(format!(
+            "concurrent modification while restoring record #{key}"
+        )))
+    }
+
+    async fn restore_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError> {
+        if !T::supports_soft_delete() {
+            return Err(soft_delete_unsupported::<T>("restore"));
+        }
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut restored = Vec::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match self.restore(id).await {
+                Ok(record) => restored.push(record),
+                Err(DataError::NotFound(_) | DataError::Conflict(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(restored)
+    }
+
+    async fn purge(&self, id: &RecordId) -> Result<(), DataError> {
+        if !T::supports_soft_delete() {
+            return Err(soft_delete_unsupported::<T>("purge"));
+        }
+        let key = id.to_string();
+        for _ in 0..MAX_TRASH_CAS_ATTEMPTS {
+            let Some(expected) = self.fetch_payload(&key).await? else {
+                return Err(DataError::NotFound(key));
+            };
+            let record: T = serde_json::from_str(&expected)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            if !is_soft_deleted(&record) {
+                return Err(DataError::Conflict(format!(
+                    "record #{key} in {} is active and cannot be purged; soft-delete it first",
+                    self.resource
+                )));
+            }
+            if self.cas_delete_payload(&key, &expected).await? {
+                return Ok(());
+            }
+        }
+        Err(DataError::Conflict(format!(
+            "concurrent modification while purging record #{key}"
+        )))
+    }
+
+    async fn purge_many(&self, ids: &[RecordId]) -> Result<Vec<RecordId>, DataError> {
+        if !T::supports_soft_delete() {
+            return Err(soft_delete_unsupported::<T>("purge"));
+        }
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut purged = Vec::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match self.purge(id).await {
+                Ok(()) => purged.push(id.clone()),
+                Err(DataError::NotFound(_) | DataError::Conflict(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(purged)
     }
 }
 
@@ -1223,5 +1445,121 @@ mod tests {
         let (latency, rows) = probe_sql(DatabaseDriver::SQLite, &uri, 1).await.unwrap();
         assert!(latency < 5_000);
         assert_eq!(rows, 0);
+    }
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct SoftTicket {
+        id: u64,
+        title: String,
+        #[serde(default)]
+        deleted_at: String,
+    }
+
+    impl AdminResource for SoftTicket {
+        const RESOURCE_NAME: &'static str = "soft_tickets";
+        const RESOURCE_LABEL: &'static str = "Soft Tickets";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn columns() -> Vec<admin_core::ColumnDef> {
+            Vec::new()
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "id" => self.id.to_string(),
+                "title" => self.title.clone(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+
+        fn set_field_value(&mut self, key: &str, value: &str) -> bool {
+            match key {
+                "title" => {
+                    self.title = value.to_string();
+                    true
+                }
+                "deleted_at" => {
+                    self.deleted_at = value.to_string();
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn supports_soft_delete() -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_soft_delete_restore_and_purge_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/soft.db", dir.path().display());
+        let backend = SqlBackend::<SoftTicket>::sqlite(&uri, 1).await.unwrap();
+        backend.ensure_schema().await.unwrap();
+        backend
+            .create(SoftTicket {
+                id: 1,
+                title: "first".into(),
+                deleted_at: String::new(),
+            })
+            .await
+            .unwrap();
+        backend
+            .create(SoftTicket {
+                id: 2,
+                title: "second".into(),
+                deleted_at: "0".into(),
+            })
+            .await
+            .unwrap();
+
+        // `"0"` is treated as active by `is_soft_deleted` / `deleted_at_of`.
+        assert_eq!(
+            deleted_at_of(&backend.get_one(&RecordId::Number(2)).await.unwrap()),
+            None
+        );
+        assert!(matches!(
+            backend.purge(&RecordId::Number(1)).await,
+            Err(DataError::Conflict(_))
+        ));
+        assert!(matches!(
+            backend.restore(&RecordId::Number(1)).await,
+            Err(DataError::Conflict(_))
+        ));
+
+        backend.delete(&RecordId::Number(1)).await.unwrap();
+        assert_eq!(
+            backend
+                .batch_delete(&BatchDeleteRequest::new(vec![
+                    RecordId::Number(1),
+                    RecordId::Number(2),
+                    RecordId::Number(2),
+                ]))
+                .await
+                .unwrap(),
+            1
+        );
+
+        let restored = backend.restore(&RecordId::Number(1)).await.unwrap();
+        assert!(restored.deleted_at.is_empty());
+
+        backend.purge(&RecordId::Number(2)).await.unwrap();
+        assert!(matches!(
+            backend.get_one(&RecordId::Number(2)).await,
+            Err(DataError::NotFound(_))
+        ));
+
+        backend.delete(&RecordId::Number(1)).await.unwrap();
+        let purged = backend
+            .purge_many(&[RecordId::Number(1), RecordId::Number(99)])
+            .await
+            .unwrap();
+        assert_eq!(purged, vec![RecordId::Number(1)]);
     }
 }

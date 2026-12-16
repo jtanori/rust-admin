@@ -16,7 +16,11 @@
 //! POST   /api/{resource}/batch-delete    atomic bulk delete
 //! GET    /api/{resource}/{id}            read one
 //! PUT    /api/{resource}/{id}            update one
-//! DELETE /api/{resource}/{id}            delete one
+//! DELETE /api/{resource}/{id}            delete one (soft-delete when enabled)
+//! POST   /api/{resource}/{id}/restore    restore one soft-deleted record
+//! DELETE /api/{resource}/{id}/purge      permanently purge one soft-deleted record
+//! POST   /api/{resource}/batch-restore   restore multiple soft-deleted records
+//! POST   /api/{resource}/batch-purge     permanently purge multiple soft-deleted records
 //! GET    /api/events/live-stream         SSE delta stream
 //! GET    /api/_admin/connections         database connection control plane
 //! ```
@@ -33,6 +37,7 @@ pub mod switch;
 
 use admin_auth::{AuthMode, AuthService, SessionSigner};
 use admin_core::querying::{list_query_from_pairs, MAX_SORT_CHAIN};
+use admin_core::trash::{is_soft_deleted, TrashFilter};
 use admin_core::{
     AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
     RestListQuery, Role,
@@ -180,6 +185,7 @@ fn to_http(error: DataError) -> (StatusCode, String) {
         DataError::NotFound(_) => StatusCode::NOT_FOUND,
         DataError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
         DataError::Serialization(_) => StatusCode::BAD_REQUEST,
+        DataError::Conflict(_) => StatusCode::CONFLICT,
         DataError::Network(_) | DataError::Custom(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.message())
@@ -236,11 +242,12 @@ impl<T: AdminResource> ResourceState<T> {
 
     /// Reads are allowed for any authenticated user; in session mode an
     /// anonymous request is rejected instead of silently downgraded.
-    fn ensure_read(&self, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
-        if self.auth.is_session_mode() && self.auth.role(headers).is_none() {
+    fn ensure_read(&self, headers: &HeaderMap) -> Result<Option<Role>, (StatusCode, String)> {
+        let role = self.auth.role(headers);
+        if self.auth.is_session_mode() && role.is_none() {
             Err(unauthorized())
         } else {
-            Ok(())
+            Ok(role)
         }
     }
 
@@ -278,12 +285,16 @@ where
         .route("/many", get(get_many_records::<T>))
         .route("/batch-update", post(batch_update_records::<T>))
         .route("/batch-delete", post(batch_delete_records::<T>))
+        .route("/batch-restore", post(batch_restore_records::<T>))
+        .route("/batch-purge", post(batch_purge_records::<T>))
         .route(
             "/:id",
             get(get_record::<T>)
                 .put(update_record::<T>)
                 .delete(delete_record::<T>),
         )
+        .route("/:id/restore", post(restore_record::<T>))
+        .route("/:id/purge", axum::routing::delete(purge_record::<T>))
         .with_state(state)
 }
 
@@ -302,6 +313,37 @@ fn bound_sort_chain(query: &RestListQuery) -> Result<(), String> {
     Ok(())
 }
 
+fn soft_delete_not_supported<T: AdminResource>() -> (StatusCode, String) {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        format!(
+            "resource '{}' does not enable soft delete",
+            T::RESOURCE_NAME
+        ),
+    )
+}
+
+/// Emits a live SSE delta for a record while never broadcasting the payload of
+/// a soft-deleted row to unauthenticated/non-admin SSE subscribers.
+fn emit_row_delta<T: AdminResource + Serialize>(kind: DeltaKind, record: &T) {
+    let id = Some(record.record_id().to_string());
+    if T::supports_soft_delete() && is_soft_deleted(record) {
+        live_hub().emit(EntityDelta {
+            resource: T::RESOURCE_NAME.to_string(),
+            kind: DeltaKind::Deleted,
+            id,
+            payload: None,
+        });
+    } else {
+        live_hub().emit(EntityDelta {
+            resource: T::RESOURCE_NAME.to_string(),
+            kind,
+            id,
+            payload: serde_json::to_value(record).ok(),
+        });
+    }
+}
+
 async fn list_records<T>(
     State(state): State<ResourceState<T>>,
     headers: HeaderMap,
@@ -313,9 +355,15 @@ async fn list_records<T>(
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    state.ensure_read(&headers)?;
+    let role = state.ensure_read(&headers)?;
     let query = list_query_from_pairs(params);
     bound_sort_chain(&query).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    if query.trash != TrashFilter::ActiveOnly && !role.as_ref().is_some_and(Role::can_delete) {
+        return Err(deny(
+            role.unwrap_or(Role::Viewer),
+            "view soft-deleted records",
+        ));
+    }
     state.backend.list(&query).await.map(Json).map_err(to_http)
 }
 
@@ -327,7 +375,7 @@ async fn get_many_records<T>(
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    state.ensure_read(&headers)?;
+    let role = state.ensure_read(&headers)?;
     let ids: Vec<RecordId> = query
         .ids
         .split(',')
@@ -336,12 +384,11 @@ where
         .map(parse_record_id)
         .collect();
 
-    state
-        .backend
-        .get_many(&ids)
-        .await
-        .map(Json)
-        .map_err(to_http)
+    let mut rows = state.backend.get_many(&ids).await.map_err(to_http)?;
+    if T::supports_soft_delete() && !role.as_ref().is_some_and(Role::can_delete) {
+        rows.retain(|row| !is_soft_deleted(row));
+    }
+    Ok(Json(rows))
 }
 
 async fn get_record<T>(
@@ -352,9 +399,16 @@ async fn get_record<T>(
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
-    state.ensure_read(&headers)?;
+    let role = state.ensure_read(&headers)?;
     let id = parse_record_id(&id);
-    state.backend.get_one(&id).await.map(Json).map_err(to_http)
+    let record = state.backend.get_one(&id).await.map_err(to_http)?;
+    if T::supports_soft_delete()
+        && is_soft_deleted(&record)
+        && !role.as_ref().is_some_and(Role::can_delete)
+    {
+        return Err(to_http(DataError::NotFound(id.to_string())));
+    }
+    Ok(Json(record))
 }
 
 async fn create_record<T>(
@@ -374,16 +428,14 @@ where
     if !role.can_create() {
         return Err(deny(role, "create records"));
     }
+    if T::supports_soft_delete() && is_soft_deleted(&payload) && !role.can_delete() {
+        return Err(deny(role, "create soft-deleted records"));
+    }
 
     let backend = state.acquire_backend().await;
     let created = backend.create(payload).await.map_err(to_http)?;
 
-    live_hub().emit(EntityDelta {
-        resource: T::RESOURCE_NAME.to_string(),
-        kind: DeltaKind::Created,
-        id: Some(created.record_id().to_string()),
-        payload: serde_json::to_value(&created).ok(),
-    });
+    emit_row_delta(DeltaKind::Created, &created);
     drop(backend);
 
     Ok((StatusCode::CREATED, Json(created)))
@@ -419,62 +471,83 @@ where
     // `customer_id`), and deserializing the body directly would fill them
     // with `#[serde(default)]` — silently zeroing the stored foreign key.
     // Keys the body does carry always win, so current clients are unaffected.
-    let record = match backend.get_one(&id).await {
-        Ok(existing) if payload.is_object() => {
-            let mut merged = serde_json::to_value(&existing)
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-            let patch = payload.as_object().expect("guarded by payload.is_object()");
-            if let Some(merged_object) = merged.as_object_mut() {
-                for (key, value) in patch {
-                    merged_object.insert(key.clone(), value.clone());
-                }
+    let (record, existing_snapshot) = match backend.get_one(&id).await {
+        Ok(existing) => {
+            if T::supports_soft_delete() && !role.can_delete() && is_soft_deleted(&existing) {
+                return Err(deny(role, "update soft-deleted records"));
             }
-            match serde_json::from_value::<T>(merged.clone()) {
-                Ok(record) => record,
-                // The body may name a field the stored row carries under a
-                // `#[serde(alias)]` (or vice versa): both keys survive the
-                // overlay and serde rejects the duplicate logical field.
-                // Drop the stored-side key so the body's value wins — the
-                // same result the old `Json<T>` extractor produced — while
-                // genuinely omitted fields keep their stored values.
-                Err(error) if error.to_string().contains("duplicate field") => {
-                    let mut resolved = None;
-                    let stored_only: Vec<String> = merged
-                        .as_object()
-                        .map(|object| {
-                            object
-                                .keys()
-                                .filter(|key| !patch.contains_key(*key))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for key in stored_only {
-                        let mut candidate = merged.clone();
-                        if let Some(object) = candidate.as_object_mut() {
-                            object.remove(&key);
-                        }
-                        if let Ok(record) = serde_json::from_value::<T>(candidate) {
-                            resolved = Some(record);
-                            break;
-                        }
+            let record = if payload.is_object() {
+                let mut merged = serde_json::to_value(&existing)
+                    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                let patch = payload.as_object().expect("guarded by payload.is_object()");
+                if let Some(merged_object) = merged.as_object_mut() {
+                    for (key, value) in patch {
+                        merged_object.insert(key.clone(), value.clone());
                     }
-                    resolved.ok_or((StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?
                 }
-                Err(error) => return Err((StatusCode::UNPROCESSABLE_ENTITY, error.to_string())),
-            }
+                match serde_json::from_value::<T>(merged.clone()) {
+                    Ok(record) => record,
+                    // The body may name a field the stored row carries under a
+                    // `#[serde(alias)]` (or vice versa): both keys survive the
+                    // overlay and serde rejects the duplicate logical field.
+                    // Drop the stored-side key so the body's value wins — the
+                    // same result the old `Json<T>` extractor produced — while
+                    // genuinely omitted fields keep their stored values.
+                    Err(error) if error.to_string().contains("duplicate field") => {
+                        let mut resolved = None;
+                        let stored_only: Vec<String> = merged
+                            .as_object()
+                            .map(|object| {
+                                object
+                                    .keys()
+                                    .filter(|key| !patch.contains_key(*key))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for key in stored_only {
+                            let mut candidate = merged.clone();
+                            if let Some(object) = candidate.as_object_mut() {
+                                object.remove(&key);
+                            }
+                            if let Ok(record) = serde_json::from_value::<T>(candidate) {
+                                resolved = Some(record);
+                                break;
+                            }
+                        }
+                        resolved.ok_or((StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?
+                    }
+                    Err(error) => {
+                        return Err((StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))
+                    }
+                }
+            } else {
+                serde_json::from_value::<T>(payload)
+                    .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?
+            };
+            (record, Some(existing))
         }
-        _ => serde_json::from_value::<T>(payload)
-            .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?,
+        Err(_) => (
+            serde_json::from_value::<T>(payload)
+                .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?,
+            None,
+        ),
     };
+    if T::supports_soft_delete() && !role.can_delete() {
+        let mutates_deleted_at = match &existing_snapshot {
+            Some(existing) => {
+                is_soft_deleted(existing) != is_soft_deleted(&record)
+                    || existing.field_value("deleted_at") != record.field_value("deleted_at")
+            }
+            None => is_soft_deleted(&record),
+        };
+        if mutates_deleted_at {
+            return Err(deny(role, "modify soft-delete state"));
+        }
+    }
     let updated = backend.update(&id, record).await.map_err(to_http)?;
 
-    live_hub().emit(EntityDelta {
-        resource: T::RESOURCE_NAME.to_string(),
-        kind: DeltaKind::Updated,
-        id: Some(id.to_string()),
-        payload: serde_json::to_value(&updated).ok(),
-    });
+    emit_row_delta(DeltaKind::Updated, &updated);
     drop(backend);
 
     Ok(Json(updated))
@@ -499,6 +572,7 @@ where
     }
 
     let id = parse_record_id(&id);
+    let _update_guard = state.update_lock.lock().await;
     let backend = state.acquire_backend().await;
     backend.delete(&id).await.map_err(to_http)?;
 
@@ -516,7 +590,7 @@ where
 async fn batch_update_records<T>(
     State(state): State<ResourceState<T>>,
     headers: HeaderMap,
-    Json(request): Json<BatchUpdateRequest>,
+    Json(mut request): Json<BatchUpdateRequest>,
 ) -> Result<Json<usize>, (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
@@ -530,22 +604,32 @@ where
     if chaos_requested(&headers) {
         return Err(conflict());
     }
+    if T::supports_soft_delete() && !role.can_delete() && request.field == "deleted_at" {
+        return Err(deny(role, "modify soft-delete state"));
+    }
 
     // Whole-row writes share the update lock with partial updates so a
     // bulk write cannot interleave with an in-flight merge and lose it
     // (or be silently reverted by the merged snapshot).
     let _update_guard = state.update_lock.lock().await;
     let backend = state.acquire_backend().await;
+    if T::supports_soft_delete() && !role.can_delete() {
+        let active_rows = backend.get_many(&request.ids).await.map_err(to_http)?;
+        let active_ids: std::collections::HashSet<RecordId> = active_rows
+            .into_iter()
+            .filter(|row| !is_soft_deleted(row))
+            .map(|row| row.record_id())
+            .collect();
+        request.ids.retain(|id| active_ids.contains(id));
+        if request.ids.is_empty() {
+            return Ok(Json(0));
+        }
+    }
     let updated = backend.batch_update(&request).await.map_err(to_http)?;
 
     if let Ok(rows) = backend.get_many(&request.ids).await {
         for row in rows.iter().take(64) {
-            live_hub().emit(EntityDelta {
-                resource: T::RESOURCE_NAME.to_string(),
-                kind: DeltaKind::Updated,
-                id: Some(row.record_id().to_string()),
-                payload: serde_json::to_value(row).ok(),
-            });
+            emit_row_delta(DeltaKind::Updated, row);
         }
     }
     drop(backend);
@@ -571,10 +655,162 @@ where
         return Err(conflict());
     }
 
+    let _update_guard = state.update_lock.lock().await;
     let backend = state.acquire_backend().await;
     let removed = backend.batch_delete(&request).await.map_err(to_http)?;
 
+    let mut seen = std::collections::HashSet::with_capacity(request.ids.len());
     for id in &request.ids {
+        if seen.insert(id) {
+            live_hub().emit(EntityDelta {
+                resource: T::RESOURCE_NAME.to_string(),
+                kind: DeltaKind::Deleted,
+                id: Some(id.to_string()),
+                payload: None,
+            });
+        }
+    }
+    drop(backend);
+
+    Ok(Json(removed))
+}
+
+async fn restore_record<T>(
+    State(state): State<ResourceState<T>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<T>, (StatusCode, String)>
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
+    if !role.can_delete() {
+        return Err(deny(role, "restore soft-deleted records"));
+    }
+    if !T::supports_soft_delete() {
+        return Err(soft_delete_not_supported::<T>());
+    }
+    if chaos_requested(&headers) {
+        return Err(conflict());
+    }
+
+    let id = parse_record_id(&id);
+    let _update_guard = state.update_lock.lock().await;
+    let backend = state.acquire_backend().await;
+    let restored = backend.restore(&id).await.map_err(to_http)?;
+
+    emit_row_delta(DeltaKind::Updated, &restored);
+    drop(backend);
+
+    Ok(Json(restored))
+}
+
+async fn batch_restore_records<T>(
+    State(state): State<ResourceState<T>>,
+    headers: HeaderMap,
+    Json(request): Json<BatchDeleteRequest>,
+) -> Result<Json<usize>, (StatusCode, String)>
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
+    if !role.can_delete() {
+        return Err(deny(role, "restore soft-deleted records"));
+    }
+    if !T::supports_soft_delete() {
+        return Err(soft_delete_not_supported::<T>());
+    }
+    if chaos_requested(&headers) {
+        return Err(conflict());
+    }
+    if request.ids.is_empty() {
+        return Ok(Json(0));
+    }
+
+    let _update_guard = state.update_lock.lock().await;
+    let backend = state.acquire_backend().await;
+    let restored = backend.restore_many(&request.ids).await.map_err(to_http)?;
+    let count = restored.len();
+
+    for row in restored.iter().take(64) {
+        emit_row_delta(DeltaKind::Updated, row);
+    }
+    drop(backend);
+
+    Ok(Json(count))
+}
+
+async fn purge_record<T>(
+    State(state): State<ResourceState<T>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, String)>
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
+    if !role.can_delete() {
+        return Err(deny(role, "permanently purge records"));
+    }
+    if !T::supports_soft_delete() {
+        return Err(soft_delete_not_supported::<T>());
+    }
+    if chaos_requested(&headers) {
+        return Err(conflict());
+    }
+
+    let id = parse_record_id(&id);
+    let _update_guard = state.update_lock.lock().await;
+    let backend = state.acquire_backend().await;
+    backend.purge(&id).await.map_err(to_http)?;
+
+    live_hub().emit(EntityDelta {
+        resource: T::RESOURCE_NAME.to_string(),
+        kind: DeltaKind::Deleted,
+        id: Some(id.to_string()),
+        payload: None,
+    });
+    drop(backend);
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn batch_purge_records<T>(
+    State(state): State<ResourceState<T>>,
+    headers: HeaderMap,
+    Json(request): Json<BatchDeleteRequest>,
+) -> Result<Json<usize>, (StatusCode, String)>
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    let Some(role) = state.auth.role(&headers) else {
+        return Err(unauthorized());
+    };
+    if !role.can_delete() {
+        return Err(deny(role, "permanently purge records"));
+    }
+    if !T::supports_soft_delete() {
+        return Err(soft_delete_not_supported::<T>());
+    }
+    if chaos_requested(&headers) {
+        return Err(conflict());
+    }
+    if request.ids.is_empty() {
+        return Ok(Json(0));
+    }
+
+    let _update_guard = state.update_lock.lock().await;
+    let backend = state.acquire_backend().await;
+    let purged = backend.purge_many(&request.ids).await.map_err(to_http)?;
+    let count = purged.len();
+
+    for id in &purged {
         live_hub().emit(EntityDelta {
             resource: T::RESOURCE_NAME.to_string(),
             kind: DeltaKind::Deleted,
@@ -584,7 +820,7 @@ where
     }
     drop(backend);
 
-    Ok(Json(removed))
+    Ok(Json(count))
 }
 
 /// SSE endpoint streaming every delta to connected browsers.
@@ -2123,6 +2359,22 @@ mod tests {
         async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
             self.inner.batch_update(req).await
         }
+
+        async fn restore(&self, id: &RecordId) -> Result<Widget, DataError> {
+            self.inner.restore(id).await
+        }
+
+        async fn restore_many(&self, ids: &[RecordId]) -> Result<Vec<Widget>, DataError> {
+            self.inner.restore_many(ids).await
+        }
+
+        async fn purge(&self, id: &RecordId) -> Result<(), DataError> {
+            self.inner.purge(id).await
+        }
+
+        async fn purge_many(&self, ids: &[RecordId]) -> Result<Vec<RecordId>, DataError> {
+            self.inner.purge_many(ids).await
+        }
     }
 
     fn post_json(uri: &str, body: &'static str) -> Request<Body> {
@@ -2270,5 +2522,410 @@ mod tests {
 
         let rows = switchable.list(&RestListQuery::default()).await.unwrap();
         assert!(rows.data.is_empty());
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct SoftWidget {
+        id: u64,
+        title: String,
+        #[serde(default)]
+        deleted_at: String,
+    }
+
+    impl AdminResource for SoftWidget {
+        const RESOURCE_NAME: &'static str = "soft_widgets";
+        const RESOURCE_LABEL: &'static str = "Soft Widgets";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn columns() -> Vec<admin_core::ColumnDef> {
+            Vec::new()
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "id" => self.id.to_string(),
+                "title" => self.title.clone(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+
+        fn set_field_value(&mut self, key: &str, value: &str) -> bool {
+            match key {
+                "title" => {
+                    self.title = value.to_string();
+                    true
+                }
+                "deleted_at" => {
+                    self.deleted_at = value.to_string();
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn supports_soft_delete() -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn soft_delete_endpoints_enforce_rbac_conflict_and_redacted_sse() {
+        let hard_app = AdminAxumRouter::new()
+            .register_resource(vec![Widget {
+                id: 1,
+                name: "Hard".into(),
+                status: "Active".into(),
+            }])
+            .into_router();
+
+        // Resource without `supports_soft_delete` returns 501 for restore/purge.
+        for (method, uri, body) in [
+            ("POST", "/api/widgets/1/restore", ""),
+            ("DELETE", "/api/widgets/1/purge", ""),
+            ("POST", "/api/widgets/batch-restore", r#"{"ids":[1]}"#),
+            ("POST", "/api/widgets/batch-purge", r#"{"ids":[1]}"#),
+        ] {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-admin-role", "Admin");
+            if !body.is_empty() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let resp = hard_app
+                .clone()
+                .oneshot(builder.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{method} {uri}");
+        }
+
+        let app = AdminAxumRouter::new()
+            .register_resource(vec![
+                SoftWidget {
+                    id: 99101,
+                    title: "Alpha".into(),
+                    deleted_at: String::new(),
+                },
+                SoftWidget {
+                    id: 99102,
+                    title: "Beta".into(),
+                    deleted_at: String::new(),
+                },
+            ])
+            .into_router();
+
+        let mut deltas = live_hub().subscribe();
+
+        // Active record cannot be restored or purged (409).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/99101/restore")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/soft_widgets/99101/purge")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Editor cannot create already-soft-deleted record or set deleted_at.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Editor")
+                    .body(Body::from(
+                        r#"{"id":99199,"title":"Sneaky","deleted_at":"2026-01-01T00:00:00Z"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/soft_widgets/99101")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Editor")
+                    .body(Body::from(r#"{"deleted_at":"2026-01-01T00:00:00Z"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/batch-update")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Editor")
+                    .body(Body::from(
+                        r#"{"ids":[99101],"field":"deleted_at","value":"2026-01-01T00:00:00Z"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Admin soft-deletes 99101; SSE emits Deleted with payload: None.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/soft_widgets/99101")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let mut saw_deleted = false;
+        while let Ok(delta) = deltas.try_recv() {
+            if delta.resource == "soft_widgets" && delta.id.as_deref() == Some("99101") {
+                assert_eq!(delta.kind, DeltaKind::Deleted);
+                assert!(delta.payload.is_none());
+                saw_deleted = true;
+            }
+        }
+        assert!(saw_deleted);
+
+        // Non-admin cannot view trash, read soft-deleted record, or mutate it.
+        for role in ["Viewer", "Editor"] {
+            for qs in ["trash=deleted", "trash=all"] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/soft_widgets?{qs}"))
+                            .header("x-admin-role", role)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role} {qs}");
+            }
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/soft_widgets/99101")
+                        .header("x-admin-role", role)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{role} get one");
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/soft_widgets/many?ids=99101,99102")
+                        .header("x-admin-role", role)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let many: serde_json::Value = body_json(resp).await;
+            assert_eq!(many.as_array().unwrap().len(), 1);
+            assert_eq!(many[0]["id"], 99102);
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/soft_widgets/99101/restore")
+                        .header("x-admin-role", role)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role} restore");
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri("/api/soft_widgets/99101/purge")
+                        .header("x-admin-role", role)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{role} purge");
+        }
+
+        // Editor PUT and batch-update on soft-deleted row are blocked/filtered.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/soft_widgets/99101")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Editor")
+                    .body(Body::from(r#"{"title":"Hacked"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/batch-update")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Editor")
+                    .body(Body::from(
+                        r#"{"ids":[99101,99102],"field":"title","value":"Updated"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await, 1);
+
+        // Admin reads trash, sees 99101 unchanged, restores it.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/soft_widgets?trash=deleted")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let page: serde_json::Value = body_json(resp).await;
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["data"][0]["title"], "Alpha");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/99101/restore")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let restored: SoftWidget = serde_json::from_value(body_json(resp).await).unwrap();
+        assert!(restored.deleted_at.is_empty());
+
+        // Batch soft-delete, batch-restore, batch-purge.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/batch-delete")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(r#"{"ids":[99101,99102,99102]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_json(resp).await, 2);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/batch-restore")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(r#"{"ids":[99101]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_json(resp).await, 1);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/soft_widgets/batch-purge")
+                    .header("content-type", "application/json")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::from(r#"{"ids":[99101,99102]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // 99101 is active so batch-purge skips it; 99102 is purged.
+        assert_eq!(body_json(resp).await, 1);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/soft_widgets/99102")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -104,6 +104,22 @@ where
     async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
         self.current.read().await.batch_update(req).await
     }
+
+    async fn restore(&self, id: &RecordId) -> Result<T, DataError> {
+        self.current.read().await.restore(id).await
+    }
+
+    async fn restore_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError> {
+        self.current.read().await.restore_many(ids).await
+    }
+
+    async fn purge(&self, id: &RecordId) -> Result<(), DataError> {
+        self.current.read().await.purge(id).await
+    }
+
+    async fn purge_many(&self, ids: &[RecordId]) -> Result<Vec<RecordId>, DataError> {
+        self.current.read().await.purge_many(ids).await
+    }
 }
 
 /// Opaque capture of one resource's active backend.

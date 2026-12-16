@@ -1,6 +1,6 @@
 # The Axum CRUD router
 
-`admin-axum` turns any `AdminResource` into eight REST endpoints and an SSE stream.
+`admin-axum` turns any `AdminResource` into twelve REST endpoints (CRUD, batch update/delete, and soft-delete restore/purge) plus an SSE stream.
 
 ## Mount it
 
@@ -31,15 +31,19 @@ async fn main() {
 
 | Method | Path | Behaviour |
 | :--- | :--- | :--- |
-| `GET` | `/api/{res}` | search + sort + paginate, returns `{ data, total }` |
+| `GET` | `/api/{res}` | search + sort + paginate (`?trash=deleted\|all` requires Admin), returns `{ data, total }` |
 | `POST` | `/api/{res}` | create (Editor/Admin) |
 | `GET` | `/api/{res}/many?ids=1,2` | batched fetch (`DataLoader`) |
 | `POST` | `/api/{res}/batch-update` | atomic field update (Editor/Admin) |
-| `POST` | `/api/{res}/batch-delete` | atomic delete (Admin) |
-| `GET` | `/api/{res}/{id}` | read one |
-| `PUT` | `/api/{res}/{id}` | update (Editor/Admin) |
-| `DELETE` | `/api/{res}/{id}` | delete (Admin) |
-| `GET` | `/api/events/live-stream` | SSE deltas for all resources |
+| `POST` | `/api/{res}/batch-delete` | atomic delete (soft-delete when enabled) (Admin) |
+| `POST` | `/api/{res}/batch-restore` | restore multiple soft-deleted records (Admin, `501` if disabled) |
+| `POST` | `/api/{res}/batch-purge` | permanently purge multiple soft-deleted records (Admin, `501` if disabled) |
+| `GET` | `/api/{res}/{id}` | read one (soft-deleted rows return `404` to non-admins) |
+| `PUT` | `/api/{res}/{id}` | update (Editor/Admin; non-admins cannot mutate soft-deleted state) |
+| `DELETE` | `/api/{res}/{id}` | delete (soft-delete when enabled) (Admin) |
+| `POST` | `/api/{res}/{id}/restore` | restore one soft-deleted record (Admin, `409` if active, `501` if disabled) |
+| `DELETE` | `/api/{res}/{id}/purge` | permanently purge one soft-deleted record (Admin, `409` if active, `501` if disabled) |
+| `GET` | `/api/events/live-stream` | SSE deltas for all resources (soft-deleted rows emit `Deleted` without payload) |
 
 ## Query parameters
 

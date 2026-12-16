@@ -104,6 +104,28 @@ impl RestDataProvider {
         )
     }
 
+    async fn check_empty(response: gloo_net::http::Response) -> Result<(), DataError> {
+        if response.status() == 403 {
+            let text = response.text().await.unwrap_or_default();
+            return Err(DataError::Unauthorized(format!(
+                "HTTP 403 Forbidden: {text}"
+            )));
+        }
+        if response.status() == 404 {
+            return Err(DataError::NotFound(response.url()));
+        }
+        if response.status() == 409 {
+            let text = response.text().await.unwrap_or_default();
+            return Err(DataError::Conflict(text));
+        }
+        if !response.ok() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(DataError::Custom(format!("HTTP {status}: {text}")));
+        }
+        Ok(())
+    }
+
     async fn decode<T: serde::de::DeserializeOwned>(
         response: gloo_net::http::Response,
     ) -> Result<T, DataError> {
@@ -116,6 +138,11 @@ impl RestDataProvider {
 
         if response.status() == 404 {
             return Err(DataError::NotFound(response.url()));
+        }
+
+        if response.status() == 409 {
+            let text = response.text().await.unwrap_or_default();
+            return Err(DataError::Conflict(text));
         }
 
         if !response.ok() {
@@ -152,6 +179,7 @@ impl DataProvider for RestDataProvider {
 
         let response = self
             .with_credentials_applied(Request::get(&self.url(resource)))
+            .header("x-admin-role", self.current_role())
             .query(pairs)
             .send()
             .await
@@ -170,6 +198,7 @@ impl DataProvider for RestDataProvider {
     ) -> Result<serde_json::Value, DataError> {
         let response = self
             .with_credentials_applied(Request::get(&self.url_item(resource, id)))
+            .header("x-admin-role", self.current_role())
             .send()
             .await
             .map_err(|error| DataError::Network(error.to_string()))?;
@@ -233,14 +262,7 @@ impl DataProvider for RestDataProvider {
             .await
             .map_err(|error| DataError::Network(error.to_string()))?;
 
-        if response.status() == 403 {
-            let text = response.text().await.unwrap_or_default();
-            return Err(DataError::Unauthorized(text));
-        }
-        if !response.ok() {
-            return Err(DataError::Custom(format!("HTTP {}", response.status())));
-        }
-        Ok(())
+        Self::check_empty(response).await
     }
 
     async fn get_many_raw(
@@ -287,6 +309,100 @@ impl DataProvider for RestDataProvider {
 
         let response = request
             .json(req)
+            .map_err(|error| DataError::Serialization(error.to_string()))?
+            .send()
+            .await
+            .map_err(|error| DataError::Network(error.to_string()))?;
+
+        Self::decode(response).await
+    }
+
+    async fn restore_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<serde_json::Value, DataError> {
+        let mut request = self
+            .with_credentials_applied(Request::post(&format!(
+                "{}/restore",
+                self.url_item(resource, id)
+            )))
+            .header("x-admin-role", self.current_role());
+
+        if self.is_chaos_enabled() {
+            request = request.header("x-simulate-error", "true");
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|error| DataError::Network(error.to_string()))?;
+
+        Self::decode(response).await
+    }
+
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut request = self
+            .with_credentials_applied(Request::post(&format!(
+                "{}/batch-restore",
+                self.url(resource)
+            )))
+            .header("x-admin-role", self.current_role());
+
+        if self.is_chaos_enabled() {
+            request = request.header("x-simulate-error", "true");
+        }
+
+        let response = request
+            .json(&BatchDeleteRequest { ids: ids.to_vec() })
+            .map_err(|error| DataError::Serialization(error.to_string()))?
+            .send()
+            .await
+            .map_err(|error| DataError::Network(error.to_string()))?;
+
+        Self::decode(response).await
+    }
+
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        let mut request = self
+            .with_credentials_applied(Request::delete(&format!(
+                "{}/purge",
+                self.url_item(resource, id)
+            )))
+            .header("x-admin-role", self.current_role());
+
+        if self.is_chaos_enabled() {
+            request = request.header("x-simulate-error", "true");
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|error| DataError::Network(error.to_string()))?;
+
+        Self::check_empty(response).await
+    }
+
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut request = self
+            .with_credentials_applied(Request::post(&format!(
+                "{}/batch-purge",
+                self.url(resource)
+            )))
+            .header("x-admin-role", self.current_role());
+
+        if self.is_chaos_enabled() {
+            request = request.header("x-simulate-error", "true");
+        }
+
+        let response = request
+            .json(&BatchDeleteRequest { ids: ids.to_vec() })
             .map_err(|error| DataError::Serialization(error.to_string()))?
             .send()
             .await
@@ -569,6 +685,209 @@ impl DataProvider for ResilientDataProvider {
         }
     }
 
+    async fn delete_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        let (current_epoch, is_live) = self.snapshot_state();
+        if current_epoch != expected_epoch {
+            return Err(admin_core::source_epoch_mismatch_for("delete"));
+        }
+        if !is_live {
+            return self.local.delete(resource, id).await;
+        }
+        match self.remote.delete(resource, id).await {
+            Ok(()) => Ok(()),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn restore_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<serde_json::Value, DataError> {
+        let (expected_epoch, is_live) = self.snapshot_state();
+        if !is_live {
+            return self.local.restore_raw(resource, id).await;
+        }
+        match self.remote.restore_raw(resource, id).await {
+            Ok(value) => Ok(value),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn restore_in_epoch_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<serde_json::Value, DataError> {
+        let (current_epoch, is_live) = self.snapshot_state();
+        if current_epoch != expected_epoch {
+            return Err(admin_core::source_epoch_mismatch_for("restore"));
+        }
+        if !is_live {
+            return self.local.restore_raw(resource, id).await;
+        }
+        match self.remote.restore_raw(resource, id).await {
+            Ok(value) => Ok(value),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        let (expected_epoch, is_live) = self.snapshot_state();
+        if !is_live {
+            return self.local.restore_many(resource, ids).await;
+        }
+        match self.remote.restore_many(resource, ids).await {
+            Ok(count) => Ok(count),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn restore_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        let (current_epoch, is_live) = self.snapshot_state();
+        if current_epoch != expected_epoch {
+            return Err(admin_core::source_epoch_mismatch_for("restore"));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if !is_live {
+            return self.local.restore_many(resource, ids).await;
+        }
+        match self.remote.restore_many(resource, ids).await {
+            Ok(count) => Ok(count),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        let (expected_epoch, is_live) = self.snapshot_state();
+        if !is_live {
+            return self.local.purge(resource, id).await;
+        }
+        match self.remote.purge(resource, id).await {
+            Ok(()) => Ok(()),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn purge_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        let (current_epoch, is_live) = self.snapshot_state();
+        if current_epoch != expected_epoch {
+            return Err(admin_core::source_epoch_mismatch_for("purge"));
+        }
+        if !is_live {
+            return self.local.purge(resource, id).await;
+        }
+        match self.remote.purge(resource, id).await {
+            Ok(()) => Ok(()),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        let (expected_epoch, is_live) = self.snapshot_state();
+        if !is_live {
+            return self.local.purge_many(resource, ids).await;
+        }
+        match self.remote.purge_many(resource, ids).await {
+            Ok(count) => Ok(count),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn purge_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        let (current_epoch, is_live) = self.snapshot_state();
+        if current_epoch != expected_epoch {
+            return Err(admin_core::source_epoch_mismatch_for("purge"));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if !is_live {
+            return self.local.purge_many(resource, ids).await;
+        }
+        match self.remote.purge_many(resource, ids).await {
+            Ok(count) => Ok(count),
+            Err(error @ DataError::Network(_)) => {
+                if self.source_epoch() == expected_epoch {
+                    self.go_offline(&error);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn update_many(
         &self,
         resource: &str,
@@ -616,6 +935,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingLocal {
         deleted: Mutex<Vec<RecordId>>,
+        restored: Mutex<Vec<RecordId>>,
+        purged: Mutex<Vec<RecordId>>,
     }
 
     #[async_trait(?Send)]
@@ -658,6 +979,20 @@ mod tests {
 
         async fn delete(&self, _resource: &str, id: &RecordId) -> Result<(), DataError> {
             self.deleted.lock().unwrap().push(id.clone());
+            Ok(())
+        }
+
+        async fn restore_raw(
+            &self,
+            _resource: &str,
+            id: &RecordId,
+        ) -> Result<serde_json::Value, DataError> {
+            self.restored.lock().unwrap().push(id.clone());
+            Ok(serde_json::json!({ "id": id }))
+        }
+
+        async fn purge(&self, _resource: &str, id: &RecordId) -> Result<(), DataError> {
+            self.purged.lock().unwrap().push(id.clone());
             Ok(())
         }
     }
@@ -723,7 +1058,47 @@ mod tests {
         let stale_reconnect = poll_ready(shared.delete_many_in_epoch("customers", &req, 1));
         assert!(stale_reconnect.is_err());
 
-        assert_eq!(*events.lock().unwrap(), vec![(false, 0), (true, 1)]);
+        // Single delete, restore, and purge epoch guards reject stale epochs.
+        let one = RecordId::Number(7);
+        assert!(poll_ready(shared.delete_in_epoch("customers", &one, 1)).is_err());
+        assert!(poll_ready(shared.restore_in_epoch_raw("customers", &one, 1)).is_err());
+        assert!(poll_ready(shared.restore_many_in_epoch(
+            "customers",
+            std::slice::from_ref(&one),
+            1
+        ))
+        .is_err());
+        assert!(poll_ready(shared.purge_in_epoch("customers", &one, 1)).is_err());
+        assert!(
+            poll_ready(shared.purge_many_in_epoch("customers", std::slice::from_ref(&one), 1))
+                .is_err()
+        );
+        assert!(local.restored.lock().unwrap().is_empty());
+        assert!(local.purged.lock().unwrap().is_empty());
+
+        // Offline epoch (3) forwards matching single/batch restore & purge to local.
+        provider.go_offline(&DataError::Network("down".into()));
+        assert_eq!(shared.source_epoch(), 3);
+        poll_ready(shared.delete_in_epoch("customers", &one, 3)).unwrap();
+        poll_ready(shared.restore_in_epoch_raw("customers", &one, 3)).unwrap();
+        assert_eq!(
+            poll_ready(shared.restore_many_in_epoch("customers", &[one.clone(), one.clone()], 3))
+                .unwrap(),
+            1
+        );
+        poll_ready(shared.purge_in_epoch("customers", &one, 3)).unwrap();
+        assert_eq!(
+            poll_ready(shared.purge_many_in_epoch("customers", &[one.clone(), one.clone()], 3))
+                .unwrap(),
+            1
+        );
+        assert_eq!(local.restored.lock().unwrap().len(), 2);
+        assert_eq!(local.purged.lock().unwrap().len(), 2);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(false, 0), (true, 1), (false, 0)]
+        );
 
         // Read fallback is restricted to network errors in the same source epoch.
         assert!(should_fallback_read(

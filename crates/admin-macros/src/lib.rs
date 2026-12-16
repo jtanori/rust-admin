@@ -67,6 +67,7 @@ struct FieldSpec {
     searchable: bool,
     hidden: bool,
     parent: bool,
+    soft_delete: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -143,6 +144,9 @@ fn parse_field(attrs: &[Attribute]) -> syn::Result<FieldSpec> {
                 spec.hidden = true;
             } else if meta.path.is_ident("parent") {
                 spec.parent = true;
+            } else if meta.path.is_ident("soft_delete") {
+                spec.soft_delete = true;
+                spec.hidden = true;
             } else if meta.path.is_ident("label") {
                 spec.label = Some(meta.value()?.parse::<LitStr>()?.value());
             } else if meta.path.is_ident("input") {
@@ -367,6 +371,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let mut id_ident: Option<syn::Ident> = None;
     let mut parent_tokens: Option<TokenStream2> = None;
+    let mut has_soft_delete = false;
     let mut column_defs: Vec<TokenStream2> = Vec::new();
     let mut field_value_arms: Vec<TokenStream2> = Vec::new();
     let mut set_field_arms: Vec<TokenStream2> = Vec::new();
@@ -409,6 +414,58 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
         if spec.id {
             id_ident = Some(ident.clone());
+        }
+
+        if spec.soft_delete {
+            if has_soft_delete {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "only one field may be annotated with `#[admin(soft_delete)]`",
+                ));
+            }
+            if name != "deleted_at" {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    "`#[admin(soft_delete)]` must annotate a field named `deleted_at`",
+                ));
+            }
+            if spec.id || spec.readonly || spec.parent || spec.reference.is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "`#[admin(soft_delete)]` cannot be combined with `id`, `readonly`, `parent`, or `reference`",
+                ));
+            }
+            let is_string = type_ident(&field.ty).as_deref() == Some("String");
+            let is_opt_string = single_generic_arg(&field.ty, "Option")
+                .and_then(type_ident)
+                .as_deref()
+                == Some("String");
+            if !is_string && !is_opt_string {
+                return Err(syn::Error::new_spanned(
+                    &field.ty,
+                    "`#[admin(soft_delete)]` only supports `String` or `Option<String>`",
+                ));
+            }
+            has_soft_delete = true;
+            if is_opt_string {
+                set_field_arms.push(quote! {
+                    #name => {
+                        if value.trim().is_empty() {
+                            self.#ident = ::std::option::Option::None;
+                        } else {
+                            self.#ident = ::std::option::Option::Some(value.to_string());
+                        }
+                        true
+                    }
+                });
+            } else {
+                set_field_arms.push(quote! {
+                    #name => {
+                        self.#ident = value.to_string();
+                        true
+                    }
+                });
+            }
         }
 
         if spec.parent {
@@ -1427,6 +1484,14 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         None => quote! {},
     };
 
+    let soft_delete_impl = has_soft_delete.then(|| {
+        quote! {
+            fn supports_soft_delete() -> bool {
+                true
+            }
+        }
+    });
+
     let form_id_binding = (!form_fields.is_empty()).then(|| {
         quote! {
             let form_id_prefix =
@@ -1481,6 +1546,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 #kanban_sum_impl
 
                 #calendar_impl
+
+                #soft_delete_impl
             }
 
             impl #struct_name {
@@ -1710,6 +1777,61 @@ mod tests {
             }
         };
         assert!(expand(&blank_select_str).is_err());
+
+        let valid_soft_delete: DeriveInput = syn::parse_quote! {
+            #[derive(Clone, Default)]
+            #[admin(resource = "docs", label = "Docs")]
+            pub struct SoftDoc {
+                #[admin(id)]
+                pub id: u64,
+                #[admin(soft_delete)]
+                pub deleted_at: String,
+            }
+        };
+        let rendered = expand(&valid_soft_delete)
+            .expect("valid soft_delete")
+            .to_string();
+        assert!(rendered.contains("fn supports_soft_delete () -> bool { true }"));
+        assert!(!rendered.contains("key : \"deleted_at\""));
+        assert!(rendered.contains("\"deleted_at\" =>"));
+
+        let opt_soft_delete: DeriveInput = syn::parse_quote! {
+            #[derive(Clone, Default)]
+            pub struct OptSoftDoc {
+                #[admin(id)]
+                pub id: u64,
+                #[admin(soft_delete)]
+                pub deleted_at: Option<String>,
+            }
+        };
+        let opt_rendered = expand(&opt_soft_delete)
+            .expect("valid Option<String> soft_delete")
+            .to_string();
+        assert!(opt_rendered.contains("fn supports_soft_delete () -> bool { true }"));
+
+        let wrong_name: DeriveInput = syn::parse_quote! {
+            pub struct WrongName {
+                #[admin(soft_delete)]
+                pub removed_at: String,
+            }
+        };
+        assert!(expand(&wrong_name).is_err());
+
+        let wrong_type: DeriveInput = syn::parse_quote! {
+            pub struct WrongType {
+                #[admin(soft_delete)]
+                pub deleted_at: u64,
+            }
+        };
+        assert!(expand(&wrong_type).is_err());
+
+        let readonly_soft_delete: DeriveInput = syn::parse_quote! {
+            pub struct ReadonlySoft {
+                #[admin(soft_delete, readonly)]
+                pub deleted_at: String,
+            }
+        };
+        assert!(expand(&readonly_soft_delete).is_err());
 
         let blank_value_list: DeriveInput = syn::parse_quote! {
             pub struct BlankValueList {
