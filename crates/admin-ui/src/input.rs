@@ -30,7 +30,7 @@ pub fn Input(
     #[prop(optional)] readonly: bool,
 ) -> impl IntoView {
     let base = format!(
-        "flex h-9 w-full rounded-md border bg-white px-3 py-1 text-sm shadow-xs transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-950 {FOCUS_RING}"
+        "flex h-9 w-full rounded-md border border-line bg-panel px-3 py-1 text-sm shadow-xs transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
     );
 
     let has_error_for_class = has_error;
@@ -56,9 +56,9 @@ pub fn Input(
             }
             class=move || {
                 let border = if has_error_for_class.map(|signal| signal.get()).unwrap_or(false) {
-                    "border-rose-500 text-rose-900 placeholder:text-rose-300 focus-visible:ring-rose-500 dark:text-rose-100"
+                    "border-danger text-danger placeholder:text-danger/60 focus-visible:ring-danger"
                 } else {
-                    "border-zinc-200 text-zinc-900 dark:border-zinc-800 dark:text-zinc-50"
+                    "border-line text-ink"
                 };
                 format!("{base} {border} {class_for_input}")
             }
@@ -97,7 +97,7 @@ pub fn Textarea(
         <textarea
             rows=rows.unwrap_or(3)
             class=format!(
-                "flex w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-sm shadow-xs placeholder:text-zinc-400 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-50 {FOCUS_RING} {class}"
+                "flex w-full rounded-md border border-line bg-panel px-3 py-2 text-sm shadow-xs text-ink placeholder:text-subtle {FOCUS_RING} {class}"
             )
             placeholder=placeholder.unwrap_or_default()
             prop:value=move || value.map(|signal| signal.get()).unwrap_or_default()
@@ -178,9 +178,9 @@ pub fn Switch(
                 disabled=is_disabled
                 class=move || {
                     let track = if is_checked() {
-                        "bg-indigo-600 dark:bg-indigo-500"
+                        "bg-accent"
                     } else {
-                        "bg-zinc-200 dark:bg-zinc-700"
+                        "bg-line"
                     };
                     format!(
                         "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors disabled:cursor-not-allowed disabled:opacity-50 {track} {FOCUS_RING}"
@@ -215,7 +215,7 @@ pub fn Switch(
             {label.map(|text| view! {
                 <label
                     for=label_for
-                    class="cursor-pointer select-none text-sm text-zinc-700 dark:text-zinc-200"
+                    class="cursor-pointer select-none text-sm text-ink"
                 >
                     {text}
                 </label>
@@ -274,12 +274,12 @@ pub fn NullableBooleanInput(
             }
             class=move || {
                 let border = if has_error.map(|signal| signal.get()).unwrap_or(false) {
-                    "border-rose-500"
+                    "border-danger"
                 } else {
-                    "border-zinc-200 dark:border-zinc-800"
+                    "border-line"
                 };
                 format!(
-                    "inline-flex h-9 w-full overflow-hidden rounded-md border bg-zinc-50 p-0.5 text-xs dark:bg-zinc-900 {border} {class}"
+                    "inline-flex h-9 w-full overflow-hidden rounded-md border bg-surface p-0.5 text-xs {border} {class}"
                 )
             }
         >
@@ -301,9 +301,9 @@ pub fn NullableBooleanInput(
                                     .map(|signal| signal.get() == candidate)
                                     .unwrap_or(candidate.is_none());
                                 let state = if active {
-                                    "bg-white font-medium text-zinc-900 shadow-sm dark:bg-zinc-950 dark:text-zinc-50"
+                                    "bg-panel font-medium text-ink shadow-sm"
                                 } else {
-                                    "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                                    "text-subtle hover:text-ink"
                                 };
                                 format!(
                                     "flex-1 cursor-pointer rounded px-2.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 {state} {FOCUS_RING}"
@@ -384,12 +384,12 @@ fn temporal_input(
                 readonly=readonly
                 class=move || {
                     let border = if has_error.map(|signal| signal.get()).unwrap_or(false) {
-                        "border-rose-500 text-rose-900 focus-visible:ring-rose-500 dark:text-rose-100"
+                        "border-danger text-danger focus-visible:ring-danger"
                     } else {
-                        "border-zinc-200 text-zinc-900 dark:border-zinc-800 dark:text-zinc-50"
+                        "border-line text-ink"
                     };
                     format!(
-                        "flex h-9 w-full rounded-md border bg-white px-3 py-1 text-sm shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-950 {border} {FOCUS_RING}"
+                        "flex h-9 w-full rounded-md border border-line bg-panel px-3 py-1 text-sm shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
                     )
                 }
                 on:input=move |event| {
@@ -410,7 +410,7 @@ fn temporal_input(
                         aria-label=clear_aria_label
                         title="Clear"
                         class=format!(
-                            "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-200 text-xs text-zinc-400 hover:text-zinc-700 dark:border-zinc-800 dark:hover:text-zinc-200 {FOCUS_RING}"
+                            "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-line text-xs text-subtle hover:text-ink {FOCUS_RING}"
                         )
                         on:click=move |_| {
                             if let Some(handler) = on_change {
@@ -601,7 +601,7 @@ pub fn ColorPicker(
                     disabled=is_disabled
                     prop:value=swatch_value
                     class=format!(
-                        "h-9 w-10 shrink-0 cursor-pointer rounded-md border border-zinc-200 bg-white p-0.5 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-950 {FOCUS_RING}"
+                        "h-9 w-10 shrink-0 cursor-pointer rounded-md border border-line bg-panel p-0.5 disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
                     )
                     on:input=move |event| {
                         let picked = event_target_value(&event);
@@ -641,12 +641,12 @@ pub fn ColorPicker(
                         let border = if has_error.map(|signal| signal.get()).unwrap_or(false)
                             || invalid_draft.get()
                         {
-                            "border-rose-500 text-rose-900 focus-visible:ring-rose-500 dark:text-rose-100"
+                            "border-danger text-danger focus-visible:ring-danger"
                         } else {
-                            "border-zinc-200 text-zinc-900 dark:border-zinc-800 dark:text-zinc-50"
+                            "border-line text-ink"
                         };
                         format!(
-                            "flex h-9 w-full rounded-md border bg-white px-3 py-1 font-mono text-sm shadow-sm transition-colors placeholder:text-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-950 {border} {FOCUS_RING}"
+                            "flex h-9 w-full rounded-md border border-line bg-panel px-3 py-1 font-mono text-sm shadow-sm transition-colors placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
                         )
                     }
                     on:input=move |event| {
@@ -687,7 +687,7 @@ pub fn ColorPicker(
                             aria-label="Clear color"
                             title="Clear"
                             class=format!(
-                                "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-200 text-xs text-zinc-400 hover:text-zinc-700 dark:border-zinc-800 dark:hover:text-zinc-200 {FOCUS_RING}"
+                                "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-line text-xs text-subtle hover:text-ink {FOCUS_RING}"
                             )
                             on:click=move |_| {
                                 draft.set(String::new());
@@ -707,7 +707,7 @@ pub fn ColorPicker(
                     view! {
                         <p
                             id=draft_error_id.get_value()
-                            class="text-[11px] font-medium text-rose-500 dark:text-rose-400"
+                            class="text-[11px] font-medium text-danger"
                         >
                             "Enter a 3- or 6-digit hex color (e.g. #6366f1)."
                         </p>

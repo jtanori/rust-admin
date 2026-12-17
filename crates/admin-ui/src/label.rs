@@ -12,7 +12,7 @@ pub fn Label(
             id=id
             for=for_id
             class=format!(
-                "text-[11px] font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400 select-none {class}"
+                "text-[11px] font-semibold uppercase tracking-wider text-subtle select-none {class}"
             )
         >
             {children()}

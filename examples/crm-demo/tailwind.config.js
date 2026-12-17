@@ -17,6 +17,7 @@ module.exports = {
         // Semantic tokens — see the :root / .dark blocks in input.css.
         surface: "rgb(var(--ra-surface) / <alpha-value>)",
         panel: "rgb(var(--ra-panel) / <alpha-value>)",
+        muted: "rgb(var(--ra-muted) / <alpha-value>)",
         line: "rgb(var(--ra-line) / <alpha-value>)",
         ink: "rgb(var(--ra-ink) / <alpha-value>)",
         subtle: "rgb(var(--ra-subtle) / <alpha-value>)",

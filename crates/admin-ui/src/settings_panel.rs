@@ -8,8 +8,10 @@
 //!   registers a new profile through `POST /api/_admin/connections`. A failed
 //!   switch restores the previous backend on the server; the panel re-reads
 //!   `/api/_admin/setup` afterwards so the active flag stays truthful.
-//! * **Workspace preferences** — accent, density, mutation mode, realtime SSE,
-//!   locale and dark mode. Every change persists to `localStorage`
+//! * **Workspace preferences** — the theme configurator (color mode
+//!   light/dark/system, accent, surface preset, corner radius, font scale,
+//!   JSON import/export) plus density, mutation mode, realtime SSE and
+//!   locale. Every change persists to `localStorage`
 //!   ([`crate::preferences`]) and applies live through `--ra-*` tokens
 //!   ([`crate::theme::apply_preferences`]).
 //!
@@ -21,7 +23,7 @@
 use admin_core::config::{
     ConnectionStatus, DatabaseConnectionProfile, DatabaseDriver, GridDensity, MutationMode,
 };
-use admin_core::theme::Accent;
+use admin_core::theme::{Accent, SurfacePreset, ThemeExport, ThemeMode};
 use admin_core::{Role, WorkspacePreferences};
 use leptos::prelude::*;
 
@@ -89,6 +91,43 @@ pub(crate) fn with_accent(
     Some(next)
 }
 
+/// Validates and applies a surface preset choice to a copy of the preferences.
+pub(crate) fn with_preset(
+    preferences: &WorkspacePreferences,
+    preset_id: &str,
+) -> Option<WorkspacePreferences> {
+    let preset = SurfacePreset::from_id(preset_id)?;
+    let mut next = preferences.clone();
+    next.theme_preset = preset.id().to_string();
+    Some(next)
+}
+
+/// Serialises the theme half of the preferences as portable JSON — what the
+/// configurator's Export button writes to the textarea.
+pub(crate) fn export_theme_json(preferences: &WorkspacePreferences) -> String {
+    let snapshot = ThemeExport::from_theme(&preferences.theme(), preferences.theme_mode());
+    serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+}
+
+/// Parses an imported theme JSON snapshot onto a copy of the preferences.
+/// Unknown ids and malformed JSON return a human error; unrelated settings
+/// (density, locale, …) are left untouched.
+pub(crate) fn import_theme_json(
+    preferences: &WorkspacePreferences,
+    json: &str,
+) -> Result<WorkspacePreferences, String> {
+    let snapshot: ThemeExport =
+        serde_json::from_str(json).map_err(|error| format!("invalid JSON: {error}"))?;
+    let (theme, mode) = snapshot.to_theme()?;
+    let mut next = preferences.clone();
+    next.accent_color = theme.accent.id().to_string();
+    next.theme_radius_px = theme.radius_px;
+    next.theme_font_scale_pct = theme.font_scale_pct;
+    next.theme_preset = theme.preset.id().to_string();
+    next.theme_mode = mode.id().to_string();
+    Ok(next)
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let client = StoredValue::new(client);
@@ -104,12 +143,12 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let preferences = RwSignal::new(initial_preferences);
 
     let persist = move |mut next: WorkspacePreferences| {
-        // The `<html class="dark">` toggle is the truth for dark mode: the
-        // panel's dark-mode checkbox and the reset button set the class before
-        // calling this, and a toggle from the command palette while the panel
-        // is open is picked up here instead of being overwritten by a stale
-        // copy of `preferences`.
-        next.dark_mode = crate::theme::is_dark_mode();
+        // The stored mode is the truth: explicit light/dark modes resolve to
+        // themselves, `system` reads the live OS preference, and a command-
+        // palette toggle (which writes an explicit mode) is picked up here
+        // instead of being overwritten by a stale copy of `preferences`.
+        // `apply_preferences` then sets the class and the tokens together.
+        next.dark_mode = crate::theme::resolve_dark(next.theme_mode());
         apply_preferences(&next);
         preferences.set(next.clone());
         let saved = persist_preferences(&next);
@@ -530,6 +569,9 @@ fn preferences_section(
     preferences: RwSignal<WorkspacePreferences>,
     on_change: Callback<WorkspacePreferences>,
 ) -> impl IntoView {
+    let theme_json = RwSignal::new(String::new());
+    let json_error = RwSignal::new(Option::<String>::None);
+
     fn update(
         preferences: RwSignal<WorkspacePreferences>,
         on_change: Callback<WorkspacePreferences>,
@@ -585,74 +627,247 @@ fn preferences_section(
 
             <div class=SECTION>
                 <h2 class="text-sm font-semibold text-ink">"Appearance"</h2>
-                <div class="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-ink">
-                    <label class="flex cursor-pointer items-center gap-2">
+                <p class="mt-1 text-xs text-subtle">
+                    "Color mode, surface preset, radius and font scale apply
+                    immediately through --ra-* tokens and persist for reloads."
+                </p>
+                <div class="mt-3 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-ink">
+                        <span class="text-subtle">"Color mode"</span>
+                        <div class="flex overflow-hidden rounded-[var(--ra-radius)] border border-line">
+                            {ThemeMode::ALL
+                                .into_iter()
+                                .map(|mode| {
+                                    let is_current =
+                                        move || preferences.get().theme_mode() == mode;
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || format!(
+                                                "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
+                                                if is_current() {
+                                                    "bg-accent text-accent-fg"
+                                                } else {
+                                                    "text-subtle hover:text-ink"
+                                                },
+                                            )
+                                            on:click=move |_| {
+                                                update(preferences, on_change, |prefs| {
+                                                    prefs.theme_mode = mode.id().to_string();
+                                                });
+                                            }
+                                        >
+                                            {mode.label()}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-ink">
+                        <span class="text-subtle">"Surface preset"</span>
+                        <div class="flex overflow-hidden rounded-[var(--ra-radius)] border border-line">
+                            {SurfacePreset::ALL
+                                .into_iter()
+                                .map(|preset| {
+                                    let is_current =
+                                        move || preferences.get().theme_preset == preset.id();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || format!(
+                                                "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
+                                                if is_current() {
+                                                    "bg-accent text-accent-fg"
+                                                } else {
+                                                    "text-subtle hover:text-ink"
+                                                },
+                                            )
+                                            on:click=move |_| {
+                                                if let Some(next) =
+                                                    with_preset(&preferences.get_untracked(), preset.id())
+                                                {
+                                                    on_change.run(next);
+                                                }
+                                            }
+                                        >
+                                            {preset.label()}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    </div>
+
+                    <label class="flex flex-wrap items-center gap-3 text-xs text-ink">
+                        <span class="text-subtle">"Corner radius"</span>
                         <input
-                            type="checkbox"
-                            class="h-3.5 w-3.5 cursor-pointer accent-[var(--ra-accent)]"
-                            prop:checked=move || preferences.get().dark_mode
-                            on:change=move |event| {
-                                let checked = event_target_checked(&event);
-                                crate::theme::set_dark_mode(checked);
-                                update(preferences, on_change, |prefs| prefs.dark_mode = checked);
+                            type="range"
+                            min="0"
+                            max="24"
+                            step="1"
+                            class="h-1.5 w-44 cursor-pointer accent-[var(--ra-accent)]"
+                            prop:value=move || preferences.get().theme_radius_px.to_string()
+                            on:input=move |event| {
+                                let value = event_target_value(&event);
+                                let radius = value
+                                    .parse::<i64>()
+                                    .map(|raw| raw.clamp(0, 24) as u8)
+                                    .unwrap_or_else(|_| {
+                                        preferences.get_untracked().theme_radius_px
+                                    });
+                                if radius != preferences.get_untracked().theme_radius_px {
+                                    update(preferences, on_change, |prefs| {
+                                        prefs.theme_radius_px = radius;
+                                    });
+                                }
                             }
                         />
-                        <span>"Dark mode"</span>
+                        <span class="font-mono text-[11px] text-subtle">
+                            {move || format!("{}px", preferences.get().theme_radius_px)}
+                        </span>
                     </label>
-                    <label class="flex items-center gap-2">
-                        <span class="text-subtle">"Grid density"</span>
-                        <select
-                            class=format!("{FIELD} w-auto")
-                            on:change=move |event| {
+
+                    <label class="flex flex-wrap items-center gap-3 text-xs text-ink">
+                        <span class="text-subtle">"Font scale"</span>
+                        <input
+                            type="range"
+                            min="80"
+                            max="125"
+                            step="1"
+                            class="h-1.5 w-44 cursor-pointer accent-[var(--ra-accent)]"
+                            prop:value=move || preferences.get().theme_font_scale_pct.to_string()
+                            on:input=move |event| {
                                 let value = event_target_value(&event);
-                                let density = value
-                                    .parse::<usize>()
-                                    .ok()
-                                    .and_then(|index| GridDensity::ALL.get(index).copied())
-                                    .unwrap_or_default();
-                                update(preferences, on_change, |prefs| prefs.density = density);
+                                let scale = value
+                                    .parse::<i64>()
+                                    .map(|raw| raw.clamp(80, 125) as u8)
+                                    .unwrap_or_else(|_| {
+                                        preferences.get_untracked().theme_font_scale_pct
+                                    });
+                                if scale != preferences.get_untracked().theme_font_scale_pct {
+                                    update(preferences, on_change, |prefs| {
+                                        prefs.theme_font_scale_pct = scale;
+                                    });
+                                }
                             }
-                        >
-                            {GridDensity::ALL
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, density)| {
-                                    view! {
-                                        <option
-                                            value=index.to_string()
-                                            selected=move || preferences.get().density == density
-                                        >
-                                            {density.label()}
-                                        </option>
-                                    }
-                                })
-                                .collect_view()}
-                        </select>
+                        />
+                        <span class="font-mono text-[11px] text-subtle">
+                            {move || format!("{}%", preferences.get().theme_font_scale_pct)}
+                        </span>
                     </label>
-                    <label class="flex items-center gap-2">
-                        <span class="text-subtle">"Locale"</span>
-                        <select
-                            class=format!("{FIELD} w-auto")
-                            on:change=move |event| {
-                                let locale = event_target_value(&event);
-                                update(preferences, on_change, |prefs| prefs.locale = locale);
+
+                    <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-ink">
+                        <label class="flex items-center gap-2">
+                            <span class="text-subtle">"Grid density"</span>
+                            <select
+                                class=format!("{FIELD} w-auto")
+                                on:change=move |event| {
+                                    let value = event_target_value(&event);
+                                    let density = value
+                                        .parse::<usize>()
+                                        .ok()
+                                        .and_then(|index| GridDensity::ALL.get(index).copied())
+                                        .unwrap_or_default();
+                                    update(preferences, on_change, |prefs| prefs.density = density);
+                                }
+                            >
+                                {GridDensity::ALL
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, density)| {
+                                        view! {
+                                            <option
+                                                value=index.to_string()
+                                                selected=move || preferences.get().density == density
+                                            >
+                                                {density.label()}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </select>
+                        </label>
+                        <label class="flex items-center gap-2">
+                            <span class="text-subtle">"Locale"</span>
+                            <select
+                                class=format!("{FIELD} w-auto")
+                                on:change=move |event| {
+                                    let locale = event_target_value(&event);
+                                    update(preferences, on_change, |prefs| prefs.locale = locale);
+                                }
+                            >
+                                {WorkspacePreferences::LOCALES
+                                    .into_iter()
+                                    .map(|locale| {
+                                        view! {
+                                            <option
+                                                value=locale
+                                                selected=move || preferences.get().locale == locale
+                                            >
+                                                {locale}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </select>
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class=SECTION>
+                <h2 class="text-sm font-semibold text-ink">"Theme JSON"</h2>
+                <p class="mt-1 text-xs text-subtle">
+                    "Export the current theme (accent, radius, font scale,
+                    preset, mode) or paste a snapshot to import it."
+                </p>
+                <textarea
+                    class="mt-3 h-32 w-full resize-y rounded-[var(--ra-radius)] border border-line bg-panel px-3 py-2 font-mono text-[11px] text-ink placeholder:text-subtle focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+                    placeholder="Paste a theme JSON snapshot here"
+                    prop:value=move || theme_json.get()
+                    on:input=move |event| {
+                        theme_json.set(event_target_value(&event));
+                        json_error.set(None);
+                    }
+                ></textarea>
+                <div class="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        class=format!("{BTN} {BTN_OUTLINE}")
+                        on:click=move |_| {
+                            theme_json.set(export_theme_json(&preferences.get_untracked()));
+                            json_error.set(None);
+                        }
+                    >
+                        "Export"
+                    </button>
+                    <button
+                        type="button"
+                        class=format!("{BTN} {BTN_PRIMARY}")
+                        on:click=move |_| {
+                            match import_theme_json(
+                                &preferences.get_untracked(),
+                                &theme_json.get_untracked(),
+                            ) {
+                                Ok(next) => {
+                                    json_error.set(None);
+                                    on_change.run(next);
+                                }
+                                Err(error) => json_error.set(Some(error)),
                             }
-                        >
-                            {WorkspacePreferences::LOCALES
-                                .into_iter()
-                                .map(|locale| {
-                                    view! {
-                                        <option
-                                            value=locale
-                                            selected=move || preferences.get().locale == locale
-                                        >
-                                            {locale}
-                                        </option>
-                                    }
-                                })
-                                .collect_view()}
-                        </select>
-                    </label>
+                        }
+                    >
+                        "Import"
+                    </button>
+                    {move || {
+                        json_error.get().map(|error| {
+                            view! {
+                                <span class="text-xs text-danger">{error}</span>
+                            }
+                        })
+                    }}
                 </div>
             </div>
 
@@ -715,7 +930,7 @@ fn preferences_section(
                     </label>
                 </div>
                 <p class="mt-2 text-[11px] text-subtle">
-                    "Mutation mode and density apply when a resource page loads; the accent and dark mode apply immediately."
+                    "Mutation mode and density apply when a resource page loads; the theme controls apply immediately."
                 </p>
             </div>
 
@@ -735,7 +950,6 @@ fn preferences_section(
                     type="button"
                     class=format!("{BTN} {BTN_OUTLINE}")
                     on:click=move |_| {
-                        crate::theme::set_dark_mode(WorkspacePreferences::default().dark_mode);
                         on_change.run(WorkspacePreferences::default());
                     }
                 >
@@ -815,6 +1029,60 @@ mod tests {
 
         let admin = sample_status("session", false, true, Some(Role::Admin));
         assert!(connection_gate_message(Some(&admin)).is_none());
+    }
+
+    #[test]
+    fn theme_json_export_import_round_trips_and_preserves_other_settings() {
+        let prefs = WorkspacePreferences {
+            accent_color: "rose".to_string(),
+            locale: "de-DE".to_string(),
+            theme_radius_px: 14,
+            theme_font_scale_pct: 108,
+            theme_preset: "material".to_string(),
+            theme_mode: "dark".to_string(),
+            dark_mode: true,
+            ..WorkspacePreferences::default()
+        };
+        let json = export_theme_json(&prefs);
+        assert!(json.contains("\"material\""));
+        assert!(json.contains("\"dark\""));
+
+        // Import onto a *different* base: theme fields take the snapshot,
+        // unrelated settings survive.
+        let base = WorkspacePreferences {
+            locale: "ja-JP".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        let back = import_theme_json(&base, &json).unwrap();
+        assert_eq!(back.accent_color, "rose");
+        assert_eq!(back.theme_radius_px, 14);
+        assert_eq!(back.theme_font_scale_pct, 108);
+        assert_eq!(back.theme_preset, "material");
+        assert_eq!(back.theme_mode(), ThemeMode::Dark);
+        assert_eq!(back.locale, "ja-JP");
+
+        assert!(with_preset(&prefs, "material").is_some());
+        assert!(with_preset(&prefs, "neumorphism").is_none());
+    }
+
+    #[test]
+    fn theme_json_import_rejects_malformed_and_unknown_values() {
+        let base = WorkspacePreferences::default();
+        let err = import_theme_json(&base, "{not json").unwrap_err();
+        assert!(err.contains("invalid JSON"));
+
+        let unknown_accent = r#"{"accent":"chartreuse","radius_px":8,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        assert!(import_theme_json(&base, unknown_accent)
+            .unwrap_err()
+            .contains("accent"));
+
+        // Out-of-range numbers are clamped like the live theme, not rejected.
+        let wild = r#"{"accent":"rose","radius_px":250,"font_scale_pct":5,"preset":"material","mode":"system"}"#;
+        let applied = import_theme_json(&base, wild).unwrap();
+        assert_eq!(applied.theme_radius_px, 24);
+        assert_eq!(applied.theme_font_scale_pct, 80);
+        assert_eq!(applied.theme_mode(), ThemeMode::System);
+        assert_eq!(applied.theme_preset, "material");
     }
 
     #[test]

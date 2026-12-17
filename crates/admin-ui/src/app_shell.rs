@@ -29,37 +29,37 @@ pub fn AppShell(
     let allow_role_switch = allow_role_switch.unwrap_or_else(|| Signal::derive(|| true));
 
     view! {
-        <div class="flex min-h-screen bg-zinc-50/60 font-sans text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-50">
-            <aside class="flex w-64 shrink-0 select-none flex-col justify-between border-r border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+        <div class="flex min-h-screen bg-surface/60 font-sans text-ink antialiased">
+            <aside class="flex w-64 shrink-0 select-none flex-col justify-between border-r border-line bg-panel">
                 <div class="space-y-6 p-4">
                     <div class="flex items-center justify-between px-2">
                         <div class="flex items-center gap-2.5">
-                            <div class="flex h-6 w-6 items-center justify-center rounded-md bg-zinc-900 text-xs font-bold text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-900">
+                            <div class="flex h-6 w-6 items-center justify-center rounded-md bg-ink text-xs font-bold text-surface shadow-xs">
                                 "◈"
                             </div>
                             <span class="text-sm font-bold tracking-tight">{title}</span>
                         </div>
-                        <span class="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 dark:bg-zinc-900">
+                        <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-subtle">
                             {version}
                         </span>
                     </div>
 
                     <button
                         type="button"
-                        class="flex w-full cursor-pointer items-center justify-between rounded-md border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs text-zinc-500 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800/80"
+                        class="flex w-full cursor-pointer items-center justify-between rounded-md border border-line bg-panel px-3 py-1.5 text-xs text-subtle transition-colors hover:bg-muted"
                         on:click=move |_| on_open_command.run(())
                     >
                         <span class="flex items-center gap-2">
                             <span>"⌕"</span>
                             <span>"Quick actions…"</span>
                         </span>
-                        <kbd class="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] dark:border-zinc-800 dark:bg-zinc-950">
+                        <kbd class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px]">
                             "⌘K"
                         </kbd>
                     </button>
 
                     <nav class="space-y-1">
-                        <div class="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        <div class="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-subtle">
                             "Resources"
                         </div>
                         {resources
@@ -74,9 +74,9 @@ pub fn AppShell(
                                         class=move || format!(
                                             "flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium transition-colors {}",
                                             if is_active() {
-                                                "bg-zinc-900 text-zinc-50 shadow-2xs dark:bg-zinc-100 dark:text-zinc-900"
+                                                "bg-ink text-surface shadow-2xs"
                                             } else {
-                                                "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                                                "text-subtle hover:bg-muted hover:text-ink"
                                             },
                                         )
                                         on:click=move |_| on_select_resource.run(name_for_click.clone())
@@ -90,11 +90,11 @@ pub fn AppShell(
                     </nav>
                 </div>
 
-                <div class="space-y-3 border-t border-zinc-200 p-4 dark:border-zinc-800">
+                <div class="space-y-3 border-t border-line p-4">
                     <div class="flex items-center justify-between gap-2">
                         <div class="min-w-0">
                             <div class="truncate text-xs font-semibold">{move || user.get().name}</div>
-                            <div class="truncate font-mono text-[11px] text-zinc-400">
+                            <div class="truncate font-mono text-[11px] text-subtle">
                                 {move || user.get().email}
                             </div>
                         </div>
@@ -109,10 +109,10 @@ pub fn AppShell(
                         }}
                     </div>
 
-                    <div class="flex items-center justify-between border-t border-zinc-100 pt-2 text-xs text-zinc-500 dark:border-zinc-900">
+                    <div class="flex items-center justify-between border-t border-line/50 pt-2 text-xs text-subtle">
                         <button
                             type="button"
-                            class="cursor-pointer hover:text-zinc-900 dark:hover:text-zinc-100"
+                            class="cursor-pointer hover:text-ink"
                             on:click=move |_| {
                                 toggle_dark_mode();
                             }
@@ -121,7 +121,7 @@ pub fn AppShell(
                         </button>
                         <button
                             type="button"
-                            class="cursor-pointer text-rose-500 hover:underline"
+                            class="cursor-pointer text-danger hover:underline"
                             on:click=move |_| on_logout.run(())
                         >
                             "Sign out"
@@ -131,19 +131,19 @@ pub fn AppShell(
             </aside>
 
             <div class="flex min-w-0 flex-1 flex-col">
-                <header class="flex h-14 items-center justify-between border-b border-zinc-200 bg-white/80 px-8 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-950/80">
+                <header class="flex h-14 items-center justify-between border-b border-line bg-panel/80 px-8 backdrop-blur-sm">
                     <div class="flex items-center gap-2 text-sm">
-                        <span class="text-zinc-400">"Workspace"</span>
-                        <span class="text-zinc-300 dark:text-zinc-700">"/"</span>
-                        <span class="font-semibold capitalize text-zinc-900 dark:text-zinc-100">
+                        <span class="text-subtle">"Workspace"</span>
+                        <span class="text-subtle/60">"/"</span>
+                        <span class="font-semibold capitalize text-ink">
                             {move || active_resource.get()}
                         </span>
                     </div>
 
                     <div class="flex items-center gap-4">
                         {move || allow_role_switch.get().then(|| view! {
-                            <div class="hidden items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900 md:flex">
-                                <span class="px-2 font-mono text-[10px] uppercase text-zinc-400">"Role:"</span>
+                            <div class="hidden items-center rounded-lg border border-line bg-muted p-0.5 text-xs md:flex">
+                                <span class="px-2 font-mono text-[10px] uppercase text-subtle">"Role:"</span>
                                 {Role::ALL
                                     .into_iter()
                                     .map(|role| {
@@ -154,9 +154,9 @@ pub fn AppShell(
                                                 class=move || format!(
                                                     "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors {}",
                                                     if is_current() {
-                                                        "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-50"
+                                                        "bg-panel text-ink shadow-2xs"
                                                     } else {
-                                                        "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                                                        "text-subtle hover:text-ink"
                                                     },
                                                 )
                                                 on:click=move |_| on_switch_role.run(role)
@@ -171,11 +171,11 @@ pub fn AppShell(
 
                         <button
                             type="button"
-                            class="inline-flex cursor-pointer items-center gap-2 rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium transition-colors hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                            class="inline-flex cursor-pointer items-center gap-2 rounded-md border border-line bg-panel px-3 py-1.5 text-xs font-medium transition-colors hover:bg-muted"
                             on:click=move |_| on_open_audit.run(())
                         >
                             <span>"◴ Audit Log"</span>
-                            <span class="rounded-full bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-white dark:bg-zinc-100 dark:text-zinc-900">
+                            <span class="rounded-full bg-ink px-1.5 py-0.5 font-mono text-[10px] text-surface">
                                 {move || audit_count.get()}
                             </span>
                         </button>

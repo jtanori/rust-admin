@@ -39,20 +39,14 @@ pub fn Button(
     );
 
     let variant_classes = match variant {
-        ButtonVariant::Primary => {
-            "bg-zinc-900 text-zinc-50 shadow-xs hover:bg-zinc-800 dark:bg-zinc-50 dark:text-zinc-900 dark:hover:bg-zinc-200"
-        }
-        ButtonVariant::Secondary => {
-            "bg-zinc-100 text-zinc-900 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-50 dark:hover:bg-zinc-700"
-        }
+        ButtonVariant::Primary => "bg-ink text-surface shadow-xs hover:bg-ink/90",
+        ButtonVariant::Secondary => "bg-muted text-ink hover:bg-ink/10",
         ButtonVariant::Outline => {
-            "border border-zinc-200 bg-white text-zinc-900 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-transparent dark:text-zinc-100 dark:hover:bg-zinc-800"
+            "border border-line bg-panel text-ink hover:bg-muted dark:bg-transparent"
         }
-        ButtonVariant::Ghost => {
-            "text-zinc-900 hover:bg-zinc-100 dark:text-zinc-100 dark:hover:bg-zinc-800"
-        }
-        ButtonVariant::Destructive => "bg-rose-600 text-white hover:bg-rose-700 shadow-xs",
-        ButtonVariant::Link => "text-zinc-900 underline underline-offset-4 hover:text-zinc-600 dark:text-zinc-100",
+        ButtonVariant::Ghost => "text-ink hover:bg-muted",
+        ButtonVariant::Destructive => "bg-danger text-white hover:bg-danger/90 shadow-xs",
+        ButtonVariant::Link => "text-ink underline underline-offset-4 hover:text-ink/70",
     };
 
     let size_classes = match size {

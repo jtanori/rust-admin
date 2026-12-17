@@ -5,6 +5,11 @@
 //! properties. Applying the result to a root element makes every component that
 //! reads `var(--ra-*)` follow the theme.
 //!
+//! A theme carries an accent family, a surface preset (shadcn/ui is the
+//! permanent default; Material is an optional cosmetic preset expressed as
+//! plain data — no JS runtime dependency), a radius and a font scale.
+//! [`ThemeMode`] describes how dark is resolved (light / dark / system).
+//!
 //! Scope note: this repository's primitives still use literal Tailwind colours
 //! in places. The tokens are real, the migration is partial, and the audit says
 //! so instead of claiming a complete theme engine.
@@ -68,6 +73,150 @@ impl Accent {
     }
 }
 
+/// How dark mode is resolved for the workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    /// Always light.
+    Light,
+    /// Always dark.
+    Dark,
+    /// Follow the OS preference (`prefers-color-scheme`), live.
+    #[default]
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::System => "System",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.id() == id)
+    }
+}
+
+/// The six surface tokens of a preset, as `r g b` triplets ready for
+/// `rgb(var(--ra-…) / <alpha-value>)` in the host Tailwind config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfacePalette {
+    pub surface: &'static str,
+    pub panel: &'static str,
+    pub muted: &'static str,
+    pub line: &'static str,
+    pub ink: &'static str,
+    pub subtle: &'static str,
+}
+
+impl SurfacePalette {
+    fn pairs(&self) -> [(&'static str, &'static str); 6] {
+        [
+            ("--ra-surface", self.surface),
+            ("--ra-panel", self.panel),
+            ("--ra-muted", self.muted),
+            ("--ra-line", self.line),
+            ("--ra-ink", self.ink),
+            ("--ra-subtle", self.subtle),
+        ]
+    }
+}
+
+/// Surface presets. shadcn/ui (zinc) is the permanent default and matches the
+/// values already shipped in `input.css`; Material is an optional cosmetic
+/// preset carried as data only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SurfacePreset {
+    #[default]
+    Shadcn,
+    Material,
+}
+
+impl SurfacePreset {
+    pub const ALL: [SurfacePreset; 2] = [SurfacePreset::Shadcn, SurfacePreset::Material];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Shadcn => "shadcn",
+            Self::Material => "material",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shadcn => "shadcn/ui",
+            Self::Material => "Material",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.id() == id)
+    }
+
+    /// The light-mode surface tokens for this preset.
+    pub fn light_palette(self) -> SurfacePalette {
+        match self {
+            // Matches the shipped `:root` block (zinc-50/white/zinc-100/
+            // zinc-200/zinc-900/zinc-500) so the default preset changes nothing.
+            Self::Shadcn => SurfacePalette {
+                surface: "250 250 250",
+                panel: "255 255 255",
+                muted: "244 244 245",
+                line: "228 228 231",
+                ink: "24 24 27",
+                subtle: "113 113 122",
+            },
+            // Material 3 baseline approximations: surface, surface-container,
+            // outline-variant, on-surface, on-surface-variant.
+            Self::Material => SurfacePalette {
+                surface: "254 247 255",
+                panel: "255 255 255",
+                muted: "236 230 240",
+                line: "202 196 208",
+                ink: "29 27 32",
+                subtle: "73 69 78",
+            },
+        }
+    }
+
+    /// The dark-mode surface tokens for this preset.
+    pub fn dark_palette(self) -> SurfacePalette {
+        match self {
+            // Matches the shipped `.dark` block (zinc-950/zinc-900/zinc-800/
+            // zinc-800/zinc-50/zinc-400); muted shares zinc-800 with line,
+            // exactly as the current secondary/ghost button shades do.
+            Self::Shadcn => SurfacePalette {
+                surface: "9 9 11",
+                panel: "24 24 27",
+                muted: "39 39 42",
+                line: "39 39 42",
+                ink: "250 250 250",
+                subtle: "161 161 170",
+            },
+            Self::Material => SurfacePalette {
+                surface: "20 18 24",
+                panel: "29 27 32",
+                muted: "33 31 38",
+                line: "73 69 78",
+                ink: "230 224 233",
+                subtle: "202 196 208",
+            },
+        }
+    }
+}
+
 /// The configurable surface of the workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Theme {
@@ -76,6 +225,8 @@ pub struct Theme {
     pub radius_px: u8,
     /// Base font size percentage; clamped to 80-125.
     pub font_scale_pct: u8,
+    /// Surface token preset; shadcn/ui is the permanent default.
+    pub preset: SurfacePreset,
 }
 
 impl Default for Theme {
@@ -84,6 +235,7 @@ impl Default for Theme {
             accent: Accent::Indigo,
             radius_px: 8,
             font_scale_pct: 100,
+            preset: SurfacePreset::Shadcn,
         }
     }
 }
@@ -104,9 +256,11 @@ impl Theme {
     }
 
     /// CSS declarations for a root element. Deterministic ordering makes the
-    /// output easy to diff and to test.
-    pub fn css_variables(&self) -> String {
-        self.variable_pairs()
+    /// output easy to diff and to test. `dark` selects which surface palette
+    /// is emitted, because inline custom properties on `<html>` outrank the
+    /// stylesheet's `.dark` rule.
+    pub fn css_variables(&self, dark: bool) -> String {
+        self.variable_pairs(dark)
             .iter()
             .map(|(name, value)| format!("{name}: {value};\n"))
             .collect()
@@ -114,17 +268,74 @@ impl Theme {
 
     /// The same declarations as `(property, value)` pairs, for callers that
     /// set each custom property on a DOM element style (`set_property`) instead
-    /// of injecting a stylesheet.
-    pub fn variable_pairs(&self) -> Vec<(&'static str, String)> {
+    /// of injecting a stylesheet. Includes the surface tokens for `dark`, so
+    /// one write covers accent, radius, font scale and surfaces together.
+    pub fn variable_pairs(&self, dark: bool) -> Vec<(&'static str, String)> {
         let sanitised = self.sanitised();
         let (accent, accent_hover, accent_fg) = sanitised.accent.palette();
-        vec![
+        let palette = if dark {
+            sanitised.preset.dark_palette()
+        } else {
+            sanitised.preset.light_palette()
+        };
+        let mut pairs = vec![
             ("--ra-accent", accent.to_string()),
             ("--ra-accent-hover", accent_hover.to_string()),
             ("--ra-accent-fg", accent_fg.to_string()),
             ("--ra-radius", format!("{}px", sanitised.radius_px)),
             ("--ra-font-scale", format!("{}%", sanitised.font_scale_pct)),
-        ]
+        ];
+        pairs.extend(
+            palette
+                .pairs()
+                .into_iter()
+                .map(|(name, value)| (name, value.to_string())),
+        );
+        pairs
+    }
+}
+
+/// Portable JSON snapshot of the theme controls: what the configurator's
+/// Export button writes and its Import button parses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeExport {
+    pub accent: String,
+    pub radius_px: u8,
+    pub font_scale_pct: u8,
+    pub preset: String,
+    pub mode: String,
+}
+
+impl ThemeExport {
+    pub fn from_theme(theme: &Theme, mode: ThemeMode) -> Self {
+        let theme = theme.sanitised();
+        Self {
+            accent: theme.accent.id().to_string(),
+            radius_px: theme.radius_px,
+            font_scale_pct: theme.font_scale_pct,
+            preset: theme.preset.id().to_string(),
+            mode: mode.id().to_string(),
+        }
+    }
+
+    /// Validates an imported snapshot. Unknown ids and out-of-range numbers
+    /// are rejected with a human error instead of silently half-applying;
+    /// radius and font scale are clamped the same way the live theme is.
+    pub fn to_theme(&self) -> Result<(Theme, ThemeMode), String> {
+        let accent = Accent::from_id(&self.accent)
+            .ok_or_else(|| format!("unknown accent '{}'", self.accent))?;
+        let preset = SurfacePreset::from_id(&self.preset)
+            .ok_or_else(|| format!("unknown surface preset '{}'", self.preset))?;
+        let mode = ThemeMode::from_id(&self.mode)
+            .ok_or_else(|| format!("unknown color mode '{}'", self.mode))?;
+        let theme = Theme {
+            accent,
+            radius_px: self.radius_px,
+            font_scale_pct: self.font_scale_pct,
+            preset,
+        }
+        .sanitised();
+        Ok((theme, mode))
     }
 }
 
@@ -160,11 +371,134 @@ mod tests {
             accent: Accent::Emerald,
             radius_px: 4,
             font_scale_pct: 110,
+            ..Theme::default()
         }
-        .css_variables();
+        .css_variables(false);
         assert!(css.contains("--ra-accent: #059669;"));
         assert!(css.contains("--ra-radius: 4px;"));
         assert!(css.contains("--ra-font-scale: 110%;"));
+    }
+
+    #[test]
+    fn modes_and_presets_round_trip_through_their_ids() {
+        for mode in ThemeMode::ALL {
+            assert_eq!(ThemeMode::from_id(mode.id()), Some(mode));
+        }
+        assert_eq!(ThemeMode::from_id("sepia"), None);
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
+
+        for preset in SurfacePreset::ALL {
+            assert_eq!(SurfacePreset::from_id(preset.id()), Some(preset));
+        }
+        assert_eq!(SurfacePreset::from_id("neumorphism"), None);
+        assert_eq!(SurfacePreset::default(), SurfacePreset::Shadcn);
+    }
+
+    #[test]
+    fn surface_palettes_are_triplets_and_differ_by_preset_and_mode() {
+        // Note: tokens may legitimately coincide (shadcn dark muted == line,
+        // both presets ship a white panel), so uniqueness is not asserted —
+        // only the format and the mode/preset differences below.
+        for preset in SurfacePreset::ALL {
+            for palette in [preset.light_palette(), preset.dark_palette()] {
+                for value in [
+                    palette.surface,
+                    palette.panel,
+                    palette.muted,
+                    palette.line,
+                    palette.ink,
+                    palette.subtle,
+                ] {
+                    let channels: Vec<u8> = value
+                        .split(' ')
+                        .map(|part| part.parse::<u8>().expect("rgb triplet"))
+                        .collect();
+                    assert_eq!(channels.len(), 3, "{value} is not an rgb triplet");
+                }
+            }
+            assert_ne!(
+                preset.light_palette().surface,
+                preset.dark_palette().surface,
+                "{preset:?} light and dark surfaces must differ"
+            );
+        }
+        assert_ne!(
+            SurfacePreset::Shadcn.light_palette().surface,
+            SurfacePreset::Material.light_palette().surface,
+            "presets must be visually distinct"
+        );
+    }
+
+    #[test]
+    fn surfaces_follow_the_requested_mode_and_preset() {
+        let theme = Theme::default();
+        let light = theme.variable_pairs(false);
+        let dark = theme.variable_pairs(true);
+        let light_map: std::collections::HashMap<_, _> = light.into_iter().collect();
+        let dark_map: std::collections::HashMap<_, _> = dark.into_iter().collect();
+        // shadcn default matches the shipped input.css values exactly.
+        assert_eq!(light_map["--ra-surface"], "250 250 250");
+        assert_eq!(dark_map["--ra-surface"], "9 9 11");
+        assert_eq!(light_map["--ra-muted"], "244 244 245");
+        assert!(light_map.contains_key("--ra-panel"));
+        assert!(light_map.contains_key("--ra-line"));
+        assert!(light_map.contains_key("--ra-ink"));
+        assert!(light_map.contains_key("--ra-subtle"));
+
+        let material = Theme {
+            preset: SurfacePreset::Material,
+            ..Theme::default()
+        };
+        let material_light: std::collections::HashMap<_, _> =
+            material.variable_pairs(false).into_iter().collect();
+        assert_eq!(material_light["--ra-surface"], "254 247 255");
+        assert_ne!(
+            material_light["--ra-ink"], light_map["--ra-ink"],
+            "Material must restyle ink"
+        );
+    }
+
+    #[test]
+    fn export_snapshots_round_trip_and_reject_unknown_ids() {
+        let theme = Theme {
+            accent: Accent::Violet,
+            radius_px: 12,
+            font_scale_pct: 112,
+            preset: SurfacePreset::Material,
+        };
+        let snapshot = ThemeExport::from_theme(&theme, ThemeMode::Dark);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let parsed: ThemeExport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, snapshot);
+
+        let (restored, mode) = parsed.to_theme().unwrap();
+        assert_eq!(restored, theme);
+        assert_eq!(mode, ThemeMode::Dark);
+
+        let mut bad = snapshot.clone();
+        bad.accent = "chartreuse".to_string();
+        assert!(bad.to_theme().unwrap_err().contains("accent"));
+        let mut bad = snapshot.clone();
+        bad.preset = "neumorphism".to_string();
+        assert!(bad.to_theme().unwrap_err().contains("preset"));
+        let mut bad = snapshot;
+        bad.mode = "sepia".to_string();
+        assert!(bad.to_theme().unwrap_err().contains("mode"));
+    }
+
+    #[test]
+    fn export_clamps_wild_numbers_like_the_live_theme() {
+        let snapshot = ThemeExport {
+            accent: "rose".to_string(),
+            radius_px: 250,
+            font_scale_pct: 5,
+            preset: "shadcn".to_string(),
+            mode: "system".to_string(),
+        };
+        let (theme, mode) = snapshot.to_theme().unwrap();
+        assert_eq!(theme.radius_px, Theme::MAX_RADIUS);
+        assert_eq!(theme.font_scale_pct, Theme::MIN_FONT_SCALE);
+        assert_eq!(mode, ThemeMode::System);
     }
 
     #[test]
@@ -173,6 +507,7 @@ mod tests {
             accent: Accent::Amber,
             radius_px: 250,
             font_scale_pct: 5,
+            ..Theme::default()
         }
         .sanitised();
         assert_eq!(clamped.radius_px, Theme::MAX_RADIUS);
@@ -182,6 +517,7 @@ mod tests {
             accent: Accent::Rose,
             radius_px: 2,
             font_scale_pct: 250,
+            ..Theme::default()
         }
         .sanitised();
         assert_eq!(high.radius_px, 2);
@@ -191,8 +527,9 @@ mod tests {
             accent: Accent::Rose,
             radius_px: 250,
             font_scale_pct: 250,
+            ..Theme::default()
         }
-        .css_variables();
+        .css_variables(false);
         assert!(css.contains("--ra-radius: 24px;"));
         assert!(css.contains("--ra-font-scale: 125%;"));
     }

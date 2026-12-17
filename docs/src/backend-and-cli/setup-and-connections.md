@@ -115,15 +115,19 @@ palette):
 | Tab | What it does |
 | :--- | :--- |
 | **Database connections** | Lists profiles with status badges, runs `Test` (`POST …/test`) and `Activate` (`POST …/activate` with prior-backend rollback), and registers a new profile (`POST /api/_admin/connections`) with driver, URI, database name and pool size. |
-| **Workspace preferences** | Accent, dark mode, grid density, locale, mutation mode, realtime SSE and sound effects. Each change persists to `localStorage` (`rust-admin:preferences:v1`) and applies live through the `--ra-*` tokens. |
+| **Workspace preferences** | The theme configurator — color mode (light / dark / system), accent, surface preset (shadcn/ui default, optional Material), corner radius, font scale, theme JSON import/export — plus grid density, locale, mutation mode, realtime SSE and sound effects. Each change persists to `localStorage` (`rust-admin:preferences:v1`) and applies live through the `--ra-*` tokens. |
 
 The panel is styled entirely with semantic Tailwind tokens mapped to CSS
-custom properties (`surface`, `panel`, `line`, `ink`, `subtle`, `accent`,
-`positive`, `warning`, `danger`, `--ra-radius`) rather than literal `zinc-*`
-utilities. The demo defines them in `examples/crm-demo/input.css` (`:root` and
-`.dark` blocks) and maps them in `tailwind.config.js`; `admin-ui::theme` writes
-`--ra-accent*`, `--ra-radius` and `--ra-font-scale` onto the document root at
-runtime (`apply_theme` / `apply_preferences`).
+custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,
+`accent`, `positive`, `warning`, `danger`, `--ra-radius`) rather than literal
+`zinc-*` utilities. The demo defines the no-JS fallback in
+`examples/crm-demo/input.css` (`:root` and `.dark` blocks) and maps them in
+`tailwind.config.js`; `admin-ui::theme` resolves the color mode (including
+live `prefers-color-scheme` tracking for `system`), sets the `dark` class and
+writes the full token set — accent, radius, font scale and the mode's surface
+palette from the selected preset — onto the document root
+(`apply_theme` / `apply_preferences`). See `audit/theme-migration.md` for
+which components are fully migrated and which remain PARTIAL.
 
 In session mode the panel shows the server's auth mode and the signed-in role,
 and disables `Test` / `Activate` / `Save` until an administrator is signed in

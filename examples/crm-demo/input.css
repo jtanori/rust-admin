@@ -5,10 +5,13 @@
 /*
  * Semantic design tokens (issue #3).
  *
- * The `--ra-accent*` / `--ra-radius` / `--ra-font-scale` variables are written
- * at runtime by `admin_ui::theme::apply_theme` from `admin_core::theme::Theme`
- * (driven by WorkspacePreferences). The surface tokens below are RGB channels
- * so Tailwind can apply opacity modifiers (`bg-line/40`, `border-positive/30`).
+ * The `--ra-accent*` / `--ra-radius` / `--ra-font-scale` / surface variables
+ * are written at runtime by `admin_ui::theme::apply_preferences` from
+ * `admin_core::theme::Theme` (driven by WorkspacePreferences: accent, radius,
+ * font scale, surface preset and the resolved light/dark state). The blocks
+ * below are the stylesheet fallback for the default shadcn preset when no JS
+ * has run yet. The surface tokens are RGB channels so Tailwind can apply
+ * opacity modifiers (`bg-line/40`, `border-positive/30`).
  * Components style with the semantic classes (`bg-panel`, `text-ink`,
  * `border-line`, `text-subtle`, `bg-accent`, `text-positive`, `text-warning`,
  * `text-danger`) instead of literal `zinc-*` utilities.
@@ -22,6 +25,7 @@
 
   --ra-surface: 250 250 250;
   --ra-panel: 255 255 255;
+  --ra-muted: 244 244 245;
   --ra-line: 228 228 231;
   --ra-ink: 24 24 27;
   --ra-subtle: 113 113 122;
@@ -33,6 +37,7 @@
 .dark {
   --ra-surface: 9 9 11;
   --ra-panel: 24 24 27;
+  --ra-muted: 39 39 42;
   --ra-line: 39 39 42;
   --ra-ink: 250 250 250;
   --ra-subtle: 161 161 170;
