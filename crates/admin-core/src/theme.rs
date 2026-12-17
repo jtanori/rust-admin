@@ -259,6 +259,12 @@ impl Theme {
     /// output easy to diff and to test. `dark` selects which surface palette
     /// is emitted, because inline custom properties on `<html>` outrank the
     /// stylesheet's `.dark` rule.
+    ///
+    /// Signature change in the theme migration: `dark` was added when
+    /// surfaces became first-class. Pre-migration `css_variables()` calls
+    /// render the light palette (`css_variables(false)`); callers inside a
+    /// dark document should pass the resolved state or go through
+    /// `admin_ui::theme::apply_preferences`.
     pub fn css_variables(&self, dark: bool) -> String {
         self.variable_pairs(dark)
             .iter()

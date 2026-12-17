@@ -42,7 +42,12 @@ relationship inverted vs the old literals but always visible); dividers use
 `border-line/50`. Status colours (`positive`/`warning`/`danger`) live in the
 stylesheet only — presets do not restyle them. Filled danger surfaces pair
 with `--ra-danger-fg` (white in light, near-black in dark) because the dark
-danger red only reaches 2.69:1 against white.
+danger red only reaches 2.69:1 against white; status *text* uses
+`--ra-danger-text` / `--ra-positive-text` (700-level in light) because the
+600-level fills fail 4.5:1 as small text on their own 10% tints.
+`badge.rs` keeps literal `emerald-*`/`amber-*`/`sky-*` for its
+Success/Warning/Info variants — those literals are the contrast-passing
+originals and are listed here rather than silently migrated.
 
 ## Not migrated (PARTIAL — remaining literal-count by file)
 
@@ -54,7 +59,7 @@ danger red only reaches 2.69:1 against white.
 | `admin-ui/src/states.rs` | 27 |
 | `admin-ui/src/auth_views.rs` | 16 |
 | `admin-ui/src/reference.rs` | 15 |
-| `admin-ui/src/bulk_toolbar.rs` | 15 |
+| `admin-ui/src/bulk_toolbar.rs` | 13 — always-dark floating bulk-edit panel (zinc/indigo by design, like the debug strip); its Destructive button override was removed so it uses the paired `danger`/`danger-fg` tokens. |
 | `admin-ui/src/revision_history.rs` | 14 |
 | `admin-ui/src/array_input.rs` | 13 |
 | `admin-ui/src/kanban.rs` | 12 |

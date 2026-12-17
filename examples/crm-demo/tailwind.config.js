@@ -25,6 +25,8 @@ module.exports = {
         warning: "rgb(var(--ra-warning) / <alpha-value>)",
         danger: "rgb(var(--ra-danger) / <alpha-value>)",
         "danger-fg": "var(--ra-danger-fg)",
+        "danger-text": "rgb(var(--ra-danger-text) / <alpha-value>)",
+        "positive-text": "rgb(var(--ra-positive-text) / <alpha-value>)",
         accent: "var(--ra-accent)",
         "accent-hover": "var(--ra-accent-hover)",
         "accent-fg": "var(--ra-accent-fg)",

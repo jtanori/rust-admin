@@ -119,7 +119,8 @@ palette):
 
 The panel is styled entirely with semantic Tailwind tokens mapped to CSS
 custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,
-`accent`, `positive`, `warning`, `danger`, `danger-fg`, `--ra-radius`) rather than literal
+`accent`, `positive`, `warning`, `danger`, `danger-fg`, `danger-text`,
+`positive-text`, `--ra-radius`) rather than literal
 `zinc-*` utilities. The demo defines the no-JS fallback in
 `examples/crm-demo/input.css` (`:root` and `.dark` blocks) and maps them in
 `tailwind.config.js`; `admin-ui::theme` resolves the color mode (including

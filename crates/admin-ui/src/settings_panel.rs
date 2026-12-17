@@ -314,9 +314,9 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
 
             {move || message.get().map(|(ok, text)| {
                 let class = if ok {
-                    "rounded-[var(--ra-radius)] border border-positive/30 bg-positive/10 px-3 py-2 text-xs text-positive"
+                    "rounded-[var(--ra-radius)] border border-positive/30 bg-positive/10 px-3 py-2 text-xs text-positive-text"
                 } else {
-                    "rounded-[var(--ra-radius)] border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+                    "rounded-[var(--ra-radius)] border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger-text"
                 };
                 view! { <p class=class>{text}</p> }
             })}
@@ -503,8 +503,8 @@ fn connection_card(
     let id_for_activate = profile.id.clone();
     let (tone, status_text) = connection_summary(&profile);
     let status_class = match tone {
-        "positive" => "border-positive/30 bg-positive/10 text-positive",
-        "danger" => "border-danger/30 bg-danger/10 text-danger",
+        "positive" => "border-positive/30 bg-positive/10 text-positive-text",
+        "danger" => "border-danger/30 bg-danger/10 text-danger-text",
         _ => "border-line bg-line/20 text-subtle",
     };
     let is_active_memory = profile.driver == DatabaseDriver::InMemory && profile.is_active;
@@ -886,7 +886,7 @@ fn preferences_section(
                     {move || {
                         json_error.get().map(|error| {
                             view! {
-                                <span class="text-xs text-danger">{error}</span>
+                                <span class="text-xs text-danger-text">{error}</span>
                             }
                         })
                     }}

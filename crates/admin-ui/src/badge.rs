@@ -49,7 +49,7 @@ pub fn Badge(
             "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-400"
         }
         BadgeVariant::Error => {
-            "border-danger/30 bg-danger/10 text-danger"
+            "border-danger/30 bg-danger/10 text-danger-text"
         }
         BadgeVariant::Info => {
             "border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-400"

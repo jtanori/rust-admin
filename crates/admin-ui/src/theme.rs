@@ -130,7 +130,12 @@ pub fn theme_for_preferences(preferences: &WorkspacePreferences) -> Theme {
 }
 
 /// Writes every `--ra-*` variable from `theme` onto the document root for the
-/// given dark state — accent, radius, font scale and the mode's surface
+/// given dark state.
+///
+/// Signature change in the theme migration: the dark state is now supplied
+/// by the caller because inline surfaces depend on it. Direct callers
+/// should prefer [`apply_preferences`], which resolves the state from the
+/// mode and the document. — accent, radius, font scale and the mode's surface
 /// palette. Inline custom properties outrank the stylesheet's `.dark` rule,
 /// so surfaces must be rewritten whenever the mode flips. Returns `false`
 /// when there is no DOM to write to (native tests) or a property could not

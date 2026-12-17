@@ -56,7 +56,7 @@ pub fn Input(
             }
             class=move || {
                 let border = if has_error_for_class.map(|signal| signal.get()).unwrap_or(false) {
-                    "border-danger text-danger placeholder:text-danger/60 focus-visible:ring-danger"
+                    "border-danger text-danger-text placeholder:text-danger/60 focus-visible:ring-danger"
                 } else {
                     "border-line text-ink"
                 };
@@ -384,7 +384,7 @@ fn temporal_input(
                 readonly=readonly
                 class=move || {
                     let border = if has_error.map(|signal| signal.get()).unwrap_or(false) {
-                        "border-danger text-danger focus-visible:ring-danger"
+                        "border-danger text-danger-text focus-visible:ring-danger"
                     } else {
                         "border-line text-ink"
                     };
@@ -641,7 +641,7 @@ pub fn ColorPicker(
                         let border = if has_error.map(|signal| signal.get()).unwrap_or(false)
                             || invalid_draft.get()
                         {
-                            "border-danger text-danger focus-visible:ring-danger"
+                            "border-danger text-danger-text focus-visible:ring-danger"
                         } else {
                             "border-line text-ink"
                         };
@@ -707,7 +707,7 @@ pub fn ColorPicker(
                     view! {
                         <p
                             id=draft_error_id.get_value()
-                            class="text-[11px] font-medium text-danger"
+                            class="text-[11px] font-medium text-danger-text"
                         >
                             "Enter a 3- or 6-digit hex color (e.g. #6366f1)."
                         </p>

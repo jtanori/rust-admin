@@ -121,7 +121,7 @@ pub fn AppShell(
                         </button>
                         <button
                             type="button"
-                            class="cursor-pointer text-danger hover:underline"
+                            class="cursor-pointer text-danger-text hover:underline"
                             on:click=move |_| on_logout.run(())
                         >
                             "Sign out"

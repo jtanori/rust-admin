@@ -32,6 +32,11 @@
   --ra-positive: 5 150 105;
   --ra-warning: 180 83 9;
   --ra-danger: 225 29 72;
+  /* Strong foregrounds for status *text* (badges, banners, error
+     messages): the 600-level fills fail 4.5:1 as small text on their own
+     10% tints, the 700 levels clear it. `*-fg` stays the on-fill pair. */
+  --ra-positive-text: 4 120 87;
+  --ra-danger-text: 190 18 60;
   /* Foreground for filled danger surfaces (destructive buttons): white on
      the light danger red, near-black on the lighter dark-mode danger. */
   --ra-danger-fg: #ffffff;
@@ -47,6 +52,8 @@
   --ra-positive: 52 211 153;
   --ra-warning: 251 191 36;
   --ra-danger: 251 113 133;
+  --ra-positive-text: 52 211 153;
+  --ra-danger-text: 251 113 133;
   --ra-danger-fg: #18181b;
 }
 
