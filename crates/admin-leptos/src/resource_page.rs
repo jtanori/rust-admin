@@ -743,20 +743,51 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
             }
         }
+        let newly_pinned: Vec<String> = layout
+            .pinned
+            .iter()
+            .filter(|pin| !previous.pinned.contains(pin))
+            .cloned()
+            .collect();
         if layout.order != previous.order {
-            merged_layout.order = layout.order.clone();
+            if newly_pinned.is_empty() {
+                // An explicit reorder (column arrows): this tab edited the
+                // sequence itself and owns it.
+                merged_layout.order = layout.order.clone();
+            } else {
+                // A pin only places its own key: every other column keeps
+                // the fresh order, so a rejected pin cannot replay this
+                // tab's stale sequence over another tab's reorder.
+                for pin in &newly_pinned {
+                    if let Some(at) = layout.order.iter().position(|key| key == pin) {
+                        merged_layout.order.retain(|key| key != pin);
+                        let at = at.min(merged_layout.order.len());
+                        merged_layout.order.insert(at, pin.clone());
+                    }
+                }
+            }
         }
         if layout.pinned != previous.pinned {
-            merged_layout.pinned = layout.pinned.clone();
+            // Per-pin membership: only the pins this tab changed are
+            // applied to the fresh list, so another tab's pin survives a
+            // write this tab makes for a different column.
+            for pin in &newly_pinned {
+                if !merged_layout.pinned.contains(pin) {
+                    merged_layout.pinned.push(pin.clone());
+                }
+            }
+            for pin in previous
+                .pinned
+                .iter()
+                .filter(|pin| !layout.pinned.contains(pin))
+            {
+                merged_layout.pinned.retain(|existing| existing != pin);
+            }
             // A newly pinned column must carry an explicit width into the
             // saved layout too: a fresh layout that lost it (a Reset in
             // another tab) would reload onto the fallback while the mounted
             // grid keeps showing the width the user sees.
-            for pin in layout
-                .pinned
-                .iter()
-                .filter(|pin| !previous.pinned.contains(pin))
-            {
+            for pin in &newly_pinned {
                 if !merged_layout.widths.contains_key(pin) {
                     let width = layout
                         .widths
@@ -773,6 +804,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         next.set_column_layout(T::RESOURCE_NAME, merged_layout);
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
+            // A pin's fallback width (the fresh layout had none) is written
+            // but never owned: an explicit resize marker predating the pin
+            // keeps retrying, while the fallback must not overwrite a width
+            // another tab saves later.
+            for pin in &newly_pinned {
+                if !base
+                    .column_layout_for(T::RESOURCE_NAME)
+                    .widths
+                    .contains_key(pin)
+                {
+                    admin_ui::preferences::clear_column_width_marker(T::RESOURCE_NAME, pin);
+                }
+            }
             if !persist_preferences(&next) {
                 // Storage can be unavailable (private mode); the UI keeps
                 // working, it just will not survive a reload.

@@ -127,8 +127,13 @@ custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,
 live `prefers-color-scheme` tracking for `system`), sets the `dark` class and
 writes the full token set — accent, radius, font scale and the mode's surface
 palette from the selected preset — onto the document root
-(`apply_theme` / `apply_preferences`). See `audit/theme-migration.md` for
-which components are fully migrated and which remain PARTIAL.
+(`apply_theme` / `apply_preferences`). Status tokens (`--ra-danger`,
+`--ra-positive` and their `-fg` companions) are **not** written at runtime:
+they are stylesheet-owned constants, so a host must ship them — copy the
+`:root` / `.dark` blocks from `examples/crm-demo/input.css` — even when
+JavaScript applies the theme, or destructive buttons and status text render
+with unset colors. See `audit/theme-migration.md` for which components are
+fully migrated and which remain PARTIAL.
 
 In session mode the panel shows the server's auth mode and the signed-in role,
 and disables `Test` / `Activate` / `Save` until an administrator is signed in

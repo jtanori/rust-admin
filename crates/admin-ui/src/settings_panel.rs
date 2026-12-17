@@ -146,6 +146,11 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let initial_preferences = commit_base();
     apply_preferences(&initial_preferences);
     let preferences = RwSignal::new(initial_preferences);
+    // Set by the Locale select when the user *chooses* a language, consumed
+    // by `persist`: the save must apply an explicit choice even when storage
+    // already holds that value, and must never apply a locale adopted from
+    // another tab on an unrelated save.
+    let explicit_locale = RwSignal::new(Option::<String>::None);
 
     // Keep the Locale select aligned if the user switches language from the
     // header `<LocalesMenuButton />` while this panel stays mounted. Mirror
@@ -244,7 +249,13 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         // adopted field another tab saved never masquerades as part of this
         // edit — that is what keeps a preview-only locale session-only.
         let previous = crate::preferences::commit_base();
-        let locale_changed = next.locale != previous.locale;
+        // Only an explicit choice from the Locale select counts as a locale
+        // change: selecting `de-DE` when storage already holds `de-DE` must
+        // still switch the controller, while an unrelated save that merely
+        // adopts another tab's locale must not.
+        let chosen = explicit_locale.get_untracked();
+        explicit_locale.set(None);
+        let locale_changed = chosen.as_deref() == Some(next.locale.as_str());
         let preview_only_locale = i18n.is_some_and(|controller| !controller.persists());
         let mut parsed_locale = None;
         let mut reset_locale_clamped = false;
@@ -504,6 +515,7 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
             } else {
                 preferences_section(
                     preferences,
+                    explicit_locale,
                     Callback::new(move |next: WorkspacePreferences| persist(next, false)),
                     Callback::new(move |_| persist(WorkspacePreferences::default(), true)),
                 )
@@ -741,6 +753,7 @@ const SECTION: &str = "rounded-[var(--ra-radius)] border border-line bg-panel p-
 #[allow(clippy::too_many_lines)]
 fn preferences_section(
     preferences: RwSignal<WorkspacePreferences>,
+    explicit_locale: RwSignal<Option<String>>,
     on_change: Callback<WorkspacePreferences>,
     on_reset: Callback<()>,
 ) -> impl IntoView {
@@ -994,11 +1007,22 @@ fn preferences_section(
                                 if !i18n.persists() {
                                     let base = crate::preferences::commit_base();
                                     let mut next = base.clone();
-                                    next.locale = locale;
+                                    // Apply to the live controller (translations
+                                    // and `<html lang>`), storing only the id it
+                                    // accepted so the selector matches the
+                                    // active language — no storage write.
+                                    let accepted = Locale::from_id_or_language(&locale)
+                                        .filter(|parsed| i18n.set_locale_ephemeral(*parsed))
+                                        .map(|parsed| parsed.id().to_string())
+                                        .unwrap_or_else(|| {
+                                            i18n.current_untracked().id().to_string()
+                                        });
+                                    next.locale = accepted;
                                     apply_preferences(&next);
                                     preferences.set(next);
                                     return;
                                 }
+                                explicit_locale.set(Some(locale.clone()));
                                 update(on_change, |prefs| prefs.locale = locale);
                             }
                         >

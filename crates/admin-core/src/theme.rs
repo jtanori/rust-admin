@@ -277,6 +277,12 @@ impl Theme {
     /// set each custom property on a DOM element style (`set_property`) instead
     /// of injecting a stylesheet. Includes the surface tokens for `dark`, so
     /// one write covers accent, radius, font scale and surfaces together.
+    ///
+    /// Standalone consumers (build-time CSS generation) must resolve the
+    /// host's mode themselves and regenerate on every mode change: the
+    /// inline pairs outrank the stylesheet's `.dark` rule, so a fixed
+    /// mode's output will not follow a later flip. Browser integrations
+    /// should call `apply_preferences` instead — it owns that decision.
     pub fn variable_pairs(&self, dark: bool) -> Vec<(&'static str, String)> {
         let sanitised = self.sanitised();
         let (accent, accent_hover, accent_fg) = sanitised.accent.palette();
@@ -307,10 +313,11 @@ impl Theme {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeExport {
     pub accent: String,
-    /// Signed on the wire so out-of-range JSON (`-1`, `256`) reaches the
-    /// clamp in [`ThemeExport::to_theme`] instead of failing deserialisation.
-    pub radius_px: i64,
-    pub font_scale_pct: i64,
+    /// Signed and wide on the wire so out-of-range JSON (`-1`, `256`, even
+    /// `9223372036854775808`) reaches the clamp in [`ThemeExport::to_theme`]
+    /// instead of failing deserialisation.
+    pub radius_px: i128,
+    pub font_scale_pct: i128,
     pub preset: String,
     pub mode: String,
 }
@@ -320,8 +327,8 @@ impl ThemeExport {
         let theme = theme.sanitised();
         Self {
             accent: theme.accent.id().to_string(),
-            radius_px: i64::from(theme.radius_px),
-            font_scale_pct: i64::from(theme.font_scale_pct),
+            radius_px: i128::from(theme.radius_px),
+            font_scale_pct: i128::from(theme.font_scale_pct),
             preset: theme.preset.id().to_string(),
             mode: mode.id().to_string(),
         }
@@ -340,8 +347,8 @@ impl ThemeExport {
             .ok_or_else(|| format!("unknown color mode '{}'", self.mode))?;
         let theme = Theme {
             accent,
-            radius_px: self.radius_px.clamp(0, i64::from(u8::MAX)) as u8,
-            font_scale_pct: self.font_scale_pct.clamp(0, i64::from(u8::MAX)) as u8,
+            radius_px: self.radius_px.clamp(0, i128::from(u8::MAX)) as u8,
+            font_scale_pct: self.font_scale_pct.clamp(0, i128::from(u8::MAX)) as u8,
             preset,
         }
         .sanitised();
@@ -352,6 +359,27 @@ impl ThemeExport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_range_imports_clamp_instead_of_failing_deserialisation() {
+        // 2^63 no longer fits i64: the wide wire type must still reach the
+        // clamp (24 px maximum after sanitising) rather than erroring.
+        let json = r#"{
+            "accent": "indigo",
+            "radius_px": 9223372036854775808,
+            "font_scale_pct": 100,
+            "preset": "shadcn",
+            "mode": "dark"
+        }"#;
+        let snapshot: ThemeExport = serde_json::from_str(json).expect("wide integer parses");
+        let (theme, mode) = snapshot.to_theme().expect("out-of-range clamps");
+        assert_eq!(theme.radius_px, 24);
+        assert_eq!(mode, ThemeMode::Dark);
+
+        // Non-integers stay rejected.
+        let bad = r#"{"accent":"indigo","radius_px":1.5,"font_scale_pct":100,"preset":"shadcn","mode":"dark"}"#;
+        assert!(serde_json::from_str::<ThemeExport>(bad).is_err());
+    }
 
     #[test]
     fn accents_round_trip_through_their_ids() {

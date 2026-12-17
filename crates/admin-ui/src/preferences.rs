@@ -94,6 +94,11 @@ struct SessionState {
     current: WorkspacePreferences,
     last_persisted: WorkspacePreferences,
     pending: HashSet<PendingField>,
+    /// Whether this session has ever observed the stored record. Lets
+    /// `commit_base` tell a record someone else *removed* (cancel the
+    /// deferred edits targeted at it) from a key that never existed (a
+    /// rejected first-run edit still stands).
+    record_seen: bool,
     /// The theme record the DOM actually shows. Only the apply paths touch
     /// it: a grid save may adopt a newer stored theme into `current`
     /// without painting it, and the `prefers-color-scheme` watcher must
@@ -106,11 +111,14 @@ fn session() -> &'static RwLock<SessionState> {
     SESSION.get_or_init(|| {
         // Deliberately not `load_preferences()`: that falls back to
         // `current_preferences` and would recurse through this initializer.
-        let stored = match read_stored() {
-            StoredState::Record(record) => record,
-            StoredState::Absent | StoredState::Unavailable => WorkspacePreferences::default(),
+        let (stored, record_seen) = match read_stored() {
+            StoredState::Record(record) => (record, true),
+            StoredState::Absent | StoredState::Unavailable => {
+                (WorkspacePreferences::default(), false)
+            }
         };
         RwLock::new(SessionState {
+            record_seen,
             current: stored.clone(),
             last_persisted: stored,
             pending: HashSet::new(),
@@ -247,6 +255,20 @@ pub fn retire_column_markers() {
             PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
         )
     });
+}
+
+/// Drops a column-width marker this session no longer wants to own: a
+/// pin's fallback width is written into the saved layout but must never
+/// claim resize ownership over a width another tab saves later. An
+/// explicit resize made before the pin keeps its marker.
+pub fn clear_column_width_marker(resource: &str, column: &str) {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending.remove(&PendingField::ColumnWidth(
+        resource.to_string(),
+        column.to_string(),
+    ));
 }
 
 /// Fields with a locally edited, storage-rejected value (the `pending`
@@ -487,10 +509,24 @@ pub fn commit_base() -> WorkspacePreferences {
         // Unreadable storage: build on the session copy (round-2 finding)
         // rather than resetting to defaults.
         StoredState::Unavailable => return state.current.clone(),
-        // Key cleared or never written: the fresh record is defaults, so a
-        // live tab's save cannot replay unrelated preferences over a clear.
-        StoredState::Absent => WorkspacePreferences::default(),
-        StoredState::Record(record) => record,
+        // Key cleared (or never written): the fresh record is defaults, so
+        // a live tab's save cannot replay unrelated preferences over a
+        // clear. Removal of a record this session *observed* cancels the
+        // deferred edits targeted at it — otherwise the next successful
+        // save would recreate the key with those stale values — while a
+        // rejected first-run edit (the key never existed) still stands.
+        StoredState::Absent => {
+            if std::mem::take(&mut state.record_seen) {
+                state.pending.clear();
+                state.current = WorkspacePreferences::default();
+                state.last_persisted = WorkspacePreferences::default();
+            }
+            WorkspacePreferences::default()
+        }
+        StoredState::Record(record) => {
+            state.record_seen = true;
+            record
+        }
     };
     let merged = merge_unsaved(
         &state.current,
@@ -702,7 +738,10 @@ fn rebase_resource_config(
 
 pub fn load_preferences() -> WorkspacePreferences {
     match read_stored() {
-        StoredState::Record(record) => record,
+        StoredState::Record(record) => {
+            with_session(|state| state.record_seen = true);
+            record
+        }
         // Storage could not be read (private/blocked mode): the session
         // copy is the best record of what this page accepted — a grid
         // effect that loads, tweaks one field and persists must not reset
@@ -730,6 +769,7 @@ pub fn persist_preferences(preferences: &WorkspacePreferences) -> bool {
     if saved {
         with_session(|state| {
             state.last_persisted = preferences.clone();
+            state.record_seen = true;
             // The write carried every pending edit — storage accepted them.
             state.pending.clear();
         });
@@ -742,6 +782,7 @@ pub fn clear_preferences() {
         state.current = WorkspacePreferences::default();
         state.last_persisted = WorkspacePreferences::default();
         state.pending.clear();
+        state.record_seen = false;
     });
     if let Some(storage) = local_storage() {
         let _ = storage.remove_item(PREFERENCES_KEY);
