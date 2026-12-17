@@ -21,6 +21,7 @@
 use admin_core::config::{
     ConnectionStatus, DatabaseConnectionProfile, DatabaseDriver, GridDensity, MutationMode,
 };
+use admin_core::i18n::Locale;
 use admin_core::theme::Accent;
 use admin_core::{Role, WorkspacePreferences};
 use leptos::prelude::*;
@@ -99,9 +100,26 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let message = RwSignal::new(Option::<(bool, String)>::None);
 
     // ---- Preferences state -------------------------------------------------
+    let i18n = crate::i18n::try_use_i18n();
     let initial_preferences = load_preferences();
     apply_preferences(&initial_preferences);
     let preferences = RwSignal::new(initial_preferences);
+
+    // Keep the Locale select aligned if the user switches language from the
+    // header `<LocalesMenuButton />` while this panel stays mounted.
+    if let Some(controller) = i18n {
+        Effect::new(move |_| {
+            let active_id = controller.locale.get().id();
+            let differs = preferences
+                .try_with_untracked(|prefs| prefs.locale != active_id)
+                .unwrap_or(false);
+            if differs {
+                let _ = preferences.try_update(|prefs| {
+                    prefs.locale = active_id.to_string();
+                });
+            }
+        });
+    }
 
     let persist = move |mut next: WorkspacePreferences| {
         // The `<html class="dark">` toggle is the truth for dark mode: the
@@ -110,6 +128,13 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         // is open is picked up here instead of being overwritten by a stale
         // copy of `preferences`.
         next.dark_mode = crate::theme::is_dark_mode();
+        if let Some(controller) = i18n {
+            if let Some(parsed) = Locale::from_id_or_language(&next.locale) {
+                if !controller.set_locale_ephemeral(parsed) {
+                    next.locale = controller.current_untracked().id().to_string();
+                }
+            }
+        }
         apply_preferences(&next);
         preferences.set(next.clone());
         let saved = persist_preferences(&next);
@@ -540,6 +565,9 @@ fn preferences_section(
         on_change.run(next);
     }
 
+    let i18n = crate::i18n::use_i18n();
+    let available_locales = i18n.available();
+
     view! {
         <div class="space-y-4">
             <div class=SECTION>
@@ -630,7 +658,7 @@ fn preferences_section(
                         </select>
                     </label>
                     <label class="flex items-center gap-2">
-                        <span class="text-subtle">"Locale"</span>
+                        <span class="text-subtle">{move || i18n.t("settings.locale")}</span>
                         <select
                             class=format!("{FIELD} w-auto")
                             on:change=move |event| {
@@ -638,15 +666,16 @@ fn preferences_section(
                                 update(preferences, on_change, |prefs| prefs.locale = locale);
                             }
                         >
-                            {WorkspacePreferences::LOCALES
+                            {available_locales
                                 .into_iter()
                                 .map(|locale| {
+                                    let id = locale.id();
                                     view! {
                                         <option
-                                            value=locale
-                                            selected=move || preferences.get().locale == locale
+                                            value=id
+                                            selected=move || preferences.get().locale == id
                                         >
-                                            {locale}
+                                            {locale.label()}
                                         </option>
                                     }
                                 })

@@ -130,6 +130,7 @@ pub fn SavedViewsBar(
     on_save_current_view: Callback<String>,
     #[prop(into, optional)] on_delete_view: Option<Callback<String>>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let (naming, set_naming) = signal(false);
     let (new_name, set_new_name) = signal(String::new());
 
@@ -148,7 +149,7 @@ pub fn SavedViewsBar(
                     }
                     on:click=move |_| on_select_query.run(String::new())
                 >
-                    "All Records"
+                    {move || i18n.t("view.all_records")}
                 </button>
 
                 {move || {
@@ -184,7 +185,7 @@ pub fn SavedViewsBar(
                                             <button
                                                 type="button"
                                                 class="ml-0.5 cursor-pointer px-1 text-[10px] text-zinc-400 hover:text-rose-500"
-                                                title="Delete view"
+                                                title=move || i18n.t("view.delete_view")
                                                 on:click=move |_| delete.run(id.clone())
                                             >
                                                 "✕"
@@ -204,7 +205,7 @@ pub fn SavedViewsBar(
                         view! {
                             <div class="flex items-center gap-1.5">
                                 <Input
-                                    placeholder="Preset name…".to_string()
+                                    placeholder=i18n.t_untracked("view.preset_name_placeholder")
                                     value=Signal::derive(move || new_name.get())
                                     on_input=Callback::new(move |value| set_new_name.set(value))
                                     class="!h-7 !w-40 !text-xs".to_string()
@@ -221,14 +222,14 @@ pub fn SavedViewsBar(
                                         }
                                     }
                                 >
-                                    "Save"
+                                    {move || i18n.t("action.save")}
                                 </button>
                                 <button
                                     type="button"
                                     class="h-7 cursor-pointer rounded px-2 text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
                                     on:click=move |_| set_naming.set(false)
                                 >
-                                    "Cancel"
+                                    {move || i18n.t("action.cancel")}
                                 </button>
                             </div>
                         }.into_any()
@@ -239,7 +240,7 @@ pub fn SavedViewsBar(
                                 class="h-7 cursor-pointer rounded-md border border-zinc-200 bg-zinc-50 px-2.5 text-xs font-medium text-indigo-600 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-indigo-400 dark:hover:bg-zinc-800"
                                 on:click=move |_| set_naming.set(true)
                             >
-                                "+ Save Current View"
+                                {move || format!("+ {}", i18n.t("view.save_current"))}
                             </button>
                         }.into_any()
                     } else {

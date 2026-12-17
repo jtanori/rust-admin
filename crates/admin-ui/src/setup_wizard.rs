@@ -21,10 +21,11 @@ use crate::admin_client::{
 };
 use crate::button::{Button, ButtonSize, ButtonVariant};
 
-const STEPS: [&str; 4] = ["Administrator", "Database", "Roles", "Seed data"];
+const STEPS: [&str; 4] = ["setup.admin", "setup.database", "setup.roles", "setup.seed"];
 
 #[allow(clippy::too_many_lines)]
 pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let client = StoredValue::new(client);
     let step = RwSignal::new(0usize);
     let status = RwSignal::new(Option::<SetupStatus>::None);
@@ -149,7 +150,9 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
     view! {
         <section class="mx-auto w-full max-w-3xl space-y-4">
             <header class="space-y-1">
-                <h1 class="text-lg font-semibold text-zinc-900 dark:text-zinc-50">"Workspace setup"</h1>
+                <h1 class="text-lg font-semibold text-zinc-900 dark:text-zinc-50">
+                    {move || i18n.t("setup.title")}
+                </h1>
                 <p class="text-xs text-zinc-500">
                     "Every step calls the server; nothing here is a local preview."
                 </p>
@@ -159,7 +162,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                 {STEPS
                     .into_iter()
                     .enumerate()
-                    .map(|(index, label)| {
+                    .map(|(index, key)| {
                         let current = move || step.get() == index;
                         view! {
                             <li>
@@ -175,7 +178,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                                     )
                                     on:click=move |_| step.set(index)
                                 >
-                                    {format!("{}. {label}", index + 1)}
+                                    {move || format!("{}. {}", index + 1, i18n.t(key))}
                                 </button>
                             </li>
                         }
@@ -195,6 +198,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
             <div class="rounded-lg border border-zinc-200 bg-white p-4 text-xs dark:border-zinc-800 dark:bg-zinc-950">
                 {move || match step.get() {
                     0 => admin_step(
+                        i18n,
                         status.get(),
                         busy.get(),
                         email,
@@ -202,9 +206,9 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         password,
                         Callback::new(move |_| create_admin()),
                     ).into_any(),
-                    1 => connection_step(status.get(), busy.get(), test_connection, activate_connection).into_any(),
-                    2 => roles_step(status.get()).into_any(),
-                    _ => seed_step(status.get(), busy.get(), keep, Callback::new(move |_| seed())).into_any(),
+                    1 => connection_step(i18n, status.get(), busy.get(), test_connection, activate_connection).into_any(),
+                    2 => roles_step(i18n, status.get()).into_any(),
+                    _ => seed_step(i18n, status.get(), busy.get(), keep, Callback::new(move |_| seed())).into_any(),
                 }}
             </div>
 
@@ -214,7 +218,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                     size=ButtonSize::Sm
                     on_click=Callback::new(move |_| step.update(|step| *step = step.saturating_sub(1)))
                 >
-                    "← Back"
+                    {move || format!("← {}", i18n.t("action.back"))}
                 </Button>
                 <div class="flex items-center gap-2">
                     <Button
@@ -222,7 +226,7 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                         size=ButtonSize::Sm
                         on_click=Callback::new(move |_| refresh())
                     >
-                        "Refresh status"
+                        {move || i18n.t("setup.refresh_status")}
                     </Button>
                     <Button
                         variant=ButtonVariant::Primary
@@ -235,7 +239,13 @@ pub fn setup_wizard(client: AdminClient, on_complete: Callback<()>) -> impl Into
                             }
                         })
                     >
-                        {move || if step.get() >= STEPS.len() - 1 { "Finish" } else { "Next →" }}
+                        {move || {
+                            if step.get() >= STEPS.len() - 1 {
+                                i18n.t("action.finish")
+                            } else {
+                                format!("{} →", i18n.t("action.next"))
+                            }
+                        }}
                     </Button>
                 </div>
             </footer>
@@ -315,6 +325,7 @@ fn active_non_memory(status: Option<&SetupStatus>) -> Option<(String, &'static s
 }
 
 fn connection_step(
+    i18n: crate::i18n::I18nController,
     status: Option<SetupStatus>,
     busy: bool,
     on_test: Callback<String>,
@@ -328,7 +339,9 @@ fn connection_step(
 
     view! {
         <div class="space-y-3">
-            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"2. Database connection"</h2>
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
+                {move || format!("2. {}", i18n.t("setup.db_heading"))}
+            </h2>
             <p class="text-zinc-500">
                 "\"Test\" opens a pool and runs a real query. \"Activate\" swaps the live backend used by every CRUD handler; a failed switch restores each resource's previous backend."
             </p>
@@ -340,7 +353,7 @@ fn connection_step(
             <div class="space-y-2">
                 {profiles
                     .into_iter()
-                    .map(|profile| connection_row(profile, busy, can_manage, on_test, on_activate))
+                    .map(|profile| connection_row(i18n, profile, busy, can_manage, on_test, on_activate))
                     .collect_view()}
             </div>
         </div>
@@ -348,6 +361,7 @@ fn connection_step(
 }
 
 fn connection_row(
+    i18n: crate::i18n::I18nController,
     profile: DatabaseConnectionProfile,
     busy: bool,
     can_manage: bool,
@@ -356,14 +370,7 @@ fn connection_row(
 ) -> impl IntoView {
     let id_for_test = profile.id.clone();
     let id_for_activate = profile.id.clone();
-    let status_text = match &profile.status {
-        ConnectionStatus::Connected {
-            latency_ms,
-            record_count,
-        } => format!("connected · {latency_ms}ms · {record_count} rows"),
-        ConnectionStatus::Disconnected => "not tested".to_string(),
-        ConnectionStatus::Error(error) => format!("error: {error}"),
-    };
+    let status = profile.status.clone();
     let is_error = matches!(profile.status, ConnectionStatus::Error(_));
 
     view! {
@@ -373,7 +380,7 @@ fn connection_row(
                     {profile.name.clone()}
                     {profile.is_active.then(|| view! {
                         <span class="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
-                            "active"
+                            {move || i18n.t("setup.db_active")}
                         </span>
                     })}
                 </p>
@@ -385,7 +392,22 @@ fn connection_row(
                     " · "
                     {admin_core::config::redact_uri(&profile.connection_uri)}
                 </p>
-                <p class="text-[11px] text-zinc-500">{status_text}</p>
+                <p class="text-[11px] text-zinc-500">
+                    {move || match &status {
+                        ConnectionStatus::Connected {
+                            latency_ms,
+                            record_count,
+                        } => {
+                            let latency = i18n.format_count(*latency_ms);
+                            let rows = i18n.format_count(*record_count);
+                            i18n.tf("setup.db_connected", &[("latency", &latency), ("rows", &rows)])
+                        }
+                        ConnectionStatus::Disconnected => i18n.t("setup.db_not_tested"),
+                        ConnectionStatus::Error(error) => {
+                            i18n.tf("setup.db_error", &[("error", error)])
+                        }
+                    }}
+                </p>
             </div>
             <div class="flex items-center gap-2">
                 <Button
@@ -394,7 +416,7 @@ fn connection_row(
                     disabled=Signal::derive(move || busy || !can_manage)
                     on_click=Callback::new(move |_| on_test.run(id_for_test.clone()))
                 >
-                    "Test"
+                    {move || i18n.t("setup.db_test")}
                 </Button>
                 <Button
                     variant=ButtonVariant::Primary
@@ -406,7 +428,7 @@ fn connection_row(
                     })
                     on_click=Callback::new(move |_| on_activate.run(id_for_activate.clone()))
                 >
-                    "Activate"
+                    {move || i18n.t("setup.db_activate")}
                 </Button>
             </div>
         </div>
@@ -414,6 +436,7 @@ fn connection_row(
 }
 
 fn admin_step(
+    i18n: crate::i18n::I18nController,
     status: Option<SetupStatus>,
     busy: bool,
     email: RwSignal<String>,
@@ -431,7 +454,9 @@ fn admin_step(
 
     view! {
         <div class="space-y-3">
-            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"1. First administrator"</h2>
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
+                {move || format!("1. {}", i18n.t("setup.admin_heading"))}
+            </h2>
             {if dev_mode {
                 view! {
                     <p class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-300">
@@ -445,7 +470,7 @@ fn admin_step(
                     </p>
                     <div class="grid gap-2 sm:grid-cols-2">
                         <label class="space-y-1">
-                            <span class="text-zinc-500">"Email"</span>
+                            <span class="text-zinc-500">{move || i18n.t("setup.admin_email")}</span>
                             <input
                                 type="email"
                                 class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
@@ -454,7 +479,7 @@ fn admin_step(
                             />
                         </label>
                         <label class="space-y-1">
-                            <span class="text-zinc-500">"Display name"</span>
+                            <span class="text-zinc-500">{move || i18n.t("setup.admin_display_name")}</span>
                             <input
                                 type="text"
                                 class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
@@ -463,7 +488,7 @@ fn admin_step(
                             />
                         </label>
                         <label class="space-y-1 sm:col-span-2">
-                            <span class="text-zinc-500">"Password (8+ characters)"</span>
+                            <span class="text-zinc-500">{move || i18n.t("setup.admin_password")}</span>
                             <input
                                 type="password"
                                 class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
@@ -478,13 +503,13 @@ fn admin_step(
                         disabled=Signal::derive(move || busy)
                         on_click=Callback::new(move |_| on_create.run(()))
                     >
-                        "Create administrator"
+                        {move || i18n.t("setup.admin_create")}
                     </Button>
                 }.into_any()
             } else {
                 view! {
                     <p class="text-zinc-500">
-                        "This workspace already has "
+                        {move || format!("{} ", i18n.t("setup.admin_exists_prefix"))}
                         <strong>{users.unwrap_or(0)}</strong>
                         {if authenticated {
                             " user(s); you are signed in and can continue to database setup."
@@ -498,24 +523,26 @@ fn admin_step(
     }
 }
 
-fn roles_step(status: Option<SetupStatus>) -> impl IntoView {
+fn roles_step(i18n: crate::i18n::I18nController, status: Option<SetupStatus>) -> impl IntoView {
     let authenticated = status.as_ref().map(|s| s.authenticated).unwrap_or(false);
 
     view! {
         <div class="space-y-3">
-            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"3. Roles & permissions"</h2>
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
+                {move || format!("3. {}", i18n.t("setup.roles_heading"))}
+            </h2>
             <p class="text-zinc-500">
                 "Authorization is derived from the server-side session role, not from a request header."
             </p>
             <table class="w-full text-left">
                 <thead class="text-[10px] uppercase tracking-wide text-zinc-400">
                     <tr>
-                        <th class="py-1">"Role"</th>
-                        <th class="py-1">"Read"</th>
-                        <th class="py-1">"Create"</th>
-                        <th class="py-1">"Edit"</th>
-                        <th class="py-1">"Delete"</th>
-                        <th class="py-1">"Audit log"</th>
+                        <th class="py-1">{move || i18n.t("setup.roles_col_role")}</th>
+                        <th class="py-1">{move || i18n.t("setup.roles_col_read")}</th>
+                        <th class="py-1">{move || i18n.t("setup.roles_col_create")}</th>
+                        <th class="py-1">{move || i18n.t("setup.roles_col_edit")}</th>
+                        <th class="py-1">{move || i18n.t("setup.roles_col_delete")}</th>
+                        <th class="py-1">{move || i18n.t("setup.roles_col_audit")}</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-zinc-100 dark:divide-zinc-900">
@@ -551,6 +578,7 @@ fn roles_step(status: Option<SetupStatus>) -> impl IntoView {
 }
 
 fn seed_step(
+    i18n: crate::i18n::I18nController,
     status: Option<SetupStatus>,
     busy: bool,
     keep: RwSignal<usize>,
@@ -563,7 +591,9 @@ fn seed_step(
 
     view! {
         <div class="space-y-3">
-            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">"4. Seed data"</h2>
+            <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
+                {move || format!("4. {}", i18n.t("setup.seed_heading"))}
+            </h2>
             <p class="text-zinc-500">
                 "Seeding rebuilds the in-memory store from the host's seed set. Zero produces a blank workspace; the server clamps to what the host supplied."
             </p>
@@ -580,7 +610,7 @@ fn seed_step(
                 </p>
             })}
             <label class="flex items-center gap-2">
-                <span class="text-zinc-500">"Rows to keep per resource"</span>
+                <span class="text-zinc-500">{move || i18n.t("setup.seed_rows_label")}</span>
                 <input
                     type="number"
                     min="0"
@@ -596,13 +626,21 @@ fn seed_step(
             <ul class="space-y-1">
                 {resources
                     .into_iter()
-                    .map(|resource| view! {
-                        <li class="flex items-center justify-between border-b border-zinc-100 py-1 last:border-0 dark:border-zinc-900">
-                            <span class="font-medium text-zinc-700 dark:text-zinc-200">{resource.name}</span>
-                            <span class="font-mono text-[11px] text-zinc-500">
-                                {format!("{} rows · {} available", resource.rows, resource.seed_capacity)}
-                            </span>
-                        </li>
+                    .map(|resource| {
+                        let rows = resource.rows;
+                        let capacity = resource.seed_capacity;
+                        view! {
+                            <li class="flex items-center justify-between border-b border-zinc-100 py-1 last:border-0 dark:border-zinc-900">
+                                <span class="font-medium text-zinc-700 dark:text-zinc-200">{resource.name}</span>
+                                <span class="font-mono text-[11px] text-zinc-500">
+                                    {move || {
+                                        let rows_str = i18n.format_count(rows);
+                                        let avail_str = i18n.format_count(capacity);
+                                        i18n.tf("setup.seed_counts", &[("rows", &rows_str), ("available", &avail_str)])
+                                    }}
+                                </span>
+                            </li>
+                        }
                     })
                     .collect_view()}
             </ul>
@@ -612,7 +650,7 @@ fn seed_step(
                 disabled=Signal::derive(move || busy || !can_seed)
                 on_click=Callback::new(move |_| on_seed.run(()))
             >
-                "Apply seed"
+                {move || i18n.t("setup.seed_apply")}
             </Button>
         </div>
     }

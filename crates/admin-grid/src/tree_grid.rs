@@ -49,17 +49,22 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
         });
     };
 
+    let i18n = admin_ui::use_i18n();
     view! {
         <div class="relative overflow-hidden rounded-md border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-950">
             <div class="flex items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4 py-2 font-mono text-xs text-zinc-100">
                 <div class="flex items-center gap-6">
                     <span>
-                        "TREE NODES: "
-                        <strong class="text-emerald-400">{move || rows.with(Vec::len)}</strong>
+                        {move || format!("{}: ", i18n.t("grid.tree_nodes"))}
+                        <strong class="text-emerald-400">
+                            {move || i18n.format_count(rows.with(Vec::len) as u64)}
+                        </strong>
                     </span>
                     <span>
-                        "VISIBLE: "
-                        <strong class="text-amber-400">{move || flattened.with(Vec::len)}</strong>
+                        {move || format!("{}: ", i18n.t("grid.visible"))}
+                        <strong class="text-amber-400">
+                            {move || i18n.format_count(flattened.with(Vec::len) as u64)}
+                        </strong>
                     </span>
                 </div>
                 <button
@@ -67,7 +72,7 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
                     class="cursor-pointer text-xs text-zinc-400 underline hover:text-white"
                     on:click=move |_| expanded.update(|set| set.clear())
                 >
-                    "Collapse all"
+                    {move || i18n.t("action.collapse_all")}
                 </button>
             </div>
 
@@ -90,7 +95,7 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
                                 .iter()
                                 .map(|column| view! { <th class="p-3">{column.label}</th> })
                                 .collect_view()}
-                            <th class="w-28 p-3 text-right">"Actions"</th>
+                            <th class="w-28 p-3 text-right">{move || i18n.t("grid.actions")}</th>
                         </tr>
                     </thead>
 
@@ -123,11 +128,11 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
                                             {if is_loading {
                                                 view! {
                                                     <span class="animate-pulse text-indigo-500 dark:text-indigo-400">
-                                                        "Loading records from the data provider…"
+                                                        {move || i18n.t("grid.loading_records")}
                                                     </span>
                                                 }.into_any()
                                             } else {
-                                                view! { <span>"No tree nodes found."</span> }.into_any()
+                                                view! { <span>{move || i18n.t("grid.empty_tree")}</span> }.into_any()
                                             }}
                                         </td>
                                     </tr>
@@ -213,7 +218,7 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
                                                     class="!h-7 !px-2 !text-xs".to_string()
                                                     on_click=Callback::new(move |_| on_edit_row.run(record_for_edit.clone()))
                                                 >
-                                                    "Quick Edit"
+                                                    {move || i18n.t("action.quick_edit")}
                                                 </Button>
                                             </td>
                                         </tr>

@@ -287,25 +287,49 @@ pub fn install_beforeunload_guard(guard: UnsavedChangesGuard) {
 #[component]
 pub fn UnsavedChangesDialog(
     guard: UnsavedChangesGuard,
-    #[prop(into, optional)] title: Option<String>,
-    #[prop(into, optional)] description: Option<String>,
-    #[prop(into, optional)] confirm_label: Option<String>,
-    #[prop(into, optional)] cancel_label: Option<String>,
+    #[prop(into, optional)] title: Option<TextProp>,
+    #[prop(into, optional)] description: Option<TextProp>,
+    #[prop(into, optional)] confirm_label: Option<TextProp>,
+    #[prop(into, optional)] cancel_label: Option<TextProp>,
 ) -> impl IntoView {
-    let title = title.unwrap_or_else(|| "Discard unsaved changes?".to_string());
-    let description = StoredValue::new(description.unwrap_or_else(|| {
-        "You have unsaved edits that have not been saved yet. Leave without saving?".to_string()
-    }));
-    let confirm_label = confirm_label.unwrap_or_else(|| "Discard & leave".to_string());
-    let cancel_label = cancel_label.unwrap_or_else(|| "Stay".to_string());
+    let i18n = admin_ui::use_i18n();
+    let title = StoredValue::new(title);
+    let description = StoredValue::new(description);
+    let confirm_label = StoredValue::new(confirm_label);
+    let cancel_label = StoredValue::new(cancel_label);
 
     view! {
         <ConfirmDialog
             is_open=guard.prompt_open_signal()
-            title=title
-            description=Signal::derive(move || description.get_value())
-            confirm_label=confirm_label
-            cancel_label=cancel_label
+            title=move || {
+                title.with_value(|t| {
+                    t.as_ref()
+                        .map(|prop| prop.get().to_string())
+                        .unwrap_or_else(|| i18n.t("resource.unsaved_title"))
+                })
+            }
+            description=Signal::derive(move || {
+                description.with_value(|d| {
+                    d.as_ref().map(|prop| prop.get().to_string()).unwrap_or_else(|| {
+                        "You have unsaved edits that have not been saved yet. Leave without saving?"
+                            .to_string()
+                    })
+                })
+            })
+            confirm_label=move || {
+                confirm_label.with_value(|c| {
+                    c.as_ref()
+                        .map(|prop| prop.get().to_string())
+                        .unwrap_or_else(|| i18n.t("action.discard_and_leave"))
+                })
+            }
+            cancel_label=move || {
+                cancel_label.with_value(|c| {
+                    c.as_ref()
+                        .map(|prop| prop.get().to_string())
+                        .unwrap_or_else(|| i18n.t("action.stay"))
+                })
+            }
             destructive=true
             on_cancel=Callback::new(move |_| guard.cancel())
             on_confirm=Callback::new(move |_| guard.confirm())

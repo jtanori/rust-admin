@@ -45,6 +45,7 @@ pub fn recycle_bin_record_label<T: AdminResource>(record: &T) -> String {
 /// Returns the label for the drawer's bulk-purge button. When the server holds
 /// more soft-deleted rows than are currently loaded, the label states the exact
 /// loaded count so operators never assume unseen rows will be purged.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn empty_bin_button_label(loaded: usize, total: u64) -> String {
     if total > loaded as u64 {
         format!("Purge {loaded} shown")
@@ -79,11 +80,12 @@ pub fn RecycleBinDrawer<T>(
 where
     T: AdminResource + Clone + Send + Sync + 'static,
 {
+    let i18n = crate::i18n::use_i18n();
     view! {
         <Sheet
             is_open=is_open
             on_close=on_close
-            title=format!("{} Recycle Bin", T::RESOURCE_LABEL)
+            title=move || i18n.tf("trash.title", &[("resource", T::RESOURCE_LABEL)])
             description="Restore soft-deleted records or purge them permanently."
         >
             <div class="space-y-4">
@@ -92,17 +94,24 @@ where
                         <Badge variant=BadgeVariant::Neutral>
                             {move || {
                                 let count = total.get();
-                                let noun = if count == 1 { "record" } else { "records" };
-                                format!("{count} {noun}")
+                                let formatted = i18n.format_count(count);
+                                let key = if count == 1 {
+                                    "trash.count_one"
+                                } else {
+                                    "trash.count_many"
+                                };
+                                i18n.tf(key, &[("count", &formatted)])
                             }}
                         </Badge>
                         {move || {
                             let loaded = rows.with(Vec::len);
                             let count = total.get();
                             (count > loaded as u64).then(|| {
+                                let loaded_str = i18n.format_count(loaded as u64);
+                                let total_str = i18n.format_count(count);
                                 view! {
                                     <span class="font-mono text-[11px] text-amber-600 dark:text-amber-400">
-                                        {format!("Showing {loaded} of {count}")}
+                                        {i18n.tf("trash.showing_of", &[("loaded", &loaded_str), ("total", &total_str)])}
                                     </span>
                                 }
                             })
@@ -113,11 +122,11 @@ where
                         <Button
                             variant=ButtonVariant::Outline
                             size=ButtonSize::Sm
-                            title="Refresh recycle bin".to_string()
+                            title=i18n.t_untracked("trash.refresh_title")
                             disabled=Signal::derive(move || loading.get() || !can_manage.get())
                             on_click=Callback::new(move |_| on_refresh.run(()))
                         >
-                            "↻ Refresh"
+                            {move || format!("↻ {}", i18n.t("action.refresh"))}
                         </Button>
                         <Button
                             variant=ButtonVariant::Destructive
@@ -131,7 +140,15 @@ where
                             })
                             on_click=Callback::new(move |_| on_purge_all.run(()))
                         >
-                            {move || empty_bin_button_label(rows.with(Vec::len), total.get())}
+                            {move || {
+                                let loaded = rows.with(Vec::len);
+                                if total.get() > loaded as u64 {
+                                    let count = i18n.format_count(loaded as u64);
+                                    i18n.tf("action.purge_shown", &[("count", &count)])
+                                } else {
+                                    i18n.t("action.empty_bin")
+                                }
+                            }}
                         </Button>
                     </div>
                 </div>
@@ -160,7 +177,7 @@ where
                                         size=ButtonSize::Sm
                                         on_click=Callback::new(move |_| on_refresh.run(()))
                                     >
-                                        "Retry"
+                                        {move || i18n.t("action.retry")}
                                     </Button>
                                 </div>
                             }
@@ -182,7 +199,7 @@ where
                         if loading.get() && rows.with(Vec::is_empty) {
                             return view! {
                                 <div class="rounded-lg border border-dashed border-zinc-200 py-12 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
-                                    "Loading soft-deleted records…"
+                                    {move || i18n.t("trash.loading")}
                                 </div>
                             }
                             .into_any();
@@ -232,10 +249,12 @@ where
                                                     </span>
                                                 </div>
                                                 <p class="font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
-                                                    {if deleted_at.trim().is_empty() {
-                                                        "Soft-deleted".to_string()
-                                                    } else {
-                                                        format!("Deleted {deleted_at}")
+                                                    {move || {
+                                                        if deleted_at.trim().is_empty() {
+                                                            i18n.t("trash.soft_deleted")
+                                                        } else {
+                                                            i18n.tf("trash.deleted_at", &[("timestamp", &deleted_at)])
+                                                        }
                                                     }}
                                                 </p>
                                             </div>
@@ -248,7 +267,13 @@ where
                                                         on_restore.run(id_for_restore.clone())
                                                     })
                                                 >
-                                                    {move || if is_busy.get() { "Working…" } else { "↺ Restore" }}
+                                                    {move || {
+                                                        if is_busy.get() {
+                                                            i18n.t("action.working")
+                                                        } else {
+                                                            format!("↺ {}", i18n.t("action.restore"))
+                                                        }
+                                                    }}
                                                 </Button>
                                                 <Button
                                                     variant=ButtonVariant::Destructive
@@ -258,7 +283,7 @@ where
                                                         on_purge.run(id_for_purge.clone())
                                                     })
                                                 >
-                                                    "Purge"
+                                                    {move || i18n.t("action.purge")}
                                                 </Button>
                                             </div>
                                         </div>

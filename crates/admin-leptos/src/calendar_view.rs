@@ -325,15 +325,16 @@ pub fn calendar_view<T: AdminResource>(
     let day_chip_class = "block w-full truncate rounded border border-indigo-500/20 bg-indigo-500/5 px-1.5 py-0.5 text-left text-[11px] text-zinc-700 hover:border-indigo-500/40 hover:bg-indigo-500/10 dark:text-zinc-200";
     let undated_chip_class = "max-w-48 truncate rounded border border-amber-500/30 bg-white/80 px-2 py-0.5 text-left text-[11px] text-amber-900 hover:border-amber-500/60 hover:bg-white dark:bg-zinc-900/70 dark:text-amber-200 dark:hover:bg-zinc-900";
 
+    let i18n = admin_ui::use_i18n();
     view! {
         <div class="space-y-2">
             <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-1">
                     <button
                         type="button"
-                        aria-label="Previous month"
+                        aria-label=move || i18n.t("action.previous_month")
                         class="cursor-pointer rounded-md border border-zinc-200 px-2 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-300 dark:hover:text-zinc-50"
-                        title="Previous month"
+                        title=move || i18n.t("action.previous_month")
                         on:click=move |_| anchor.update(|date| *date = shift_month(*date, -1))
                     >
                         "‹"
@@ -343,13 +344,13 @@ pub fn calendar_view<T: AdminResource>(
                         class="cursor-pointer rounded-md border border-zinc-200 px-2 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-300 dark:hover:text-zinc-50"
                         on:click=move |_| anchor.set(today())
                     >
-                        "Today"
+                        {move || i18n.t("action.today")}
                     </button>
                     <button
                         type="button"
-                        aria-label="Next month"
+                        aria-label=move || i18n.t("action.next_month")
                         class="cursor-pointer rounded-md border border-zinc-200 px-2 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-300 dark:hover:text-zinc-50"
-                        title="Next month"
+                        title=move || i18n.t("action.next_month")
                         on:click=move |_| anchor.update(|date| *date = shift_month(*date, 1))
                     >
                         "›"
