@@ -42,7 +42,7 @@ pub fn Button(
         ButtonVariant::Primary => "bg-ink text-surface shadow-xs hover:bg-ink/90",
         ButtonVariant::Secondary => "bg-muted text-ink hover:bg-ink/10",
         ButtonVariant::Outline => {
-            "border border-line bg-panel text-ink hover:bg-muted dark:bg-transparent"
+            "border border-line bg-panel text-ink hover:bg-muted dark:bg-transparent dark:hover:bg-muted"
         }
         ButtonVariant::Ghost => "text-ink hover:bg-muted",
         ButtonVariant::Destructive => "bg-danger text-danger-fg hover:bg-danger/90 shadow-xs",

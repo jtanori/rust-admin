@@ -156,7 +156,20 @@ pub fn apply_preferences(preferences: &WorkspacePreferences) {
     let dark = resolve_dark(preferences.theme_mode());
     set_dark_class(dark);
     apply_theme(&preferences.theme(), dark);
+    sync_applied(preferences);
     ensure_system_theme_watch();
+}
+
+/// The page just applied `preferences`: the session copy must match it (the
+/// `prefers-color-scheme` watcher reads the session, not storage), and when
+/// storage already holds exactly this record it counts as persisted —
+/// otherwise locally unsaved fields stay marked so `commit_base` keeps them
+/// over newer values from other tabs.
+fn sync_applied(preferences: &WorkspacePreferences) {
+    crate::preferences::remember_preferences(preferences);
+    if crate::preferences::stored_preferences().as_ref() == Some(preferences) {
+        crate::preferences::mark_persisted(preferences);
+    }
 }
 
 /// One process-wide `prefers-color-scheme` listener: when the OS flips and

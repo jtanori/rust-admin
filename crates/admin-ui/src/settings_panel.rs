@@ -28,7 +28,7 @@ use admin_core::{Role, WorkspacePreferences};
 use leptos::prelude::*;
 
 use crate::admin_client::{AddConnectionRequest, AdminClient, SetupStatus};
-use crate::preferences::{load_preferences, persist_preferences};
+use crate::preferences::{commit_base, persist_preferences};
 use crate::setup_wizard::{refresh_for, RefreshGeneration};
 use crate::theme::apply_preferences;
 
@@ -138,7 +138,10 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let message = RwSignal::new(Option::<(bool, String)>::None);
 
     // ---- Preferences state -------------------------------------------------
-    let initial_preferences = load_preferences();
+    // Same session-aware base the controls commit against: a remount after
+    // a rejected write shows the applied theme, not the stale stored one
+    // (which would also disagree with what Export reads).
+    let initial_preferences = commit_base();
     apply_preferences(&initial_preferences);
     let preferences = RwSignal::new(initial_preferences);
 
@@ -613,7 +616,7 @@ fn preferences_section(
                                         },
                                     )
                                     on:click=move |_| {
-                                        if let Some(next) = with_accent(&preferences.get_untracked(), id) {
+                                        if let Some(next) = with_accent(&crate::preferences::commit_base(), id) {
                                             on_change.run(next);
                                         }
                                     }
@@ -691,7 +694,7 @@ fn preferences_section(
                                             )
                                             on:click=move |_| {
                                                 if let Some(next) =
-                                                    with_preset(&preferences.get_untracked(), preset.id())
+                                                    with_preset(&crate::preferences::commit_base(), preset.id())
                                                 {
                                                     on_change.run(next);
                                                 }

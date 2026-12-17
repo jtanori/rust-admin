@@ -7,7 +7,9 @@
 
 use std::sync::{OnceLock, RwLock};
 
+use admin_core::config::ResourceUiConfig;
 use admin_core::WorkspacePreferences;
+use std::collections::HashMap;
 
 pub const PREFERENCES_KEY: &str = "rust-admin:preferences:v1";
 
@@ -64,6 +66,17 @@ fn with_session<T>(f: impl FnOnce(&mut SessionState) -> T) -> T {
         .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
+/// The record storage currently holds, if any (clone).
+pub fn stored_preferences() -> Option<WorkspacePreferences> {
+    read_stored()
+}
+
+/// Advances `last_persisted` — storage has accepted this exact record, so
+/// its fields are no longer "unsaved" for [`commit_base`]'s merge.
+pub fn mark_persisted(preferences: &WorkspacePreferences) {
+    with_session(|state| state.last_persisted = preferences.clone());
+}
+
 /// The session's current preferences (a clone).
 pub fn current_preferences() -> WorkspacePreferences {
     session()
@@ -104,13 +117,80 @@ fn merge_unsaved(
         enable_realtime_sse,
         enable_sound_effects,
         locale,
-        resource_configs,
         theme_mode,
         theme_radius_px,
         theme_font_scale_pct,
         theme_preset,
     );
+    // The config map merges per resource and per field: a locally unsaved
+    // edit to one resource must not claim entries (or fields) another tab
+    // saved since.
+    if session.resource_configs != last_persisted.resource_configs {
+        stored.resource_configs = merge_resource_configs(
+            &session.resource_configs,
+            &last_persisted.resource_configs,
+            &stored.resource_configs,
+        );
+    }
     stored
+}
+
+/// Merges `session`'s locally changed config entries over `stored`:
+/// untouched entries keep the stored (possibly newer, external) version, and
+/// a locally changed entry only takes the fields that actually differ from
+/// `last_persisted`.
+fn merge_resource_configs(
+    session: &HashMap<String, ResourceUiConfig>,
+    last_persisted: &HashMap<String, ResourceUiConfig>,
+    stored: &HashMap<String, ResourceUiConfig>,
+) -> HashMap<String, ResourceUiConfig> {
+    let mut merged = stored.clone();
+    for (resource, session_config) in session {
+        let last_config = last_persisted.get(resource);
+        if Some(session_config) == last_config {
+            continue; // not edited locally — the stored entry stands
+        }
+        match merged.get_mut(resource) {
+            Some(stored_config) => {
+                *stored_config = merge_resource_config(session_config, last_config, stored_config);
+            }
+            None => {
+                merged.insert(resource.clone(), session_config.clone());
+            }
+        }
+    }
+    merged
+}
+
+/// Field-level merge for one resource's config: only fields that differ
+/// from `last_persisted` (i.e. the locally unsaved edit) take the session
+/// value; everything else keeps the stored record.
+fn merge_resource_config(
+    session: &ResourceUiConfig,
+    last_persisted: Option<&ResourceUiConfig>,
+    stored: &ResourceUiConfig,
+) -> ResourceUiConfig {
+    let last = last_persisted.cloned().unwrap_or_default();
+    let mut merged = stored.clone();
+    if session.resource_name != last.resource_name {
+        merged.resource_name = session.resource_name.clone();
+    }
+    if session.hidden_columns != last.hidden_columns {
+        merged.hidden_columns = session.hidden_columns.clone();
+    }
+    if session.column_order != last.column_order {
+        merged.column_order = session.column_order.clone();
+    }
+    if session.default_view != last.default_view {
+        merged.default_view = session.default_view.clone();
+    }
+    if session.column_widths != last.column_widths {
+        merged.column_widths = session.column_widths.clone();
+    }
+    if session.pinned_columns != last.pinned_columns {
+        merged.pinned_columns = session.pinned_columns.clone();
+    }
+    merged
 }
 
 /// The freshest record to build a commit on: the stored copy captures writes
@@ -209,6 +289,22 @@ mod tests {
             load_preferences().theme_mode(),
             current_preferences().theme_mode()
         );
+
+        // Applying a record syncs the session copy, so the
+        // prefers-color-scheme watcher sees what the page actually applied
+        // (native tests have no DOM: the class/token writes no-op, the
+        // sync still runs).
+        let applied = WorkspacePreferences {
+            theme_mode: "system".to_string(),
+            theme_preset: "material".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        crate::theme::apply_preferences(&applied);
+        assert_eq!(current_preferences().theme_mode(), ThemeMode::System);
+        assert_eq!(current_preferences().theme_preset, "material");
+        // With no storage the record cannot be marked persisted, so the
+        // unsaved-merge path stays armed.
+        assert!(stored_preferences().is_none());
     }
 
     #[test]
@@ -253,6 +349,56 @@ mod tests {
         };
         let merged = merge_unsaved(&clean_session, &clean_session, external);
         assert_eq!(merged.locale, "ja-JP");
+    }
+
+    #[test]
+    fn config_map_merges_at_resource_and_field_boundaries() {
+        use std::collections::HashMap;
+
+        let config = |hidden: &[&str], width: u32| ResourceUiConfig {
+            resource_name: "customers".to_string(),
+            hidden_columns: hidden.iter().map(|s| s.to_string()).collect(),
+            column_widths: HashMap::from([("name".to_string(), width)]),
+            ..ResourceUiConfig::default()
+        };
+        let orders_config = |width: u32| ResourceUiConfig {
+            resource_name: "orders".to_string(),
+            column_widths: HashMap::from([("id".to_string(), width)]),
+            ..ResourceUiConfig::default()
+        };
+
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([
+                ("customers".to_string(), config(&["note"], 100)),
+                ("orders".to_string(), orders_config(80)),
+            ]),
+            ..WorkspacePreferences::default()
+        };
+
+        // Locally unsaved: customers' hidden_columns changed (write failed).
+        let mut session = last.clone();
+        session
+            .resource_configs
+            .insert("customers".to_string(), config(&["note", "secret"], 100));
+
+        // Storage moved on: another tab saved a new orders layout AND a new
+        // customers width — neither was edited locally.
+        let mut stored = last.clone();
+        stored
+            .resource_configs
+            .insert("orders".to_string(), orders_config(200));
+        stored
+            .resource_configs
+            .insert("customers".to_string(), config(&["note"], 300));
+
+        let merged = merge_unsaved(&session, &last, stored);
+        let customers = &merged.resource_configs["customers"];
+        // Locally unsaved field wins…
+        assert_eq!(customers.hidden_columns, vec!["note", "secret"]);
+        // …but the clean field keeps the external write (field boundary).
+        assert_eq!(customers.column_widths["name"], 300);
+        // An untouched resource keeps the external entry (resource boundary).
+        assert_eq!(merged.resource_configs["orders"].column_widths["id"], 200);
     }
 
     #[test]
