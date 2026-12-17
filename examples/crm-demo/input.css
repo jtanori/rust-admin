@@ -32,6 +32,7 @@
   --ra-positive: 5 150 105;
   --ra-warning: 180 83 9;
   --ra-danger: 225 29 72;
+    --ra-danger-hover: #9f1239;
   /* Strong foregrounds for status *text* (badges, banners, error
      messages): the 600-level fills fail 4.5:1 as small text on their own
      10% tints, the 700 levels clear it. `*-fg` stays the on-fill pair. */
@@ -52,6 +53,7 @@
   --ra-positive: 52 211 153;
   --ra-warning: 251 191 36;
   --ra-danger: 251 113 133;
+    --ra-danger-hover: #fb7185;
   --ra-positive-text: 52 211 153;
   --ra-danger-text: 251 113 133;
   --ra-danger-fg: #18181b;

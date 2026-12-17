@@ -45,7 +45,7 @@ pub fn Button(
             "border border-line bg-panel text-ink hover:bg-muted dark:bg-transparent dark:hover:bg-muted"
         }
         ButtonVariant::Ghost => "text-ink hover:bg-muted",
-        ButtonVariant::Destructive => "bg-danger text-danger-fg hover:bg-danger/90 shadow-xs",
+        ButtonVariant::Destructive => "bg-danger text-danger-fg hover:bg-[var(--ra-danger-hover)] shadow-xs",
         ButtonVariant::Link => "text-ink underline underline-offset-4 hover:text-ink/70",
     };
 

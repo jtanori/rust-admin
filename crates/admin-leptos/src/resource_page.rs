@@ -691,10 +691,34 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             }
         }
     });
+    let previous_hidden = RwSignal::new(hidden_columns.get_untracked());
     Effect::new(move |_| {
+        let mounted = hidden_columns.get();
+        // Persist only the membership this signal just changed: the mounted
+        // list can lag another tab's fresh hides, and replaying the whole
+        // list would mark (and retry) shows this grid never made.
+        let changed: Vec<String> = previous_hidden
+            .get()
+            .symmetric_difference(&mounted)
+            .cloned()
+            .collect();
+        previous_hidden.set(mounted.clone());
+        if changed.is_empty() {
+            return;
+        }
         let base = admin_ui::preferences::commit_base();
         let mut next = base.clone();
-        next.set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
+        let mut list = next.hidden_columns_for(T::RESOURCE_NAME);
+        for field in changed {
+            if mounted.contains(&field) {
+                if !list.contains(&field) {
+                    list.push(field);
+                }
+            } else {
+                list.retain(|existing| existing != &field);
+            }
+        }
+        next.set_hidden_columns(T::RESOURCE_NAME, list);
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
             if !persist_preferences(&next) {
@@ -707,6 +731,21 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let layout = column_layout.get();
         let previous = previous_layout.get_value();
         let base = admin_ui::preferences::commit_base();
+        // A newly pinned column carries its explicit width into recovery:
+        // re-applying the pending pin after a cross-tab reset must not lose
+        // the width that made it render correctly, even when the width
+        // itself did not change (so no width diff marks it).
+        for pinned in &layout.pinned {
+            if !previous.pinned.contains(pinned)
+                && layout.widths.contains_key(pinned)
+                && !base
+                    .column_layout_for(T::RESOURCE_NAME)
+                    .pinned
+                    .contains(pinned)
+            {
+                admin_ui::preferences::mark_column_width(T::RESOURCE_NAME, pinned);
+            }
+        }
         let mut next = base.clone();
         // Patch what this tab changed onto the freshest record: the signal
         // holds a mounted snapshot for columns this tab never touched, and

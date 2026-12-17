@@ -226,6 +226,7 @@ pub struct Theme {
     /// Base font size percentage; clamped to 80-125.
     pub font_scale_pct: u8,
     /// Surface token preset; shadcn/ui is the permanent default.
+    #[serde(default)]
     pub preset: SurfacePreset,
 }
 

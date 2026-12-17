@@ -91,9 +91,14 @@ pub fn load_persisted_locale() -> Locale {
 pub fn persist_locale(locale: Locale) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
-        let mut preferences = crate::preferences::load_preferences();
-        preferences.locale = locale.id().to_string();
-        crate::preferences::persist_preferences(&preferences)
+        // Build on the fresh base and mark the locale like any other edit:
+        // a pending field another tab rejected survives this write, and the
+        // language change itself is owned for retry if the write fails.
+        let base = crate::preferences::commit_base();
+        let mut next = base.clone();
+        next.locale = locale.id().to_string();
+        crate::preferences::mark_pending(&base, &next);
+        crate::preferences::persist_preferences(&next)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

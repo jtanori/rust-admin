@@ -234,6 +234,34 @@ pub fn mark_pending(base: &WorkspacePreferences, next: &WorkspacePreferences) {
     });
 }
 
+/// A Reset discards the working layout, so the column markers made
+/// against it go with it; edits made after the reset mark themselves anew.
+/// Keeps theme/scalar markers, which the reset itself re-marks.
+pub fn retire_column_markers() {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending.retain(|field| {
+        !matches!(
+            field,
+            PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
+        )
+    });
+}
+
+/// Force-owns a column's width for this session: pins carry an explicit
+/// width into recovery even when the width itself did not change, so
+/// re-applying a pending pin after a cross-tab reset cannot lose it.
+pub fn mark_column_width(resource: &str, column: &str) {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending.insert(PendingField::ColumnWidth(
+        resource.to_string(),
+        column.to_string(),
+    ));
+}
+
 /// Fields with a locally edited, storage-rejected value (the `pending`
 /// set) keep the session's value; every other field takes the stored
 /// record (fresh writes from other tabs, adopted values). Pure so the
@@ -271,10 +299,13 @@ fn merge_unsaved(
     // The config map merges per resource and per field: a locally unsaved
     // edit to one resource must not claim entries (or fields) another tab
     // saved since.
-    let widths_pending = pending
-        .iter()
-        .any(|field| matches!(field, PendingField::ColumnWidth(..)));
-    if session.resource_configs != last_persisted.resource_configs || widths_pending {
+    let column_edits_pending = pending.iter().any(|field| {
+        matches!(
+            field,
+            PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
+        )
+    });
+    if session.resource_configs != last_persisted.resource_configs || column_edits_pending {
         stored.resource_configs = merge_resource_configs(
             &session.resource_configs,
             &last_persisted.resource_configs,
@@ -378,6 +409,10 @@ fn merge_resource_config(
         .hidden_columns
         .iter()
         .chain(last.hidden_columns.iter())
+        .chain(pending.iter().filter_map(|field| match field {
+            PendingField::HiddenColumn(r, c) if r == resource => Some(c),
+            _ => None,
+        }))
     {
         let owned = pending.iter().any(|field| {
             matches!(field, PendingField::HiddenColumn(r, c) if r == resource && c == column)
@@ -490,10 +525,13 @@ fn rebase_persisted(
     if pending.contains(&PendingField::ThemeMode) {
         rebased.dark_mode = last_persisted.dark_mode;
     }
-    let widths_pending = pending
-        .iter()
-        .any(|field| matches!(field, PendingField::ColumnWidth(..)));
-    if current.resource_configs != last_persisted.resource_configs || widths_pending {
+    let column_edits_pending = pending.iter().any(|field| {
+        matches!(
+            field,
+            PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
+        )
+    });
+    if current.resource_configs != last_persisted.resource_configs || column_edits_pending {
         rebased.resource_configs = rebase_resource_configs(
             &current.resource_configs,
             &last_persisted.resource_configs,
@@ -584,6 +622,10 @@ fn rebase_resource_config(
         .hidden_columns
         .iter()
         .chain(last_persisted.hidden_columns.iter())
+        .chain(pending.iter().filter_map(|field| match field {
+            PendingField::HiddenColumn(r, c) if r == resource => Some(c),
+            _ => None,
+        }))
     {
         let owned = pending.iter().any(|field| {
             matches!(field, PendingField::HiddenColumn(r, c) if r == resource && c == column)
@@ -1130,5 +1172,59 @@ mod tests {
         let json = serde_json::to_string(&preferences).unwrap();
         let parsed: WorkspacePreferences = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, preferences);
+    }
+
+    #[test]
+    fn hidden_only_pending_enters_the_resource_merge() {
+        // The outer gate must yield to a hidden-membership marker even when
+        // no width marker exists: otherwise another tab's hide is skipped
+        // entirely and the pending show/hide never replays.
+        let config = |hidden: &[&str]| ResourceUiConfig {
+            hidden_columns: hidden.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        };
+        // Session and last-persisted agree (no local config edit), while
+        // storage hides `status` and this session holds a pending *show* of
+        // it: without the gate the merge never runs and `status` stays
+        // hidden, silently discarding the pending edit.
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&[]))]),
+            ..Default::default()
+        };
+        let last = session.clone();
+        let mut stored = session.clone();
+        stored.resource_configs = HashMap::from([("customers".to_string(), config(&["status"]))]);
+        let pending = HashSet::from([PendingField::HiddenColumn(
+            "customers".to_string(),
+            "status".to_string(),
+        )]);
+        let merged = merge_unsaved(&session, &last, stored, &pending);
+        let customers = &merged.resource_configs["customers"];
+        assert_eq!(customers.hidden_columns, Vec::<String>::new());
+    }
+
+    #[test]
+    fn retire_column_markers_drops_layout_edits_and_keeps_the_rest() {
+        let mut state = session()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending.clear();
+        state.pending.insert(PendingField::ColumnWidth(
+            "customers".to_string(),
+            "email".to_string(),
+        ));
+        state.pending.insert(PendingField::HiddenColumn(
+            "orders".to_string(),
+            "id".into(),
+        ));
+        state.pending.insert(PendingField::ThemeMode);
+        drop(state);
+
+        retire_column_markers();
+
+        let state = session()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.pending, HashSet::from([PendingField::ThemeMode]));
     }
 }

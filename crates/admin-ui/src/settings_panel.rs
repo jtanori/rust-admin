@@ -236,8 +236,14 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         // calling this, and a toggle from the command palette while the panel
         // is open is picked up here instead of being overwritten by a stale
         // copy of `preferences`.
-        next.dark_mode = crate::theme::is_dark_mode();
-        let previous = preferences.get_untracked();
+        // The mode being committed is the truth for the legacy boolean: the
+        // class is applied from it below, so deriving from the class here
+        // would persist the previous mode's value.
+        next.dark_mode = crate::theme::resolve_dark(next.theme_mode());
+        // Compared against the fresh base (not the mounted snapshot) so an
+        // adopted field another tab saved never masquerades as part of this
+        // edit — that is what keeps a preview-only locale session-only.
+        let previous = crate::preferences::commit_base();
         let locale_changed = next.locale != previous.locale;
         let preview_only_locale = i18n.is_some_and(|controller| !controller.persists());
         let mut parsed_locale = None;
@@ -827,7 +833,7 @@ fn preferences_section(
                                             class=move || format!(
                                                 "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
                                                 if is_current() {
-                                                    "bg-accent text-accent-fg"
+                                                    "bg-muted text-ink font-semibold shadow-[inset_0_0_0_1px_var(--ra-accent)]"
                                                 } else {
                                                     "text-subtle hover:text-ink"
                                                 },
@@ -860,7 +866,7 @@ fn preferences_section(
                                             class=move || format!(
                                                 "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
                                                 if is_current() {
-                                                    "bg-accent text-accent-fg"
+                                                    "bg-muted text-ink font-semibold shadow-[inset_0_0_0_1px_var(--ra-accent)]"
                                                 } else {
                                                     "text-subtle hover:text-ink"
                                                 },
@@ -979,6 +985,20 @@ fn preferences_section(
                             prop:value=move || preferences.get().locale
                             on:change=move |event| {
                                 let locale = event_target_value(&event);
+                                // A preview-only controller applies the
+                                // language to this session alone: route it
+                                // through the session path before any
+                                // pending marker or storage write, so an
+                                // unrelated later save cannot persist it —
+                                // or clear a pending edit while adopting it.
+                                if !i18n.persists() {
+                                    let base = crate::preferences::commit_base();
+                                    let mut next = base.clone();
+                                    next.locale = locale;
+                                    apply_preferences(&next);
+                                    preferences.set(next);
+                                    return;
+                                }
                                 update(on_change, |prefs| prefs.locale = locale);
                             }
                         >
@@ -1146,6 +1166,9 @@ fn preferences_section(
                         // panel's reset path (i18n locale clamping
                         // included) with the class set first.
                         let base = crate::preferences::commit_base();
+                        // The reset discards the working layout, so the
+                        // column markers made against it go with it.
+                        crate::preferences::retire_column_markers();
                         crate::preferences::mark_pending(
                             &base,
                             &WorkspacePreferences::default(),
