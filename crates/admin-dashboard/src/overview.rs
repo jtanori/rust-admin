@@ -4,10 +4,13 @@
 
 use admin_ui::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant};
 use leptos::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::chart::{AreaChart, ChartColor};
+use crate::chart::{gradient_id, AreaChart, ChartColor};
 use crate::distribution::{DistributionBar, DistributionSegment};
 use crate::kpi_card::KpiCard;
+
+static NEXT_DASHBOARD_GRADIENT_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// One KPI card displayed in [`DashboardOverview`].
 #[derive(Clone, Debug, PartialEq)]
@@ -121,10 +124,18 @@ pub fn DashboardOverview(
     on_jump_resource: Callback<String>,
     #[prop(into)] data: Signal<DashboardData>,
     #[prop(into, optional)] on_retry: Option<Callback<()>>,
+    #[prop(into, optional)] chart_gradient_id: Option<String>,
 ) -> impl IntoView {
+    let resolved_gradient_id = chart_gradient_id.unwrap_or_else(|| {
+        gradient_id(
+            "dashboard-primary-gradient",
+            NEXT_DASHBOARD_GRADIENT_ID.fetch_add(1, Ordering::Relaxed),
+        )
+    });
     view! {
         {move || {
             let snapshot = data.get();
+            let chart_gradient_id = resolved_gradient_id.clone();
             let heading = snapshot
                 .title
                 .unwrap_or_else(|| "Workspace overview".to_string());
@@ -308,7 +319,7 @@ pub fn DashboardOverview(
                                                         data=values
                                                         height=210.0
                                                         color=series.color
-                                                        gradient_id="dashboard-primary-gradient"
+                                                        gradient_id=chart_gradient_id
                                                         empty_label=empty_label
                                                         aria_label=aria
                                                     />
@@ -444,9 +455,7 @@ fn ActivityRow(item: DashboardActivityItem) -> impl IntoView {
     }
 }
 
-/// Formats an unsigned integer with comma thousands separators.
-pub fn format_thousands(value: u64) -> String {
-    let digits = value.to_string();
+fn format_digit_groups(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, ch) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {
@@ -457,15 +466,27 @@ pub fn format_thousands(value: u64) -> String {
     out
 }
 
+/// Formats an unsigned integer with comma thousands separators.
+pub fn format_thousands(value: u64) -> String {
+    format_digit_groups(&value.to_string())
+}
+
 /// Formats a finite USD currency amount (whole dollars with thousands separators,
-/// or compact `"$1.25M"` when `compact` is `true` and `|value| >= 1_000_000`).
+/// or compact `"$1.25M"` when `compact` is `true` and `|value| >= 1_000`).
+///
+/// Formats the rounded float directly rather than casting through `u64`, so
+/// finite amounts at or above `2^64` never silently saturate at `u64::MAX`.
 pub fn format_currency(value: f64, compact: bool) -> String {
     if !value.is_finite() {
         return "—".to_string();
     }
-    let negative = value.is_sign_negative() && value != 0.0;
     let abs = value.abs();
-    let sign = if negative { "-" } else { "" };
+    let rounded = abs.round();
+    let sign = if value.is_sign_negative() && rounded > 0.0 {
+        "-"
+    } else {
+        ""
+    };
     if compact {
         if abs >= 1_000_000_000.0 {
             return format!("{sign}${:.2}B", abs / 1_000_000_000.0);
@@ -477,8 +498,8 @@ pub fn format_currency(value: f64, compact: bool) -> String {
             return format!("{sign}${:.1}k", abs / 1_000.0);
         }
     }
-    let rounded = abs.round() as u64;
-    format!("{sign}${}", format_thousands(rounded))
+    let digits = format!("{rounded:.0}");
+    format!("{sign}${}", format_digit_groups(&digits))
 }
 
 #[cfg(test)]
@@ -540,6 +561,11 @@ mod tests {
         assert_eq!(format_currency(131_250_000.0, true), "$131.25M");
         assert_eq!(format_currency(6_347_750.0, true), "$6.35M");
         assert_eq!(format_currency(-250.0, false), "-$250");
+        assert_eq!(format_currency(-0.4, false), "$0");
+        assert_eq!(
+            format_currency(18_446_744_073_709_551_616.0, false),
+            "$18,446,744,073,709,551,616"
+        );
         assert_eq!(format_currency(f64::NAN, false), "—");
     }
 }

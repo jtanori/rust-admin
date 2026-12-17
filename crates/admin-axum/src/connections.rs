@@ -16,7 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone)]
 pub struct ConnectionsState {
@@ -25,6 +25,9 @@ pub struct ConnectionsState {
     pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
     /// Serializes backend activation against setup seeding.
     pub switch_lock: Arc<Mutex<()>>,
+    /// Router-wide committed profile revision shared with every resource's
+    /// `ResourceState` and emitted as `x-admin-profile-generation`.
+    pub profile_revision: Arc<RwLock<String>>,
 }
 
 fn require_admin(
@@ -218,59 +221,76 @@ async fn activate_connection(
         return Err((StatusCode::BAD_REQUEST, message));
     }
 
-    // Capture every resource's live backend before touching anything so a
-    // failure part-way through the loop restores the exact prior backend
-    // instance (same rows, same pool) instead of a fresh in-memory reset.
-    let mut snapshots = Vec::with_capacity(state.switches.len());
-    for switch in state.switches.iter() {
-        snapshots.push(switch.snapshot().await);
-    }
-    let previous_active = state.registry.active().await.map(|profile| profile.id);
-
+    // Prepare and health-check every resource's candidate backend before
+    // taking the profile revision write lock. If any resource fails, all staged
+    // backends are dropped without mutating a single live switch — concurrent
+    // readers can never observe a partial or rolled-back activation.
+    let mut prepared = Vec::with_capacity(state.switches.len());
     let mut total_rows = 0u64;
     let mut max_latency = 0u64;
-    let mut failure: Option<String> = None;
 
     for switch in state.switches.iter() {
         match switch
-            .switch(
+            .prepare(
                 profile.driver,
                 &profile.connection_uri,
                 profile.max_pool_size,
             )
             .await
         {
-            Ok(ConnectionStatus::Connected {
-                latency_ms,
-                record_count,
-            }) => {
-                total_rows += record_count;
-                max_latency = max_latency.max(latency_ms);
+            Ok((staged, status)) => {
+                if let ConnectionStatus::Connected {
+                    latency_ms,
+                    record_count,
+                } = status
+                {
+                    total_rows += record_count;
+                    max_latency = max_latency.max(latency_ms);
+                }
+                prepared.push(staged);
             }
-            Ok(_) => {}
             Err(error) => {
-                failure = Some(error);
-                break;
+                state
+                    .registry
+                    .set_status(&id, ConnectionStatus::Error(error.clone()))
+                    .await;
+                return Err((StatusCode::BAD_REQUEST, error));
             }
         }
     }
 
-    if let Some(error) = failure {
-        // Put each resource's previous backend back, then re-align the
-        // active-profile flag with whatever was active before this attempt.
-        for (switch, snapshot) in state.switches.iter().zip(snapshots) {
-            if let Err(restore_error) = switch.restore(snapshot).await {
-                eprintln!("rollback: could not restore previous backend: {restore_error}");
+    // Commit every staged swap and publish one new router-wide profile revision
+    // atomically while blocking new read-lock handoffs across resources.
+    {
+        let mut profile_rev = state.profile_revision.write().await;
+        let mut snapshots = Vec::with_capacity(state.switches.len());
+        for switch in state.switches.iter() {
+            snapshots.push(switch.snapshot().await);
+        }
+
+        let mut commit_failure: Option<String> = None;
+        for (switch, staged) in state.switches.iter().zip(prepared) {
+            if let Err(error) = switch.restore(staged).await {
+                commit_failure = Some(error);
+                break;
             }
         }
-        if let Some(previous) = previous_active {
-            let _ = state.registry.set_active(&previous).await;
+
+        if let Some(error) = commit_failure {
+            for (switch, snapshot) in state.switches.iter().zip(snapshots) {
+                if let Err(restore_error) = switch.restore(snapshot).await {
+                    eprintln!("rollback: could not restore previous backend: {restore_error}");
+                }
+            }
+            drop(profile_rev);
+            state
+                .registry
+                .set_status(&id, ConnectionStatus::Error(error.clone()))
+                .await;
+            return Err((StatusCode::BAD_REQUEST, error));
         }
-        state
-            .registry
-            .set_status(&id, ConnectionStatus::Error(error.clone()))
-            .await;
-        return Err((StatusCode::BAD_REQUEST, error));
+
+        *profile_rev = crate::switch::next_generation_token();
     }
 
     state
@@ -288,6 +308,13 @@ async fn activate_connection(
             },
         )
         .await;
+
+    crate::live_hub().emit(admin_core::EntityDelta {
+        resource: crate::PROFILE_INVALIDATION_RESOURCE.to_string(),
+        kind: admin_core::DeltaKind::Updated,
+        id: None,
+        payload: None,
+    });
 
     Ok(Json(state.registry.list_redacted().await))
 }

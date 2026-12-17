@@ -42,13 +42,15 @@ impl ChartColor {
 
 /// Returns `(line_path, area_path)` in SVG coordinates.
 ///
-/// Non-finite values (`NaN`, `inf`) are skipped and break the path instead of
-/// emitting invalid SVG coordinates. Returns empty strings when no finite
-/// points exist or when the viewport dimensions are non-positive.
-pub fn compute_svg_paths(data: &[f64], width: f64, height: f64, padding: f64) -> (String, String) {
+fn project_series(
+    data: &[f64],
+    width: f64,
+    height: f64,
+    padding: f64,
+) -> (String, String, Vec<(f64, f64)>) {
     if data.is_empty() || width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite()
     {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), Vec::new());
     }
 
     let mut min = f64::INFINITY;
@@ -62,7 +64,7 @@ pub fn compute_svg_paths(data: &[f64], width: f64, height: f64, padding: f64) ->
         }
     }
     if !has_finite {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), Vec::new());
     }
 
     let span = max - min;
@@ -86,20 +88,37 @@ pub fn compute_svg_paths(data: &[f64], width: f64, height: f64, padding: f64) ->
 
     let mut line = String::with_capacity(data.len() * 24);
     let mut area = String::with_capacity(data.len() * 24 + 48);
+    let mut isolated = Vec::new();
     let mut segment_start_x: Option<f64> = None;
-    let mut segment_last_x = 0.0;
+    let mut segment_last = (0.0, 0.0);
+    let mut segment_len = 0usize;
 
-    let close_segment = |area: &mut String, start_x: Option<f64>, last_x: f64| {
+    let close_segment = |area: &mut String,
+                         isolated: &mut Vec<(f64, f64)>,
+                         start_x: Option<f64>,
+                         last: (f64, f64),
+                         len: usize| {
         if let Some(sx) = start_x {
+            if len == 1 {
+                isolated.push(last);
+            }
             area.push_str(&format!(
-                "L {last_x:.2} {height:.2} L {sx:.2} {height:.2} Z "
+                "L {:.2} {height:.2} L {sx:.2} {height:.2} Z ",
+                last.0
             ));
         }
     };
 
     for (index, &value) in data.iter().enumerate() {
         if !value.is_finite() {
-            close_segment(&mut area, segment_start_x.take(), segment_last_x);
+            close_segment(
+                &mut area,
+                &mut isolated,
+                segment_start_x.take(),
+                segment_last,
+                segment_len,
+            );
+            segment_len = 0;
             continue;
         }
         let x = index as f64 * step_x;
@@ -116,12 +135,27 @@ pub fn compute_svg_paths(data: &[f64], width: f64, height: f64, padding: f64) ->
             line.push_str(&cmd);
             area.push_str(&cmd);
         }
-        segment_last_x = x;
+        segment_last = (x, y);
+        segment_len += 1;
     }
 
-    close_segment(&mut area, segment_start_x, segment_last_x);
+    close_segment(
+        &mut area,
+        &mut isolated,
+        segment_start_x,
+        segment_last,
+        segment_len,
+    );
     let area = area.trim_end().to_string();
 
+    (line, area, isolated)
+}
+
+/// Non-finite values (`NaN`, `inf`) are skipped and break the path instead of
+/// emitting invalid SVG coordinates. Returns empty strings when no finite
+/// points exist or when the viewport dimensions are non-positive.
+pub fn compute_svg_paths(data: &[f64], width: f64, height: f64, padding: f64) -> (String, String) {
+    let (line, area, _) = project_series(data, width, height, padding);
     (line, area)
 }
 
@@ -141,7 +175,7 @@ pub fn AreaChart(
     #[prop(into, optional)] empty_label: Option<String>,
     #[prop(into, optional)] aria_label: Option<String>,
 ) -> impl IntoView {
-    let (line_path, area_path) = compute_svg_paths(&data, width, height, 12.0);
+    let (line_path, area_path, isolated_points) = project_series(&data, width, height, 12.0);
     if line_path.is_empty() {
         let label = empty_label.unwrap_or_else(|| "No data available".to_string());
         let min_h = if height.is_finite() && height > 0.0 {
@@ -166,20 +200,6 @@ pub fn AreaChart(
     let (stop_top, stop_bottom) = color.fill_stops();
     let stroke = color.stroke_hex();
     let fill = format!("url(#{gradient_id})");
-    let single_point_coords = {
-        let mut iter = data.iter().enumerate().filter(|(_, v)| v.is_finite());
-        match (iter.next(), iter.next()) {
-            (Some((index, _)), None) => {
-                let step_x = if data.len() > 1 {
-                    width / (data.len() - 1) as f64
-                } else {
-                    width
-                };
-                Some((index as f64 * step_x, height - 12.0))
-            }
-            _ => None,
-        }
-    };
 
     view! {
         <div class=format!("w-full overflow-hidden {class}")>
@@ -206,11 +226,14 @@ pub fn AreaChart(
                     stroke-linecap="round"
                     stroke-linejoin="round"
                 />
-                {single_point_coords.map(|(cx, cy)| {
-                    view! {
-                        <circle cx=format!("{cx:.2}") cy=format!("{cy:.2}") r="3.5" fill=stroke />
-                    }
-                })}
+                {isolated_points
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        view! {
+                            <circle cx=format!("{cx:.2}") cy=format!("{cy:.2}") r="3.5" fill=stroke />
+                        }
+                    })
+                    .collect_view()}
             </svg>
         </div>
     }
@@ -225,7 +248,7 @@ pub fn Sparkline(
     #[prop(default = ChartColor::Emerald)] color: ChartColor,
     #[prop(into, optional)] empty_label: Option<String>,
 ) -> impl IntoView {
-    let (line_path, _) = compute_svg_paths(&data, width, height, 4.0);
+    let (line_path, _, isolated_points) = project_series(&data, width, height, 4.0);
     if line_path.is_empty() {
         let label = empty_label.unwrap_or_else(|| "No data".to_string());
         let title = label.clone();
@@ -256,6 +279,14 @@ pub fn Sparkline(
                 stroke-linecap="round"
                 stroke-linejoin="round"
             />
+            {isolated_points
+                .into_iter()
+                .map(|(cx, cy)| {
+                    view! {
+                        <circle cx=format!("{cx:.2}") cy=format!("{cy:.2}") r="2.0" fill=stroke />
+                    }
+                })
+                .collect_view()}
         </svg>
     }
     .into_any()
@@ -270,6 +301,21 @@ mod tests {
         let (line, area) = compute_svg_paths(&[], 100.0, 50.0, 5.0);
         assert!(line.is_empty());
         assert!(area.is_empty());
+    }
+
+    #[test]
+    fn isolated_finite_samples_emit_marker_coordinates_without_bridging_gaps() {
+        let (line, _, isolated) = project_series(&[4.0, f64::NAN, 9.0], 100.0, 100.0, 10.0);
+        assert_eq!(line.matches('M').count(), 2);
+        assert_eq!(line.matches('L').count(), 0);
+        assert_eq!(isolated.len(), 2);
+        assert!((isolated[0].0 - 0.0).abs() < 0.01);
+        assert!((isolated[0].1 - 90.0).abs() < 0.01);
+        assert!((isolated[1].0 - 100.0).abs() < 0.01);
+        assert!((isolated[1].1 - 10.0).abs() < 0.01);
+
+        let (_, _, single_after_gap) = project_series(&[f64::NAN, 7.0], 100.0, 100.0, 10.0);
+        assert_eq!(single_after_gap, vec![(100.0, 90.0)]);
     }
 
     #[test]

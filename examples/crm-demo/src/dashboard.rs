@@ -15,8 +15,9 @@ use admin_leptos::AuthController;
 use admin_query::QueryClient;
 use admin_rest::ResilientDataProvider;
 use crm_shared::Order;
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 static DASHBOARD_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +25,7 @@ static DASHBOARD_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 const SERIES_MONTHS: usize = 12;
 const RECENT_ORDER_LIMIT: u64 = 5;
 const MAX_EPOCH_RETRIES: usize = 2;
+const DASHBOARD_TIMEOUT_MS: u32 = 15_000;
 
 fn project_order_field(role: &Role, field: &str, raw: &str) -> String {
     match <Order as EnterprisePolicy<Order>>::field_permission(role, field) {
@@ -69,6 +71,9 @@ where
 fn peak_bucket_label(series: &[AggregateBucket]) -> Option<String> {
     let mut best: Option<(&str, f64)> = None;
     for bucket in series {
+        if bucket.count == 0 {
+            continue;
+        }
         if let Some(value) = bucket.sum.filter(|v| v.is_finite()) {
             match best {
                 Some((_, current)) if value <= current => {}
@@ -111,7 +116,12 @@ fn build_dashboard_data(
         )
     };
 
-    let revenue_sparkline: Vec<f64> = if orders.sum_count > 0 {
+    let has_measured_series = orders
+        .series
+        .iter()
+        .any(|bucket| bucket.count > 0 && bucket.sum.is_some_and(f64::is_finite));
+
+    let revenue_sparkline: Vec<f64> = if has_measured_series {
         orders
             .series
             .iter()
@@ -182,7 +192,7 @@ fn build_dashboard_data(
         },
     ];
 
-    let series_points: Vec<DashboardSeriesPoint> = if orders.sum_count > 0 {
+    let series_points: Vec<DashboardSeriesPoint> = if has_measured_series {
         orders
             .series
             .iter()
@@ -222,7 +232,7 @@ fn build_dashboard_data(
         subtitle: series_subtitle,
         badge: Some(badge),
         points: series_points,
-        peak_label: if orders.sum_count > 0 {
+        peak_label: if has_measured_series {
             peak_bucket_label(&orders.series)
         } else {
             None
@@ -232,8 +242,10 @@ fn build_dashboard_data(
             "No active orders to plot.".to_string()
         } else if orders.sum_count == 0 {
             "No parseable order amounts available.".to_string()
-        } else {
+        } else if orders.series.is_empty() {
             "No orders with valid placement dates.".to_string()
+        } else {
+            "No dated orders have parseable amounts.".to_string()
         },
     });
 
@@ -357,13 +369,45 @@ pub fn CrmDashboard(on_jump_resource: Callback<String>) -> impl IntoView {
         let is_live = live_signal.get();
         let _retry = retry_tick.get();
 
-        let token = DASHBOARD_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let token = DASHBOARD_REQUEST_SEQ
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        let finished = Arc::new(AtomicBool::new(false));
         let _ = data.try_update(|snapshot| {
             // Keep existing numbers visible during background refreshes unless
             // we have not loaded yet or are recovering from an error.
             if snapshot.kpis.is_empty() || snapshot.error.is_some() {
                 snapshot.loading = true;
                 snapshot.error = None;
+            }
+        });
+
+        // Bound the batch so a stalled request that accepts the connection
+        // without finishing cannot trap the dashboard on its loading skeleton.
+        // (`RestDataProvider` / `gloo-net` does not expose `AbortSignal` hooks
+        // yet, so advancing `DASHBOARD_REQUEST_SEQ` ensures any late response
+        // from this stalled batch is discarded.)
+        let finished_for_timer = finished.clone();
+        leptos::task::spawn_local(async move {
+            TimeoutFuture::new(DASHBOARD_TIMEOUT_MS).await;
+            if !finished_for_timer.swap(true, Ordering::SeqCst)
+                && DASHBOARD_REQUEST_SEQ
+                    .compare_exchange(
+                        token,
+                        token.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                let _ = data.try_set(DashboardData {
+                    loading: false,
+                    error: Some(format!(
+                        "Loading dashboard aggregates timed out after {} seconds. Please retry.",
+                        DASHBOARD_TIMEOUT_MS / 1_000
+                    )),
+                    ..Default::default()
+                });
             }
         });
 
@@ -382,6 +426,7 @@ pub fn CrmDashboard(on_jump_resource: Callback<String>) -> impl IntoView {
 
             for _attempt in 0..MAX_EPOCH_RETRIES {
                 if DASHBOARD_REQUEST_SEQ.load(Ordering::SeqCst) != token {
+                    finished.store(true, Ordering::SeqCst);
                     return;
                 }
                 let start_epoch = provider.source_epoch();
@@ -403,18 +448,25 @@ pub fn CrmDashboard(on_jump_resource: Callback<String>) -> impl IntoView {
                 .await;
 
                 if DASHBOARD_REQUEST_SEQ.load(Ordering::SeqCst) != token {
+                    finished.store(true, Ordering::SeqCst);
                     return;
                 }
                 if provider.source_epoch() != start_epoch {
                     // If `live` also flipped, the Effect above re-runs
                     // automatically; otherwise retry once against the new
-                    // backend generation so we never mix snapshots.
+                    // backend/profile generation so we never mix snapshots.
                     if resilient.live().get_untracked() != is_live {
+                        finished.store(true, Ordering::SeqCst);
                         return;
                     }
                     continue;
                 }
 
+                if finished.swap(true, Ordering::SeqCst)
+                    || DASHBOARD_REQUEST_SEQ.load(Ordering::SeqCst) != token
+                {
+                    return;
+                }
                 match batch {
                     Ok((customers, products, orders, recent)) => {
                         let snapshot = build_dashboard_data(
@@ -438,7 +490,9 @@ pub fn CrmDashboard(on_jump_resource: Callback<String>) -> impl IntoView {
                 return;
             }
 
-            if DASHBOARD_REQUEST_SEQ.load(Ordering::SeqCst) == token {
+            if !finished.swap(true, Ordering::SeqCst)
+                && DASHBOARD_REQUEST_SEQ.load(Ordering::SeqCst) == token
+            {
                 let _ = data.try_set(DashboardData {
                     loading: false,
                     error: Some(
@@ -565,5 +619,79 @@ mod tests {
         assert_eq!(order_segments[0].label, "Delivered");
         assert_eq!(order_segments[1].label, "Processing");
         assert_eq!(data.recent_items[0].tone, ActivityTone::Warning);
+    }
+
+    #[test]
+    fn revenue_series_requires_measured_nonempty_bucket_and_ignores_gap_for_peak() {
+        let empty = AggregateResult::default();
+        // Jan & Mar have unparseable amounts, an undated row gives sum_count = 1,
+        // and Feb is a zero-filled gap. Must NOT fabricate "peak $0 in 2026-02".
+        let orders = AggregateResult {
+            total: 3,
+            sum: Some(100.0),
+            sum_count: 1,
+            unparsed_dates: 1,
+            series: vec![
+                AggregateBucket {
+                    key: "2026-01".into(),
+                    count: 1,
+                    sum: None,
+                },
+                AggregateBucket {
+                    key: "2026-02".into(),
+                    count: 0,
+                    sum: Some(0.0),
+                },
+                AggregateBucket {
+                    key: "2026-03".into(),
+                    count: 1,
+                    sum: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let data = build_dashboard_data(&empty, &empty, &orders, &[], true, Role::Admin);
+        assert!(data.kpis[0].sparkline.is_empty());
+        let series = data.primary_series.unwrap();
+        assert!(series.points.is_empty());
+        assert_eq!(series.peak_label, None);
+        assert_eq!(
+            series.empty_label,
+            "No dated orders have parseable amounts."
+        );
+
+        // Once a measured nonempty bucket exists, keep zero-filled gaps in the
+        // series while computing peak strictly across nonempty buckets.
+        let refunds = AggregateResult {
+            total: 2,
+            sum: Some(-700.0),
+            sum_count: 2,
+            series: vec![
+                AggregateBucket {
+                    key: "2026-01".into(),
+                    count: 1,
+                    sum: Some(-500.0),
+                },
+                AggregateBucket {
+                    key: "2026-02".into(),
+                    count: 0,
+                    sum: Some(0.0),
+                },
+                AggregateBucket {
+                    key: "2026-03".into(),
+                    count: 1,
+                    sum: Some(-200.0),
+                },
+            ],
+            ..Default::default()
+        };
+        let refund_data = build_dashboard_data(&empty, &empty, &refunds, &[], true, Role::Admin);
+        assert_eq!(refund_data.kpis[0].sparkline, vec![-500.0, 0.0, -200.0]);
+        let refund_series = refund_data.primary_series.unwrap();
+        assert_eq!(refund_series.points.len(), 3);
+        assert_eq!(
+            refund_series.peak_label,
+            Some("peak -$200 in 2026-03".into())
+        );
     }
 }

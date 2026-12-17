@@ -19,7 +19,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone)]
 pub struct SetupState {
@@ -30,6 +30,9 @@ pub struct SetupState {
     pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
     /// Serializes setup seeding against backend activation.
     pub switch_lock: Arc<Mutex<()>>,
+    /// Router-wide committed profile revision bumped whenever seeding swaps
+    /// in-memory backends.
+    pub profile_revision: Arc<RwLock<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,7 +175,7 @@ async fn seed(
             .collect::<Vec<_>>()
     });
 
-    let mut seeded = Vec::new();
+    let mut targets = Vec::new();
     for switch in state.switches.iter() {
         let stats = switch.stats().await;
         if let Some(only) = only.as_ref() {
@@ -181,14 +184,31 @@ async fn seed(
             }
         }
         let keep = body.keep.min(stats.seed_capacity as usize);
-        let rows = switch
-            .seed_limit(keep)
-            .await
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-        seeded.push(ResourceSeed {
-            name: stats.name,
-            rows,
-            seed_capacity: stats.seed_capacity,
+        targets.push((switch.clone(), stats, keep));
+    }
+
+    let mut seeded = Vec::with_capacity(targets.len());
+    if !targets.is_empty() {
+        let mut profile_rev = state.profile_revision.write().await;
+        for (switch, stats, keep) in targets {
+            let rows = switch
+                .seed_limit(keep)
+                .await
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+            seeded.push(ResourceSeed {
+                name: stats.name,
+                rows,
+                seed_capacity: stats.seed_capacity,
+            });
+        }
+        *profile_rev = crate::switch::next_generation_token();
+        drop(profile_rev);
+
+        crate::live_hub().emit(admin_core::EntityDelta {
+            resource: crate::PROFILE_INVALIDATION_RESOURCE.to_string(),
+            kind: admin_core::DeltaKind::Updated,
+            id: None,
+            payload: None,
         });
     }
 

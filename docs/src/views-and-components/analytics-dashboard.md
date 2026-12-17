@@ -117,13 +117,20 @@ series, distributions, or recent rows. `DashboardOverview` handles:
 Every resource mounted by `AdminAxumRouter` exposes:
 
 ```text
-GET /api/{resource}/aggregate?group_by=status&date_field=placed_on&bucket=month&sum_field=total_amount&limit=12
+GET /api/{resource}/_meta/aggregate?group_by=status&date_field=placed_on&bucket=month&sum_field=total_amount&limit=12
 ```
 
+* Mounted under `/_meta/aggregate` (two segments) so records with string IDs
+  such as `"aggregate"` remain addressable at `/api/{resource}/:id`.
 * Excludes soft-deleted records (`TrashFilter::ActiveOnly`).
 * Validates `group_by`, `date_field`, and `sum_field` against `T::columns()`,
   rejects `Masked`/`Hidden` fields via `EnterprisePolicy::field_permission`, and
   requires authentication in session mode.
+* Emits both `x-admin-backend-generation` (per-resource) and
+  `x-admin-profile-generation` (router-wide committed profile revision, bumped
+  atomically when a connection profile activates or setup re-seeds alongside an
+  SSE refresh frame) so multi-resource dashboard batches cannot combine rows
+  from two profiles.
 * Returns contiguous trailing `day`, `week` (Monday-anchored), or `month` buckets
   (default `30`, capped at `366`), top `50` groups sorted by count descending with
   `groups_truncated` for any remainder, and `unparsed_dates` for skipped rows.

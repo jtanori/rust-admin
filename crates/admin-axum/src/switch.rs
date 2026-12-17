@@ -223,6 +223,17 @@ pub trait ErasedSwitch: Send + Sync {
         max_pool_size: u32,
     ) -> Result<ConnectionStatus, String>;
 
+    /// Builds and health-checks a replacement backend without activating it so
+    /// a multi-resource activation can commit every resource atomically under
+    /// the router's profile revision write lock (or discard all staged backends
+    /// on failure without exposing a partial or rolled-back state).
+    async fn prepare(
+        &self,
+        driver: DatabaseDriver,
+        uri: &str,
+        max_pool_size: u32,
+    ) -> Result<(BackendSnapshot, ConnectionStatus), String>;
+
     async fn health(&self) -> ConnectionStatus;
 
     /// Driver currently serving this resource's requests.
@@ -270,6 +281,17 @@ where
         uri: &str,
         max_pool_size: u32,
     ) -> Result<ConnectionStatus, String> {
+        let (prepared, health) = self.prepare(driver, uri, max_pool_size).await?;
+        self.restore(prepared).await?;
+        Ok(health)
+    }
+
+    async fn prepare(
+        &self,
+        driver: DatabaseDriver,
+        uri: &str,
+        max_pool_size: u32,
+    ) -> Result<(BackendSnapshot, ConnectionStatus), String> {
         let backend: Arc<dyn StorageBackend<T>> = match driver {
             DatabaseDriver::InMemory => Arc::new(InMemoryBackend::new(self.seed.clone())),
             DatabaseDriver::SQLite => {
@@ -298,8 +320,7 @@ where
         if let ConnectionStatus::Error(message) = &health {
             return Err(message.clone());
         }
-        self.backend.swap(backend).await;
-        Ok(health)
+        Ok((BackendSnapshot::new(backend), health))
     }
 
     async fn health(&self) -> ConnectionStatus {

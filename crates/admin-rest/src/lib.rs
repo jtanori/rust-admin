@@ -10,6 +10,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use web_sys::RequestCredentials;
 
 const BACKEND_GENERATION_HEADER: &str = "x-admin-backend-generation";
+const PROFILE_GENERATION_HEADER: &str = "x-admin-profile-generation";
 
 #[derive(Default)]
 struct BackendGenerations {
@@ -18,6 +19,8 @@ struct BackendGenerations {
     /// Token observed for `(resource, rest_epoch)` so epoch-guarded writes can
     /// prove to the server that the active backend has not swapped since read.
     by_epoch: HashMap<(String, u64), String>,
+    /// Latest accepted router-wide committed profile revision across resources.
+    profile_generation: Option<String>,
 }
 
 fn parse_generation(token: &str) -> Option<(&str, u64)> {
@@ -174,9 +177,43 @@ impl RestDataProvider {
         }
     }
 
+    fn record_profile_generation(&self, token: &str) {
+        let Ok(mut state) = self.generations.write() else {
+            return;
+        };
+        match state.profile_generation.as_deref() {
+            None => {
+                state.profile_generation = Some(token.to_string());
+            }
+            Some(prev) if prev == token => {}
+            Some(prev) => {
+                // Any mismatch across responses (a newer committed profile, a
+                // server restart, or a late out-of-order response from an
+                // earlier profile) advances `epoch` so multi-resource callers
+                // cannot combine responses from two profiles. Within the same
+                // boot nonce, never rewind the watermark to an older sequence.
+                let is_older_same_boot = matches!(
+                    (parse_generation(prev), parse_generation(token)),
+                    (Some((p_nonce, p_seq)), Some((n_nonce, n_seq)))
+                        if p_nonce == n_nonce && n_seq < p_seq
+                );
+                if !is_older_same_boot {
+                    state.profile_generation = Some(token.to_string());
+                }
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn observe_response_generation(&self, resource: &str, response: &gloo_net::http::Response) {
         if !(response.ok() || response.status() == 409) {
             return;
+        }
+        if let Some(profile) = response.headers().get(PROFILE_GENERATION_HEADER) {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                self.record_profile_generation(trimmed);
+            }
         }
         if let Some(token) = response.headers().get(BACKEND_GENERATION_HEADER) {
             let trimmed = token.trim();
@@ -747,7 +784,10 @@ impl DataProvider for RestDataProvider {
             .collect();
 
         let response = self
-            .with_credentials_applied(Request::get(&format!("{}/aggregate", self.url(resource))))
+            .with_credentials_applied(Request::get(&format!(
+                "{}/_meta/aggregate",
+                self.url(resource)
+            )))
             .header("x-admin-role", self.current_role())
             .query(pairs)
             .send()
@@ -1606,5 +1646,35 @@ mod tests {
         assert_eq!(resilient.source_epoch(), 4);
         let (combined, remote_epoch, is_live) = resilient.snapshot_with_remote();
         assert_eq!((combined, remote_epoch, is_live), (4, 2, true));
+    }
+
+    #[test]
+    fn profile_generation_tracks_cross_resource_consistency() {
+        let provider = RestDataProvider::new("/api");
+
+        // Unseen resources sharing the same committed profile do not bump epoch.
+        provider.record_profile_generation("boot-1");
+        provider.record_backend_generation("customers", "boot-2");
+        assert_eq!(provider.source_epoch(), 0);
+        provider.record_profile_generation("boot-1");
+        provider.record_backend_generation("products", "boot-3");
+        assert_eq!(provider.source_epoch(), 0);
+
+        // Even an unseen resource carrying a newer profile bumps epoch immediately
+        // so an in-flight multi-resource batch rejects the mixed snapshot.
+        provider.record_profile_generation("boot-4");
+        provider.record_backend_generation("orders", "boot-5");
+        assert_eq!(provider.source_epoch(), 1);
+
+        // A late out-of-order response from an earlier profile bumps epoch to
+        // reject the stale batch without rewinding the profile watermark.
+        provider.record_profile_generation("boot-1");
+        assert_eq!(provider.source_epoch(), 2);
+        provider.record_profile_generation("boot-4");
+        assert_eq!(provider.source_epoch(), 2);
+
+        // A new boot nonce after server restart advances both watermark and epoch.
+        provider.record_profile_generation("next-1");
+        assert_eq!(provider.source_epoch(), 3);
     }
 }

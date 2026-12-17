@@ -12,7 +12,7 @@
 //! GET    /api/{resource}                 list (search, filter, trash, sort, paginate)
 //! POST   /api/{resource}                 create
 //! GET    /api/{resource}/many?ids=1,2    batched fetch (N+1 killer)
-//! GET    /api/{resource}/aggregate       active-row totals, grouped counts/sums & time-series
+//! GET    /api/{resource}/_meta/aggregate active-row totals, grouped counts/sums & time-series
 //! POST   /api/{resource}/batch-update    atomic bulk field update
 //! POST   /api/{resource}/batch-delete    atomic bulk delete
 //! GET    /api/{resource}/{id}            read one
@@ -98,13 +98,34 @@ pub fn live_hub() -> &'static LiveHub {
 /// active storage backend generation (see [`SwitchableBackend::generation`]).
 pub const BACKEND_GENERATION_HEADER: &str = "x-admin-backend-generation";
 
-fn generation_headers(generation: &str) -> HeaderMap {
+/// Response header binding a read snapshot to the router's committed profile
+/// revision across all registered resources. Every resource served from the
+/// same committed profile shares the same token; atomic profile activations and
+/// setup re-seeds publish a new token so multi-resource clients can reject
+/// batches spanning a switch even on their first read of a resource.
+pub const PROFILE_GENERATION_HEADER: &str = "x-admin-profile-generation";
+
+/// Sentinel `EntityDelta::resource` broadcast on [`live_hub`] after a committed
+/// profile activation or setup re-seed; [`live_event_stream`] translates it
+/// into a `Lagged` frame so connected clients invalidate cached aggregates and
+/// tables without requiring a new client-side protocol.
+pub const PROFILE_INVALIDATION_RESOURCE: &str = "*";
+
+fn generation_headers(generation: &str, profile: Option<&str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(value) = axum::http::HeaderValue::from_str(generation) {
         headers.insert(
             axum::http::HeaderName::from_static(BACKEND_GENERATION_HEADER),
             value,
         );
+    }
+    if let Some(profile) = profile {
+        if let Ok(value) = axum::http::HeaderValue::from_str(profile) {
+            headers.insert(
+                axum::http::HeaderName::from_static(PROFILE_GENERATION_HEADER),
+                value,
+            );
+        }
     }
     headers
 }
@@ -130,7 +151,7 @@ fn check_backend_generation(headers: &HeaderMap, current: &str) -> Result<(), Re
     if expected != current {
         return Err((
             StatusCode::CONFLICT,
-            generation_headers(current),
+            generation_headers(current, None),
             "active backend changed; refresh and try again".to_string(),
         )
             .into_response());
@@ -188,9 +209,10 @@ where
             axum::http::HeaderName::from_static("x-simulate-error"),
             axum::http::HeaderName::from_static(BACKEND_GENERATION_HEADER),
         ])
-        .expose_headers([axum::http::HeaderName::from_static(
-            BACKEND_GENERATION_HEADER,
-        )]);
+        .expose_headers([
+            axum::http::HeaderName::from_static(BACKEND_GENERATION_HEADER),
+            axum::http::HeaderName::from_static(PROFILE_GENERATION_HEADER),
+        ]);
 
     layer = if allowed.is_empty() {
         layer
@@ -252,10 +274,12 @@ enum ActiveBackend<'a, T: AdminResource> {
     Static {
         backend: &'a Arc<dyn StorageBackend<T>>,
         generation: &'a str,
+        profile_generation: Option<String>,
     },
     Guarded {
         guard: RwLockReadGuard<'a, Arc<dyn StorageBackend<T>>>,
         generation: String,
+        profile_generation: Option<String>,
     },
 }
 
@@ -265,6 +289,21 @@ impl<T: AdminResource> ActiveBackend<'_, T> {
             Self::Static { generation, .. } => generation,
             Self::Guarded { generation, .. } => generation.as_str(),
         }
+    }
+
+    fn profile_generation(&self) -> Option<&str> {
+        match self {
+            Self::Static {
+                profile_generation, ..
+            }
+            | Self::Guarded {
+                profile_generation, ..
+            } => profile_generation.as_deref(),
+        }
+    }
+
+    fn headers(&self) -> HeaderMap {
+        generation_headers(self.generation(), self.profile_generation())
     }
 }
 
@@ -287,6 +326,7 @@ pub struct ResourceState<T: AdminResource> {
     pub auth: Arc<auth::AuthGuard>,
     switchable: Option<Arc<switch::SwitchableBackend<T>>>,
     static_generation: Arc<str>,
+    profile_revision: Option<Arc<tokio::sync::RwLock<String>>>,
     /// Serializes the read-modify-write behind partial updates (and the
     /// whole-row writes that race with them) so two concurrent callers
     /// cannot revert fields the other one just committed.
@@ -298,11 +338,23 @@ impl<T: AdminResource> ResourceState<T> {
     where
         T: Serialize + DeserializeOwned,
     {
+        Self::from_switchable_with_profile(backend, auth, None)
+    }
+
+    fn from_switchable_with_profile(
+        backend: Arc<switch::SwitchableBackend<T>>,
+        auth: auth::AuthGuard,
+        profile_revision: Option<Arc<tokio::sync::RwLock<String>>>,
+    ) -> Self
+    where
+        T: Serialize + DeserializeOwned,
+    {
         Self {
             backend: backend.clone(),
             auth: Arc::new(auth),
             switchable: Some(backend),
             static_generation: Arc::from(""),
+            profile_revision,
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -322,17 +374,32 @@ impl<T: AdminResource> ResourceState<T> {
     /// guard when present so a concurrent swap waits until the handler finishes
     /// writing, reading back rows, and emitting SSE deltas.
     async fn acquire_backend(&self) -> ActiveBackend<'_, T> {
-        match &self.switchable {
+        // Hold the router-wide profile read lock across acquiring the resource's
+        // backend read guard so an atomic profile switch cannot commit between
+        // reading `profile_revision` and pinning this resource's backend.
+        let profile_guard = match &self.profile_revision {
+            Some(revision) => Some(revision.read().await),
+            None => None,
+        };
+        let active = match &self.switchable {
             Some(switchable) => {
                 let guard = switchable.read().await;
                 let generation = switchable.generation();
-                ActiveBackend::Guarded { guard, generation }
+                let profile_generation = profile_guard.as_deref().cloned();
+                ActiveBackend::Guarded {
+                    guard,
+                    generation,
+                    profile_generation,
+                }
             }
             None => ActiveBackend::Static {
                 backend: &self.backend,
                 generation: &self.static_generation,
+                profile_generation: profile_guard.as_deref().cloned(),
             },
-        }
+        };
+        drop(profile_guard);
+        active
     }
 }
 
@@ -584,6 +651,7 @@ where
         auth: Arc::new(auth),
         switchable: None,
         static_generation: Arc::from(switch::next_generation_token()),
+        profile_revision: None,
         update_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
@@ -614,7 +682,9 @@ where
     Router::new()
         .route("/", get(list_records::<T>).post(create_record::<T>))
         .route("/many", get(get_many_records::<T>))
-        .route("/aggregate", get(aggregate_records::<T>))
+        // Two-segment path keeps `GET/PUT/DELETE /{resource}/aggregate`
+        // free for records whose `RecordId::String` is literally `"aggregate"`.
+        .route("/_meta/aggregate", get(aggregate_records::<T>))
         .route("/batch-update", post(batch_update_records::<T>))
         .route("/batch-delete", post(batch_delete_records::<T>))
         .route("/batch-restore", post(batch_restore_records::<T>))
@@ -697,7 +767,7 @@ where
         ));
     }
     let backend = state.acquire_backend().await;
-    let gen_headers = generation_headers(backend.generation());
+    let gen_headers = backend.headers();
     let result = backend.list(&query).await.map_err(to_http)?;
     Ok((gen_headers, Json(result)))
 }
@@ -738,7 +808,7 @@ where
     }
 
     let backend = state.acquire_backend().await;
-    let gen_headers = generation_headers(backend.generation());
+    let gen_headers = backend.headers();
     let result = backend.aggregate(&query).await.map_err(to_http)?;
     Ok((gen_headers, Json(result)))
 }
@@ -761,7 +831,7 @@ where
         .collect();
 
     let backend = state.acquire_backend().await;
-    let gen_headers = generation_headers(backend.generation());
+    let gen_headers = backend.headers();
     let mut rows = backend.get_many(&ids).await.map_err(to_http)?;
     if T::supports_soft_delete() && !role.as_ref().is_some_and(Role::can_delete) {
         rows.retain(|row| !is_soft_deleted(row));
@@ -780,7 +850,7 @@ where
     let role = state.ensure_read(&headers)?;
     let id = parse_record_id(&id);
     let backend = state.acquire_backend().await;
-    let gen_headers = generation_headers(backend.generation());
+    let gen_headers = backend.headers();
     let record = backend.get_one(&id).await.map_err(to_http)?;
     if T::supports_soft_delete()
         && is_soft_deleted(&record)
@@ -1249,6 +1319,11 @@ pub async fn live_event_stream() -> Sse<impl futures::Stream<Item = Result<Event
     let stream = async_stream::stream! {
         loop {
             match receiver.recv().await {
+                Ok(delta) if delta.resource == PROFILE_INVALIDATION_RESOURCE => {
+                    yield Ok(Event::default()
+                        .event("delta")
+                        .data("{\"type\":\"Lagged\",\"skipped\":0}"));
+                }
                 Ok(delta) => {
                     if let Ok(json) = serde_json::to_string(&delta) {
                         yield Ok(Event::default().event("delta").data(json));
@@ -1284,6 +1359,7 @@ pub struct AdminAxumRouter {
     live_stream: bool,
     registry: ConnectionRegistry,
     switches: Vec<Arc<dyn switch::ErasedSwitch>>,
+    profile_revision: Arc<tokio::sync::RwLock<String>>,
     auth: auth::AuthGuard,
     auth_service: Option<AuthService>,
     cors: Option<CorsLayer>,
@@ -1310,6 +1386,7 @@ impl AdminAxumRouter {
             live_stream: false,
             registry: ConnectionRegistry::new_with_defaults(),
             switches: Vec::new(),
+            profile_revision: Arc::new(tokio::sync::RwLock::new(switch::next_generation_token())),
             auth: auth::AuthGuard::development(),
             auth_service: None,
             cors: None,
@@ -1383,7 +1460,16 @@ impl AdminAxumRouter {
         let switchable = Arc::new(switch::SwitchableBackend::<T>::new(Arc::new(
             InMemoryBackend::new(seed.clone()),
         )));
-        let state = ResourceState::from_switchable(switchable.clone(), self.auth.clone());
+        assert_ne!(
+            T::RESOURCE_NAME,
+            PROFILE_INVALIDATION_RESOURCE,
+            "`*` is reserved for router-wide profile invalidation broadcasts"
+        );
+        let state = ResourceState::from_switchable_with_profile(
+            switchable.clone(),
+            self.auth.clone(),
+            Some(self.profile_revision.clone()),
+        );
 
         self.switches
             .push(Arc::new(switch::SwitchTarget::<T>::new(switchable, seed)));
@@ -1474,6 +1560,7 @@ impl AdminAxumRouter {
                 registry: self.registry.clone(),
                 switches: switches.clone(),
                 switch_lock: switch_lock.clone(),
+                profile_revision: self.profile_revision.clone(),
             },
         ));
 
@@ -1483,6 +1570,7 @@ impl AdminAxumRouter {
             registry: self.registry,
             switches,
             switch_lock,
+            profile_revision: self.profile_revision,
         }));
 
         if let Some(service) = self.auth_service {
@@ -1493,9 +1581,10 @@ impl AdminAxumRouter {
             if session_mode {
                 CorsLayer::new()
             } else {
-                CorsLayer::very_permissive().expose_headers([axum::http::HeaderName::from_static(
-                    BACKEND_GENERATION_HEADER,
-                )])
+                CorsLayer::very_permissive().expose_headers([
+                    axum::http::HeaderName::from_static(BACKEND_GENERATION_HEADER),
+                    axum::http::HeaderName::from_static(PROFILE_GENERATION_HEADER),
+                ])
             }
         });
 
@@ -3992,7 +4081,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/metrics/aggregate?group_by=status&date_field=placed_on&bucket=month&sum_field=amount&limit=12")
+                    .uri("/api/metrics/_meta/aggregate?group_by=status&date_field=placed_on&bucket=month&sum_field=amount&limit=12")
                     .header("x-admin-role", "Admin")
                     .body(Body::empty())
                     .unwrap(),
@@ -4015,10 +4104,10 @@ mod tests {
 
         // Unknown / hidden fields and malformed bucket/limit return 400.
         for bad_uri in [
-            "/api/metrics/aggregate?group_by=deleted_at",
-            "/api/metrics/aggregate?sum_field=nope",
-            "/api/metrics/aggregate?date_field=placed_on&bucket=decade",
-            "/api/metrics/aggregate?limit=abc",
+            "/api/metrics/_meta/aggregate?group_by=deleted_at",
+            "/api/metrics/_meta/aggregate?sum_field=nope",
+            "/api/metrics/_meta/aggregate?date_field=placed_on&bucket=decade",
+            "/api/metrics/_meta/aggregate?limit=abc",
         ] {
             let bad = app
                 .clone()
@@ -4039,7 +4128,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/metrics/aggregate?group_by=email")
+                    .uri("/api/metrics/_meta/aggregate?group_by=email")
                     .header("x-admin-role", "Viewer")
                     .body(Body::empty())
                     .unwrap(),
@@ -4056,12 +4145,178 @@ mod tests {
         let unauth = secure
             .oneshot(
                 Request::builder()
-                    .uri("/api/metrics/aggregate")
+                    .uri("/api/metrics/_meta/aggregate")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    struct SlugItem {
+        id: String,
+        label: String,
+    }
+
+    impl AdminResource for SlugItem {
+        const RESOURCE_NAME: &'static str = "slug_items";
+        const RESOURCE_LABEL: &'static str = "Slug items";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::String(self.id.clone())
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            vec![ColumnDef {
+                key: "label",
+                label: "Label",
+                sortable: false,
+                searchable: false,
+                is_badge: false,
+                readonly: false,
+            }]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "label" => self.label.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_route_preserves_string_id_named_aggregate_and_tracks_profile_revision() {
+        let app = AdminAxumRouter::new()
+            .register_resource(vec![SlugItem {
+                id: "aggregate".into(),
+                label: "Literal slug".into(),
+            }])
+            .register_resource(vec![MetricRow {
+                id: 1,
+                status: "Active".into(),
+                amount: "$50.00".into(),
+                email: "a@example.com".into(),
+                placed_on: "2026-12-01".into(),
+                deleted_at: String::new(),
+            }])
+            .into_router();
+
+        // `GET /api/slug_items/aggregate` still resolves the literal record ID.
+        let item_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/slug_items/aggregate")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(item_resp.status(), StatusCode::OK);
+        let profile_before = item_resp
+            .headers()
+            .get(PROFILE_GENERATION_HEADER)
+            .expect("profile generation header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(body_json(item_resp).await["label"], "Literal slug");
+
+        // A second resource shares the exact same committed profile revision.
+        let agg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics/_meta/aggregate")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            agg_resp
+                .headers()
+                .get(PROFILE_GENERATION_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            profile_before
+        );
+
+        // Activating a profile bumps the shared revision and broadcasts a
+        // wildcard invalidation on `live_hub()`.
+        let mut deltas = live_hub().subscribe();
+        let list_profiles = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/connections")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let profiles = body_json(list_profiles).await;
+        let mem_id = profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["driver"] == "InMemory")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let activate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/_admin/connections/{mem_id}/activate"))
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(activate.status(), StatusCode::OK);
+
+        let after_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics/_meta/aggregate")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let profile_after = after_resp
+            .headers()
+            .get(PROFILE_GENERATION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(profile_before, profile_after);
+
+        let mut saw_invalidation = false;
+        while let Ok(delta) = deltas.try_recv() {
+            if delta.resource == PROFILE_INVALIDATION_RESOURCE {
+                saw_invalidation = true;
+                break;
+            }
+        }
+        assert!(
+            saw_invalidation,
+            "activating a connection profile must broadcast a wildcard invalidation"
+        );
     }
 }

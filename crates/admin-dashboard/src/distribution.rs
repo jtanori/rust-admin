@@ -10,6 +10,14 @@ pub struct DistributionSegment {
     pub color_class: String,
 }
 
+fn clamp_percentage(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
 impl DistributionSegment {
     pub fn new(
         label: impl Into<String>,
@@ -17,24 +25,18 @@ impl DistributionSegment {
         percentage: f64,
         color_class: impl Into<String>,
     ) -> Self {
-        let safe_pct = if percentage.is_finite() {
-            percentage.clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
         Self {
             label: label.into(),
             count,
-            percentage: safe_pct,
+            percentage: clamp_percentage(percentage),
             color_class: color_class.into(),
         }
     }
 
-    /// Builds proportional segments from raw counts.
+    /// Builds proportional segments from raw counts without saturating `u64`
+    /// sums on large totals.
     pub fn proportional(entries: &[(&str, u64, &str)]) -> Vec<DistributionSegment> {
-        let total: u64 = entries
-            .iter()
-            .fold(0u64, |acc, (_, count, _)| acc.saturating_add(*count));
+        let total: u128 = entries.iter().map(|(_, count, _)| u128::from(*count)).sum();
         entries
             .iter()
             .map(|(label, count, color)| {
@@ -56,7 +58,14 @@ pub fn DistributionBar(
     #[prop(into)] segments: Vec<DistributionSegment>,
     #[prop(into, optional)] empty_label: Option<String>,
 ) -> impl IntoView {
-    let has_data = segments.iter().any(|segment| segment.count > 0);
+    let normalized: Vec<DistributionSegment> = segments
+        .into_iter()
+        .map(|mut segment| {
+            segment.percentage = clamp_percentage(segment.percentage);
+            segment
+        })
+        .collect();
+    let has_data = normalized.iter().any(|segment| segment.count > 0);
     let empty_text = empty_label.unwrap_or_else(|| "No data available".to_string());
 
     view! {
@@ -80,14 +89,10 @@ pub fn DistributionBar(
                 view! {
                     <div class="space-y-4">
                         <div class="flex h-2.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-900">
-                            {segments
+                            {normalized
                                 .iter()
                                 .map(|segment| {
-                                    let width = if segment.percentage.is_finite() {
-                                        segment.percentage.clamp(0.0, 100.0)
-                                    } else {
-                                        0.0
-                                    };
+                                    let width = segment.percentage;
                                     view! {
                                         <div
                                             class=format!(
@@ -107,7 +112,7 @@ pub fn DistributionBar(
                         </div>
 
                         <div class="flex flex-wrap items-center gap-4 pt-1">
-                            {segments
+                            {normalized
                                 .into_iter()
                                 .map(|segment| {
                                     view! {
@@ -173,5 +178,17 @@ mod tests {
             DistributionSegment::new("Low", 1, -10.0, "bg-zinc-500").percentage,
             0.0
         );
+        assert_eq!(clamp_percentage(150.0), 100.0);
+        assert_eq!(clamp_percentage(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn proportional_does_not_saturate_u64_totals() {
+        let segments = DistributionSegment::proportional(&[
+            ("A", u64::MAX, "bg-emerald-500"),
+            ("B", u64::MAX, "bg-amber-500"),
+        ]);
+        assert!((segments[0].percentage - 50.0).abs() < 0.001);
+        assert!((segments[1].percentage - 50.0).abs() < 0.001);
     }
 }
