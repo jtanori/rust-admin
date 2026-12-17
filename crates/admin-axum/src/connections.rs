@@ -16,7 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 
 #[derive(Clone)]
 pub struct ConnectionsState {
@@ -28,6 +28,9 @@ pub struct ConnectionsState {
     /// Router-wide committed profile revision shared with every resource's
     /// `ResourceState` and emitted as `x-admin-profile-generation`.
     pub profile_revision: Arc<RwLock<String>>,
+    /// Router-scoped invalidation channel observed only by this router's SSE
+    /// endpoint (never cross-delivered to other routers in the same process).
+    pub router_events: broadcast::Sender<crate::RouterEvent>,
 }
 
 fn require_admin(
@@ -201,7 +204,7 @@ async fn activate_connection(
     Path(id): Path<String>,
 ) -> Result<Json<Vec<DatabaseConnectionProfile>>, (StatusCode, String)> {
     require_admin(&state, &headers)?;
-    let _guard = state.switch_lock.lock().await;
+    let switch_guard = state.switch_lock.clone().lock_owned().await;
     let profile = state.registry.get(&id).await.ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -259,62 +262,71 @@ async fn activate_connection(
         }
     }
 
-    // Commit every staged swap and publish one new router-wide profile revision
-    // atomically while blocking new read-lock handoffs across resources.
-    {
-        let mut profile_rev = state.profile_revision.write().await;
-        let mut snapshots = Vec::with_capacity(state.switches.len());
-        for switch in state.switches.iter() {
-            snapshots.push(switch.snapshot().await);
-        }
-
-        let mut commit_failure: Option<String> = None;
-        for (switch, staged) in state.switches.iter().zip(prepared) {
-            if let Err(error) = switch.restore(staged).await {
-                commit_failure = Some(error);
-                break;
+    // Run the entire commit phase inside a detached-on-drop `tokio::spawn`
+    // task while still holding `switch_guard` so an HTTP client disconnect
+    // mid-swap cannot cancel the loop and leave resources split across two
+    // profiles under the previous profile token.
+    tokio::spawn(async move {
+        let _switch_guard = switch_guard;
+        {
+            let mut profile_rev = state.profile_revision.write().await;
+            let mut snapshots = Vec::with_capacity(state.switches.len());
+            for switch in state.switches.iter() {
+                snapshots.push(switch.snapshot().await);
             }
-        }
 
-        if let Some(error) = commit_failure {
-            for (switch, snapshot) in state.switches.iter().zip(snapshots) {
-                if let Err(restore_error) = switch.restore(snapshot).await {
-                    eprintln!("rollback: could not restore previous backend: {restore_error}");
+            let mut commit_failure: Option<String> = None;
+            for (switch, staged) in state.switches.iter().zip(prepared) {
+                if let Err(error) = switch.restore(staged).await {
+                    commit_failure = Some(error);
+                    break;
                 }
             }
-            drop(profile_rev);
-            state
-                .registry
-                .set_status(&id, ConnectionStatus::Error(error.clone()))
-                .await;
-            return Err((StatusCode::BAD_REQUEST, error));
+
+            if let Some(error) = commit_failure {
+                for (switch, snapshot) in state.switches.iter().zip(snapshots) {
+                    if let Err(restore_error) = switch.restore(snapshot).await {
+                        eprintln!("rollback: could not restore previous backend: {restore_error}");
+                    }
+                }
+                drop(profile_rev);
+                state
+                    .registry
+                    .set_status(&id, ConnectionStatus::Error(error.clone()))
+                    .await;
+                return Err((StatusCode::BAD_REQUEST, error));
+            }
+
+            *profile_rev = crate::switch::next_generation_token();
         }
 
-        *profile_rev = crate::switch::next_generation_token();
-    }
+        state
+            .registry
+            .set_active(&id)
+            .await
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        state
+            .registry
+            .set_status(
+                &id,
+                ConnectionStatus::Connected {
+                    latency_ms: max_latency,
+                    record_count: total_rows,
+                },
+            )
+            .await;
 
-    state
-        .registry
-        .set_active(&id)
-        .await
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    state
-        .registry
-        .set_status(
-            &id,
-            ConnectionStatus::Connected {
-                latency_ms: max_latency,
-                record_count: total_rows,
-            },
+        let _ = state
+            .router_events
+            .send(crate::RouterEvent::ProfileActivated);
+
+        Ok(Json(state.registry.list_redacted().await))
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("profile activation commit task failed: {error}"),
         )
-        .await;
-
-    crate::live_hub().emit(admin_core::EntityDelta {
-        resource: crate::PROFILE_INVALIDATION_RESOURCE.to_string(),
-        kind: admin_core::DeltaKind::Updated,
-        id: None,
-        payload: None,
-    });
-
-    Ok(Json(state.registry.list_redacted().await))
+    })?
 }

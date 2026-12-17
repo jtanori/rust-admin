@@ -128,9 +128,11 @@ GET /api/{resource}/_meta/aggregate?group_by=status&date_field=placed_on&bucket=
   requires authentication in session mode.
 * Emits both `x-admin-backend-generation` (per-resource) and
   `x-admin-profile-generation` (router-wide committed profile revision, bumped
-  atomically when a connection profile activates or setup re-seeds alongside an
-  SSE refresh frame) so multi-resource dashboard batches cannot combine rows
-  from two profiles.
+  atomically inside a cancellation-safe commit task when a connection profile
+  activates or a full workspace re-seed completes, alongside a router-scoped
+  SSE refresh frame; partial single-resource re-seeds leave untouched
+  resources' generations and undo history intact) so multi-resource dashboard
+  batches cannot combine rows from two profiles.
 * Returns contiguous trailing `day`, `week` (Monday-anchored), or `month` buckets
   (default `30`, capped at `366`), top `50` groups sorted by count descending with
   `groups_truncated` for any remainder, and `unparsed_dates` for skipped rows.
