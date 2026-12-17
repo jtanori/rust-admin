@@ -10,6 +10,7 @@
 //! let page = provider.get_list::<Customer>("customers", params).await?;
 //! ```
 
+use crate::aggregation::{AggregateQuery, AggregateResult};
 use crate::types::*;
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
@@ -356,6 +357,19 @@ pub trait DataProvider: 'static {
         let _ = caller;
         self.invoke_rpc_raw(action, payload).await
     }
+
+    /// Computes totals, grouped counts/sums, and an optional chronological
+    /// time-series over the active (non-soft-deleted) rows of `resource`.
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: AggregateQuery,
+    ) -> Result<AggregateResult, DataError> {
+        let _ = query;
+        Err(DataError::Custom(format!(
+            "aggregate is not supported by this provider for '{resource}'"
+        )))
+    }
 }
 
 pub(crate) fn source_epoch_mismatch_error() -> DataError {
@@ -667,6 +681,14 @@ impl<P: DataProvider + ?Sized> DataProvider for std::rc::Rc<P> {
     ) -> Result<serde_json::Value, DataError> {
         (**self).invoke_rpc_as(action, payload, caller).await
     }
+
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: AggregateQuery,
+    ) -> Result<AggregateResult, DataError> {
+        (**self).aggregate(resource, query).await
+    }
 }
 
 #[async_trait(?Send)]
@@ -845,6 +867,14 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
         caller: RpcCaller,
     ) -> Result<serde_json::Value, DataError> {
         (**self).invoke_rpc_as(action, payload, caller).await
+    }
+
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: AggregateQuery,
+    ) -> Result<AggregateResult, DataError> {
+        (**self).aggregate(resource, query).await
     }
 }
 
@@ -1087,6 +1117,17 @@ mod tests {
                 other => Err(DataError::Custom(format!("unknown action: {other}"))),
             }
         }
+
+        async fn aggregate(
+            &self,
+            resource: &str,
+            query: AggregateQuery,
+        ) -> Result<AggregateResult, DataError> {
+            Ok(AggregateResult {
+                total: (resource.len() + query.limit.unwrap_or(0)) as u64,
+                ..Default::default()
+            })
+        }
     }
 
     #[derive(Serialize)]
@@ -1146,5 +1187,24 @@ mod tests {
         let bad_req = block_on_ready(shared.invoke_rpc::<_, ()>("admin.secret", &non_string_map))
             .expect_err("invalid JSON map key fails before RPC dispatch");
         assert!(matches!(bad_req, DataError::Serialization(_)));
+    }
+
+    #[test]
+    fn aggregate_default_and_pointer_forwarding() {
+        let base = provider(Vec::new());
+        let err = block_on_ready(base.aggregate("orders", AggregateQuery::default()))
+            .expect_err("default implementation must reject aggregate");
+        assert!(matches!(&err, DataError::Custom(msg) if msg.contains("orders")));
+
+        let rc: std::rc::Rc<dyn DataProvider> = std::rc::Rc::new(RpcProvider);
+        let shared: SharedProvider = Arc::new(RpcProvider);
+        let from_rc =
+            block_on_ready(rc.aggregate("orders", AggregateQuery::default().with_limit(4)))
+                .expect("Rc forwards aggregate");
+        let from_arc =
+            block_on_ready(shared.aggregate("orders", AggregateQuery::default().with_limit(9)))
+                .expect("Arc forwards aggregate");
+        assert_eq!(from_rc.total, 10);
+        assert_eq!(from_arc.total, 15);
     }
 }

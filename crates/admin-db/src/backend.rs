@@ -6,8 +6,8 @@ use admin_core::trash::{
     is_soft_deleted, iso_timestamp_now, restore_in_place, soft_delete_in_place,
 };
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
-    RestListQuery,
+    compute_aggregate, validate_aggregate_query, AdminResource, AggregateQuery, AggregateResult,
+    BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId, RestListQuery,
 };
 use async_trait::async_trait;
 use std::collections::HashSet;
@@ -38,6 +38,16 @@ pub trait StorageBackend<T: AdminResource>: Send + Sync + 'static {
     async fn health_check(&self) -> ConnectionStatus;
 
     async fn list(&self, query: &RestListQuery) -> Result<GetListResult<T>, DataError>;
+
+    /// Aggregates active (non-soft-deleted) records without cloning or
+    /// paginating the entire table across the wire.
+    async fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, DataError> {
+        let _ = query;
+        Err(DataError::Custom(format!(
+            "aggregate is not supported by storage backend for '{}'",
+            T::RESOURCE_NAME
+        )))
+    }
     async fn get_one(&self, id: &RecordId) -> Result<T, DataError>;
     async fn get_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError>;
     async fn create(&self, record: T) -> Result<T, DataError>;
@@ -160,6 +170,12 @@ where
     async fn list(&self, query: &RestListQuery) -> Result<GetListResult<T>, DataError> {
         let guard = self.data.read().await;
         Ok(apply_list_query(&guard, query))
+    }
+
+    async fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, DataError> {
+        validate_aggregate_query::<T>(query).map_err(DataError::Serialization)?;
+        let guard = self.data.read().await;
+        Ok(compute_aggregate(&guard, query))
     }
 
     async fn get_one(&self, id: &RecordId) -> Result<T, DataError> {
