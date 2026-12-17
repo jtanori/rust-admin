@@ -28,8 +28,6 @@ use std::collections::HashSet;
 
 use crate::input::next_control_id;
 use crate::reference::next_highlighted_index;
-#[cfg(target_arch = "wasm32")]
-use crate::sheet::has_higher_overlay;
 use crate::utils::FOCUS_RING;
 
 /// Deduplicates `locales` while preserving their order. Falls back to
@@ -136,6 +134,61 @@ pub(crate) fn focus_element_by_id(id: &str) {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn has_higher_overlay_outside(wrapper_id: &str) -> bool {
+    const DIALOG_SELECTOR: &str = r#"[data-dialog-open="true"]"#;
+    let Some(document) = web_sys::window().and_then(|win| win.document()) else {
+        return false;
+    };
+    let Some(wrapper) = document.get_element_by_id(wrapper_id) else {
+        return false;
+    };
+    let wrapper_node: &web_sys::Node = wrapper.as_ref();
+    let is_external = |selector: &str| {
+        document
+            .query_selector(selector)
+            .ok()
+            .flatten()
+            .is_some_and(|overlay| !overlay.contains(Some(wrapper_node)))
+    };
+    if is_external(r#"[data-command-palette="open"]"#)
+        || is_external(r#"[role="alertdialog"][aria-modal="true"]"#)
+    {
+        return true;
+    }
+    if let Ok(Some(enclosing)) = wrapper.closest(DIALOG_SELECTOR) {
+        // Yield to a nested modal dialog inside the same enclosing dialog that
+        // does not wrap this menu.
+        if let Ok(Some(nested)) = enclosing.query_selector(DIALOG_SELECTOR) {
+            if !nested.contains(Some(wrapper_node)) {
+                return true;
+            }
+        }
+        // Yield to any sibling/later-subtree modal dialog painted after the
+        // enclosing dialog (walked read-only without requiring `web_sys::NodeList`).
+        let mut cursor = Some(enclosing);
+        while let Some(element) = cursor {
+            let mut sibling = element.next_element_sibling();
+            while let Some(next) = sibling {
+                let has_dialog = next.matches(DIALOG_SELECTOR).unwrap_or(false)
+                    || next
+                        .query_selector(DIALOG_SELECTOR)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if has_dialog && !next.contains(Some(wrapper_node)) {
+                    return true;
+                }
+                sibling = next.next_element_sibling();
+            }
+            cursor = element.parent_element();
+        }
+        false
+    } else {
+        is_external(DIALOG_SELECTOR)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 struct WindowListenerGuard(Option<WindowListenerHandle>);
 
 #[cfg(target_arch = "wasm32")]
@@ -159,6 +212,7 @@ pub struct I18nController {
     available: StoredValue<Vec<Locale>>,
     overrides: StoredValue<Arc<TranslationOverrides>>,
     persist: bool,
+    persisted_locale: StoredValue<Option<Locale>>,
     storage_ok: ReadSignal<bool>,
     set_storage_ok: WriteSignal<bool>,
 }
@@ -186,6 +240,7 @@ impl I18nController {
             available: StoredValue::new(Locale::ALL.to_vec()),
             overrides: StoredValue::new(Arc::new(TranslationOverrides::new())),
             persist: true,
+            persisted_locale: StoredValue::new(Some(initial)),
             storage_ok,
             set_storage_ok,
         }
@@ -246,6 +301,31 @@ impl I18nController {
         self.storage_ok
     }
 
+    /// Returns `true` when persistence is disabled, or when the current locale
+    /// matches the last locale confirmed saved and the most recent write
+    /// succeeded.
+    pub fn is_current_persisted(&self) -> bool {
+        !self.persist
+            || (self.storage_ok.get_untracked()
+                && self.persisted_locale.get_value() == Some(self.locale.get_untracked()))
+    }
+
+    /// Records the outcome of an external `WorkspacePreferences` save (for
+    /// example from [`crate::SettingsPanel`]) so a failed locale save lets a
+    /// subsequent header selection retry persistence without forcing duplicate
+    /// writes after successful saves.
+    pub fn mark_persisted(&self, locale: Locale, saved: bool) {
+        if !self.persist {
+            return;
+        }
+        self.set_storage_ok.set(saved);
+        if saved {
+            self.persisted_locale.set_value(Some(locale));
+        } else if self.persisted_locale.get_value() == Some(locale) {
+            self.persisted_locale.set_value(None);
+        }
+    }
+
     /// Reactive read of the active locale.
     pub fn current(&self) -> Locale {
         self.locale.get()
@@ -281,16 +361,16 @@ impl I18nController {
         if changed {
             self.set_locale.set(next);
             apply_document_lang(next);
-        } else if !self.persist || self.storage_ok.get_untracked() {
+        }
+        if !self.persist {
             return true;
         }
-        if self.persist {
-            let saved = persist_locale(next);
-            self.set_storage_ok.set(saved);
-            saved
-        } else {
-            true
+        if self.storage_ok.get_untracked() && self.persisted_locale.get_value() == Some(next) {
+            return true;
         }
+        let saved = persist_locale(next);
+        self.mark_persisted(next, saved);
+        saved
     }
 
     /// Updates the reactive locale and `<html lang>` without writing to
@@ -520,7 +600,7 @@ pub fn LocalesMenuButton(
         let previous = i18n.current_untracked();
         set_open.set(false);
         focus_trigger();
-        if chosen == previous && (!i18n.persists() || i18n.storage_ok().get_untracked()) {
+        if chosen == previous && i18n.is_current_persisted() {
             return;
         }
         let saved = i18n.set_locale(chosen);
@@ -593,13 +673,14 @@ pub fn LocalesMenuButton(
                     return;
                 }
                 #[cfg(target_arch = "wasm32")]
-                if has_higher_overlay() {
+                if has_higher_overlay_outside(&wrapper_id.get_value()) {
                     return;
                 }
                 let len = options.with_value(Vec::len);
                 match event.key().as_str() {
                     "Escape" => {
                         event.prevent_default();
+                        event.stop_propagation();
                         set_open.set(false);
                         focus_trigger();
                     }
@@ -856,6 +937,47 @@ mod tests {
             assert!(!controller.set_locale(Locale::EsEs));
             assert_eq!(controller.current_untracked(), Locale::EsEs);
             assert!(!controller.storage_ok().get_untracked());
+            assert!(!controller.is_current_persisted());
+        });
+    }
+
+    #[test]
+    fn mark_persisted_tracks_external_saves_and_retries() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let controller = I18nController::with_locale(Locale::EnUs);
+            assert!(controller.is_current_persisted());
+
+            // Ephemeral switch (e.g. SettingsPanel before saving) leaves the
+            // current locale unpersisted until `mark_persisted(..., true)`.
+            assert!(controller.set_locale_ephemeral(Locale::DeDe));
+            assert!(!controller.is_current_persisted());
+
+            // External save failure flips `storage_ok` to false so a later
+            // `set_locale(DeDe)` retries instead of treating it as a no-op.
+            // (On native `persist_locale` returns `false`, confirming a retry.)
+            controller.mark_persisted(Locale::DeDe, false);
+            assert!(!controller.storage_ok().get_untracked());
+            assert!(!controller.is_current_persisted());
+            assert!(!controller.set_locale(Locale::DeDe));
+
+            // External save success restores `storage_ok` and suppresses a
+            // duplicate write when re-selecting the active locale.
+            controller.mark_persisted(Locale::DeDe, true);
+            assert!(controller.storage_ok().get_untracked());
+            assert!(controller.is_current_persisted());
+            assert!(controller.set_locale(Locale::DeDe));
+
+            // A subsequent failure on the same locale invalidates it again.
+            controller.mark_persisted(Locale::DeDe, false);
+            assert!(!controller.storage_ok().get_untracked());
+            assert!(!controller.is_current_persisted());
+
+            // Unpersisted controllers ignore external persistence markers.
+            let preview = I18nController::with_locale(Locale::EnUs).without_persistence();
+            preview.mark_persisted(Locale::EnUs, false);
+            assert!(preview.storage_ok().get_untracked());
+            assert!(preview.is_current_persisted());
         });
     }
 }

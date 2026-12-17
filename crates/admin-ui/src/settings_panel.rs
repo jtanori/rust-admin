@@ -106,8 +106,10 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let preferences = RwSignal::new(initial_preferences);
 
     // Keep the Locale select aligned if the user switches language from the
-    // header `<LocalesMenuButton />` while this panel stays mounted.
-    if let Some(controller) = i18n {
+    // header `<LocalesMenuButton />` while this panel stays mounted. Skip
+    // mirroring when the controller is unpersisted so a preview-only language
+    // switch cannot leak into subsequent unrelated preference saves.
+    if let Some(controller) = i18n.filter(crate::i18n::I18nController::persists) {
         Effect::new(move |_| {
             let active_id = controller.locale.get().id();
             let differs = preferences
@@ -128,16 +130,41 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         // is open is picked up here instead of being overwritten by a stale
         // copy of `preferences`.
         next.dark_mode = crate::theme::is_dark_mode();
+        let previous_locale = preferences.get_untracked().locale;
+        let locale_changed = next.locale != previous_locale;
+        let mut parsed_locale = None;
         if let Some(controller) = i18n {
-            if let Some(parsed) = Locale::from_id_or_language(&next.locale) {
-                if !controller.set_locale_ephemeral(parsed) {
-                    next.locale = controller.current_untracked().id().to_string();
+            if locale_changed {
+                if let Some(parsed) = Locale::from_id_or_language(&next.locale) {
+                    if controller.set_locale_ephemeral(parsed) {
+                        parsed_locale = Some(parsed);
+                    } else {
+                        next.locale = controller.current_untracked().id().to_string();
+                    }
                 }
             }
         }
+        let mut to_save = next.clone();
+        let preserve_stored_locale = match i18n {
+            Some(controller) if !controller.persists() => true,
+            Some(controller) => !locale_changed && controller.is_current_persisted(),
+            None => !locale_changed,
+        };
+        if preserve_stored_locale {
+            to_save.locale = load_preferences().locale;
+        }
         apply_preferences(&next);
-        preferences.set(next.clone());
-        let saved = persist_preferences(&next);
+        preferences.set(next);
+        let saved = persist_preferences(&to_save);
+        if let Some(controller) = i18n.filter(crate::i18n::I18nController::persists) {
+            if let Some(parsed) = parsed_locale.or_else(|| {
+                (!preserve_stored_locale)
+                    .then(|| Locale::from_id_or_language(&to_save.locale))
+                    .flatten()
+            }) {
+                controller.mark_persisted(parsed, saved);
+            }
+        }
         if saved {
             let _ = message.try_set(Some((true, "Preferences saved.".to_string())));
         } else {
@@ -661,6 +688,7 @@ fn preferences_section(
                         <span class="text-subtle">{move || i18n.t("settings.locale")}</span>
                         <select
                             class=format!("{FIELD} w-auto")
+                            prop:value=move || preferences.get().locale
                             on:change=move |event| {
                                 let locale = event_target_value(&event);
                                 update(preferences, on_change, |prefs| prefs.locale = locale);

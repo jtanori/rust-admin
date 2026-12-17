@@ -55,13 +55,13 @@ pub fn virtual_tree_grid<T: HierarchicalResource>(
             <div class="flex items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4 py-2 font-mono text-xs text-zinc-100">
                 <div class="flex items-center gap-6">
                     <span>
-                        {move || format!("{}: ", i18n.t("grid.tree_nodes"))}
+                        {move || format!("{} ", i18n.t("grid.tree_nodes"))}
                         <strong class="text-emerald-400">
                             {move || i18n.format_count(rows.with(Vec::len) as u64)}
                         </strong>
                     </span>
                     <span>
-                        {move || format!("{}: ", i18n.t("grid.visible"))}
+                        {move || format!("{} ", i18n.t("grid.visible"))}
                         <strong class="text-amber-400">
                             {move || i18n.format_count(flattened.with(Vec::len) as u64)}
                         </strong>

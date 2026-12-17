@@ -4,7 +4,7 @@ use admin_core::SavedViewPreset;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::input::Input;
+use crate::utils::FOCUS_RING;
 
 /// Current persisted schema version for saved views.
 ///
@@ -204,11 +204,15 @@ pub fn SavedViewsBar(
                     if naming.get() {
                         view! {
                             <div class="flex items-center gap-1.5">
-                                <Input
-                                    placeholder=i18n.t_untracked("view.preset_name_placeholder")
-                                    value=Signal::derive(move || new_name.get())
-                                    on_input=Callback::new(move |value| set_new_name.set(value))
-                                    class="!h-7 !w-40 !text-xs".to_string()
+                                <input
+                                    type="text"
+                                    placeholder=move || i18n.t("view.preset_name_placeholder")
+                                    aria-label=move || i18n.t("view.preset_name_placeholder")
+                                    prop:value=move || new_name.get()
+                                    on:input=move |event| set_new_name.set(event_target_value(&event))
+                                    class=format!(
+                                        "flex h-7 w-40 rounded-md border border-line bg-panel px-2.5 text-xs text-ink shadow-xs transition-colors placeholder:text-subtle {FOCUS_RING}"
+                                    )
                                 />
                                 <button
                                     type="button"
@@ -240,7 +244,7 @@ pub fn SavedViewsBar(
                                 class="h-7 cursor-pointer rounded-md border border-zinc-200 bg-zinc-50 px-2.5 text-xs font-medium text-indigo-600 transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-indigo-400 dark:hover:bg-zinc-800"
                                 on:click=move |_| set_naming.set(true)
                             >
-                                {move || format!("+ {}", i18n.t("view.save_current"))}
+                                {move || i18n.t("view.save_current")}
                             </button>
                         }.into_any()
                     } else {

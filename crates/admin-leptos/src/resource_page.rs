@@ -3211,16 +3211,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             .collect_view()}
                     </div>
 
-                    <Button
-                        variant=ButtonVariant::Outline
-                        size=ButtonSize::Sm
-                        title=i18n.t_untracked("action.refetch")
-                        on_click=Callback::new(move |_| {
-                            refetch.dispatch(());
-                        })
-                    >
-                        "↻"
-                    </Button>
+                    <span class="inline-flex" title=move || i18n.t("action.refetch")>
+                        <Button
+                            variant=ButtonVariant::Outline
+                            size=ButtonSize::Sm
+                            on_click=Callback::new(move |_| {
+                                refetch.dispatch(());
+                            })
+                        >
+                            <span aria-hidden="true">"↻"</span>
+                            <span class="sr-only">{move || i18n.t("action.refetch")}</span>
+                        </Button>
+                    </span>
 
                     <details class="relative">
                         <summary class="list-none cursor-pointer rounded-md border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100">
@@ -3497,29 +3499,30 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     {T::supports_soft_delete().then(|| {
                         view! {
                             <Show when=move || can_delete.get()>
-                                <Button
-                                    variant=ButtonVariant::Outline
-                                    size=ButtonSize::Sm
-                                    title=i18n.t_untracked("trash.open_title")
-                                    on_click=Callback::new(move |_| {
-                                        trash_open.set(true);
-                                        fetch_trash.run(());
-                                    })
-                                >
-                                    {move || {
-                                        let loaded = trash_generation.with(Option::is_some);
-                                        let count = trash_total.get();
-                                        if loaded && count > 0 {
-                                            let count_str = i18n.format_count(count);
-                                            format!(
-                                                "🗑 {}",
-                                                i18n.tf("trash.button_count", &[("count", &count_str)])
-                                            )
-                                        } else {
-                                            format!("🗑 {}", i18n.t("trash.button"))
-                                        }
-                                    }}
-                                </Button>
+                                <span class="inline-flex" title=move || i18n.t("trash.open_title")>
+                                    <Button
+                                        variant=ButtonVariant::Outline
+                                        size=ButtonSize::Sm
+                                        on_click=Callback::new(move |_| {
+                                            trash_open.set(true);
+                                            fetch_trash.run(());
+                                        })
+                                    >
+                                        {move || {
+                                            let loaded = trash_generation.with(Option::is_some);
+                                            let count = trash_total.get();
+                                            if loaded && count > 0 {
+                                                let count_str = i18n.format_count(count);
+                                                format!(
+                                                    "🗑 {}",
+                                                    i18n.tf("trash.button_count", &[("count", &count_str)])
+                                                )
+                                            } else {
+                                                format!("🗑 {}", i18n.t("trash.button"))
+                                            }
+                                        }}
+                                    </Button>
+                                </span>
                             </Show>
                         }
                     })}

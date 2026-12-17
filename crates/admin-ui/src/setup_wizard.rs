@@ -340,7 +340,7 @@ fn connection_step(
     view! {
         <div class="space-y-3">
             <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
-                {move || format!("2. {}", i18n.t("setup.db_heading"))}
+                {move || i18n.t("setup.db_heading")}
             </h2>
             <p class="text-zinc-500">
                 "\"Test\" opens a pool and runs a real query. \"Activate\" swaps the live backend used by every CRUD handler; a failed switch restores each resource's previous backend."
@@ -455,7 +455,7 @@ fn admin_step(
     view! {
         <div class="space-y-3">
             <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
-                {move || format!("1. {}", i18n.t("setup.admin_heading"))}
+                {move || i18n.t("setup.admin_heading")}
             </h2>
             {if dev_mode {
                 view! {
@@ -509,7 +509,7 @@ fn admin_step(
             } else {
                 view! {
                     <p class="text-zinc-500">
-                        {move || format!("{} ", i18n.t("setup.admin_exists_prefix"))}
+                        {move || i18n.t("setup.admin_exists_prefix")}
                         <strong>{users.unwrap_or(0)}</strong>
                         {if authenticated {
                             " user(s); you are signed in and can continue to database setup."
@@ -529,7 +529,7 @@ fn roles_step(i18n: crate::i18n::I18nController, status: Option<SetupStatus>) ->
     view! {
         <div class="space-y-3">
             <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
-                {move || format!("3. {}", i18n.t("setup.roles_heading"))}
+                {move || i18n.t("setup.roles_heading")}
             </h2>
             <p class="text-zinc-500">
                 "Authorization is derived from the server-side session role, not from a request header."
@@ -592,7 +592,7 @@ fn seed_step(
     view! {
         <div class="space-y-3">
             <h2 class="font-semibold text-zinc-900 dark:text-zinc-50">
-                {move || format!("4. {}", i18n.t("setup.seed_heading"))}
+                {move || i18n.t("setup.seed_heading")}
             </h2>
             <p class="text-zinc-500">
                 "Seeding rebuilds the in-memory store from the host's seed set. Zero produces a blank workspace; the server clamps to what the host supplied."

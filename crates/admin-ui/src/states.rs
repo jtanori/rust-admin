@@ -335,7 +335,7 @@ pub fn FilteredEmptyState(
                     } else {
                         view! {
                             <span>
-                                {move || format!("{} ", i18n.t("state.filtered_with_query_prefix"))}
+                                {move || i18n.t("state.filtered_with_query_prefix")}
                                 <code class="rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200">
                                     {query}
                                 </code>
@@ -372,7 +372,7 @@ pub fn NotFoundState(
                 {move || i18n.t("state.not_found_title")}
             </h2>
             <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
-                {move || format!("{} ", i18n.t("state.not_found_prefix"))}
+                {move || i18n.t("state.not_found_prefix")}
                 <code class="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
                     {move || path_or_id.get()}
                 </code>

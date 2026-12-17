@@ -272,18 +272,29 @@ pub fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('}') {
-            let name = &after_open[..close];
-            if !name.is_empty() {
-                if let Some((_, replacement)) = args.iter().find(|(key, _)| *key == name) {
+        match after_open.find(['{', '}']) {
+            Some(pos) if after_open.as_bytes()[pos] == b'}' => {
+                let name = &after_open[..pos];
+                if let Some((_, replacement)) = (!name.is_empty())
+                    .then(|| args.iter().find(|(key, _)| *key == name))
+                    .flatten()
+                {
                     out.push_str(replacement);
-                    rest = &after_open[close + 1..];
-                    continue;
+                } else {
+                    out.push_str(&rest[open..open + 1 + pos + 1]);
                 }
+                rest = &after_open[pos + 1..];
+            }
+            Some(next_open) => {
+                out.push_str(&rest[open..open + 1 + next_open]);
+                rest = &after_open[next_open..];
+            }
+            None => {
+                out.push('{');
+                out.push_str(after_open);
+                return out;
             }
         }
-        out.push('{');
-        rest = after_open;
     }
     out.push_str(rest);
     out
@@ -2635,5 +2646,18 @@ mod tests {
         assert_eq!(mixed.len(), 2);
 
         assert!(parse_localized_json("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn interpolate_is_linear_and_handles_unmatched_braces() {
+        assert_eq!(interpolate("{a", &[("a", "1")]), "{a");
+        assert_eq!(interpolate("{}", &[("", "x")]), "{}");
+        assert_eq!(interpolate("{bad {name}", &[("name", "Ada")]), "{bad Ada");
+        assert_eq!(interpolate("{{name}}", &[("name", "Ada")]), "{Ada}");
+        // Replacement values are never re-scanned as placeholders.
+        assert_eq!(interpolate("{a}", &[("a", "{b}"), ("b", "nope")]), "{b}");
+        // Many unmatched `{` must complete without quadratic rescanning.
+        let many_opens = "{".repeat(100_000);
+        assert_eq!(interpolate(&many_opens, &[("a", "1")]).len(), 100_000);
     }
 }

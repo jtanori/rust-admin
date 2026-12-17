@@ -4,12 +4,13 @@ use leptos::prelude::*;
 use crate::badge::{Badge, BadgeVariant};
 use crate::i18n::{try_use_i18n, use_i18n, I18nController, LocalesMenuButton};
 use crate::theme::toggle_dark_mode;
+use crate::toast::ToastController;
 
 fn localized_builtin_nav(i18n: &I18nController, name: &str, fallback: &str) -> String {
-    match name {
-        "dashboard" => i18n.t("nav.dashboard"),
-        "setup" => i18n.t("nav.setup"),
-        "settings" => i18n.t("nav.settings"),
+    match (name, fallback) {
+        ("dashboard", "Dashboard" | "dashboard") => i18n.t("nav.dashboard"),
+        ("setup", "Setup" | "setup") => i18n.t("nav.setup"),
+        ("settings", "Settings" | "settings") => i18n.t("nav.settings"),
         _ => fallback.to_string(),
     }
 }
@@ -42,6 +43,7 @@ pub fn AppShell(
     let provided_i18n = try_use_i18n();
     let has_i18n = provided_i18n.is_some();
     let i18n = provided_i18n.unwrap_or_else(use_i18n);
+    let toaster = use_context::<ToastController>();
     let version = version.unwrap_or_else(|| "v0.12".to_string());
     let allow_role_switch = allow_role_switch.unwrap_or_else(|| Signal::derive(|| true));
     let resource_labels: Vec<(String, &'static str)> = resources
@@ -175,7 +177,7 @@ pub fn AppShell(
                         {move || allow_role_switch.get().then(|| view! {
                             <div class="hidden items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900 md:flex">
                                 <span class="px-2 font-mono text-[10px] uppercase text-zinc-400">
-                                    {move || format!("{}:", i18n.t("shell.role"))}
+                                    {move || i18n.t("shell.role")}
                                 </span>
                                 {Role::ALL
                                     .into_iter()
@@ -202,8 +204,18 @@ pub fn AppShell(
                             </div>
                         })}
 
-                        {(show_locale_switcher && has_i18n).then(|| view! {
-                            <LocalesMenuButton />
+                        {(show_locale_switcher && has_i18n).then(|| {
+                            let on_storage_error = Callback::new(move |_| {
+                                if let Some(toaster) = toaster {
+                                    toaster.warning(
+                                        i18n.t_untracked("shell.language"),
+                                        "Language updated for this session, but browser storage is unavailable — it may not survive a reload. Select it again once storage is available.",
+                                    );
+                                }
+                            });
+                            view! {
+                                <LocalesMenuButton on_storage_error=on_storage_error />
+                            }
                         })}
 
                         <button
@@ -222,5 +234,41 @@ pub fn AppShell(
                 <main class="flex-1 overflow-y-auto">{children()}</main>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use admin_core::Locale;
+
+    use super::*;
+
+    #[test]
+    fn localized_builtin_nav_only_translates_canonical_defaults() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let i18n = I18nController::with_locale(Locale::DeDe).without_persistence();
+            assert_eq!(
+                localized_builtin_nav(&i18n, "dashboard", "Dashboard"),
+                i18n.t_untracked("nav.dashboard")
+            );
+            assert_eq!(
+                localized_builtin_nav(&i18n, "setup", "setup"),
+                i18n.t_untracked("nav.setup")
+            );
+            assert_eq!(
+                localized_builtin_nav(&i18n, "settings", "Settings"),
+                i18n.t_untracked("nav.settings")
+            );
+            // Caller-supplied labels must be preserved verbatim.
+            assert_eq!(
+                localized_builtin_nav(&i18n, "dashboard", "Overview"),
+                "Overview"
+            );
+            assert_eq!(
+                localized_builtin_nav(&i18n, "contacts", "Contacts"),
+                "Contacts"
+            );
+        });
     }
 }

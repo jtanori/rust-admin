@@ -119,15 +119,19 @@ where
                     </div>
 
                     <div class="flex items-center gap-2">
-                        <Button
-                            variant=ButtonVariant::Outline
-                            size=ButtonSize::Sm
-                            title=i18n.t_untracked("trash.refresh_title")
-                            disabled=Signal::derive(move || loading.get() || !can_manage.get())
-                            on_click=Callback::new(move |_| on_refresh.run(()))
+                        <span
+                            class="inline-flex"
+                            title=move || i18n.t("trash.refresh_title")
                         >
-                            {move || format!("↻ {}", i18n.t("action.refresh"))}
-                        </Button>
+                            <Button
+                                variant=ButtonVariant::Outline
+                                size=ButtonSize::Sm
+                                disabled=Signal::derive(move || loading.get() || !can_manage.get())
+                                on_click=Callback::new(move |_| on_refresh.run(()))
+                            >
+                                {move || format!("↻ {}", i18n.t("action.refresh"))}
+                            </Button>
+                        </span>
                         <Button
                             variant=ButtonVariant::Destructive
                             size=ButtonSize::Sm

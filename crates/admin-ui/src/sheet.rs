@@ -69,7 +69,7 @@ impl Drop for SheetStackGuard {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn has_higher_overlay() -> bool {
+fn has_higher_overlay() -> bool {
     web_sys::window()
         .and_then(|win| win.document())
         .and_then(|doc| {

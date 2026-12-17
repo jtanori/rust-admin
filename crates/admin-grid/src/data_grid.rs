@@ -348,19 +348,19 @@ pub fn virtual_data_grid<T: AdminResource>(
             <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900 px-4 py-2 font-mono text-xs text-zinc-100">
                 <div class="flex items-center gap-6">
                     <span>
-                        {move || format!("{}: ", i18n.t("grid.total_rows"))}
+                        {move || format!("{} ", i18n.t("grid.total_rows"))}
                         <strong class="text-emerald-400">
                             {move || i18n.format_count(data.with(Vec::len) as u64)}
                         </strong>
                     </span>
                     <span>
-                        {move || format!("{}: ", i18n.t("grid.dom_rows"))}
+                        {move || format!("{} ", i18n.t("grid.dom_rows"))}
                         <strong class="text-amber-400">
                             {move || i18n.format_count(metrics.get().visible_count as u64)}
                         </strong>
                     </span>
                     <span>
-                        {move || format!("{}: ", i18n.t("grid.window"))}
+                        {move || format!("{} ", i18n.t("grid.window"))}
                         <span class="text-zinc-400">
                             {move || {
                                 let metrics = metrics.get();
