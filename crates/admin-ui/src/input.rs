@@ -30,7 +30,7 @@ pub fn Input(
     #[prop(optional)] readonly: bool,
 ) -> impl IntoView {
     let base = format!(
-        "flex h-9 w-full rounded-md border border-line bg-panel px-3 py-1 text-sm shadow-xs transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
+        "flex h-9 w-full rounded-md border bg-panel px-3 py-1 text-sm shadow-xs transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
     );
 
     let has_error_for_class = has_error;
@@ -389,7 +389,7 @@ fn temporal_input(
                         "border-line text-ink"
                     };
                     format!(
-                        "flex h-9 w-full rounded-md border border-line bg-panel px-3 py-1 text-sm shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
+                        "flex h-9 w-full rounded-md border bg-panel px-3 py-1 text-sm shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
                     )
                 }
                 on:input=move |event| {
@@ -646,7 +646,7 @@ pub fn ColorPicker(
                             "border-line text-ink"
                         };
                         format!(
-                            "flex h-9 w-full rounded-md border border-line bg-panel px-3 py-1 font-mono text-sm shadow-sm transition-colors placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
+                            "flex h-9 w-full rounded-md border bg-panel px-3 py-1 font-mono text-sm shadow-sm transition-colors placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
                         )
                     }
                     on:input=move |event| {

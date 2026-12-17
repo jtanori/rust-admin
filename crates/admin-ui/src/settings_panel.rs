@@ -573,11 +573,16 @@ fn preferences_section(
     let json_error = RwSignal::new(Option::<String>::None);
 
     fn update(
-        preferences: RwSignal<WorkspacePreferences>,
         on_change: Callback<WorkspacePreferences>,
         mutate: impl FnOnce(&mut WorkspacePreferences),
     ) {
-        let mut next = preferences.get_untracked();
+        // Field-level update on the freshest shared record: a theme change
+        // made elsewhere (shell toggle, command palette) or a grid write
+        // from another tab survives an unrelated edit here, instead of
+        // being overwritten by this panel's older snapshot. Mode selection,
+        // JSON import and reset go through the same base with their fields
+        // set explicitly.
+        let mut next = crate::preferences::commit_base();
         mutate(&mut next);
         on_change.run(next);
     }
@@ -652,7 +657,7 @@ fn preferences_section(
                                                 },
                                             )
                                             on:click=move |_| {
-                                                update(preferences, on_change, |prefs| {
+                                                update(on_change, |prefs| {
                                                     prefs.theme_mode = mode.id().to_string();
                                                 });
                                             }
@@ -718,7 +723,7 @@ fn preferences_section(
                                         preferences.get_untracked().theme_radius_px
                                     });
                                 if radius != preferences.get_untracked().theme_radius_px {
-                                    update(preferences, on_change, |prefs| {
+                                    update(on_change, |prefs| {
                                         prefs.theme_radius_px = radius;
                                     });
                                 }
@@ -747,7 +752,7 @@ fn preferences_section(
                                         preferences.get_untracked().theme_font_scale_pct
                                     });
                                 if scale != preferences.get_untracked().theme_font_scale_pct {
-                                    update(preferences, on_change, |prefs| {
+                                    update(on_change, |prefs| {
                                         prefs.theme_font_scale_pct = scale;
                                     });
                                 }
@@ -770,7 +775,7 @@ fn preferences_section(
                                         .ok()
                                         .and_then(|index| GridDensity::ALL.get(index).copied())
                                         .unwrap_or_default();
-                                    update(preferences, on_change, |prefs| prefs.density = density);
+                                    update(on_change, |prefs| prefs.density = density);
                                 }
                             >
                                 {GridDensity::ALL
@@ -795,7 +800,7 @@ fn preferences_section(
                                 class=format!("{FIELD} w-auto")
                                 on:change=move |event| {
                                     let locale = event_target_value(&event);
-                                    update(preferences, on_change, |prefs| prefs.locale = locale);
+                                    update(on_change, |prefs| prefs.locale = locale);
                                 }
                             >
                                 {WorkspacePreferences::LOCALES
@@ -837,7 +842,9 @@ fn preferences_section(
                         type="button"
                         class=format!("{BTN} {BTN_OUTLINE}")
                         on:click=move |_| {
-                            theme_json.set(export_theme_json(&preferences.get_untracked()));
+                            theme_json.set(export_theme_json(
+                                &crate::preferences::commit_base(),
+                            ));
                             json_error.set(None);
                         }
                     >
@@ -847,8 +854,11 @@ fn preferences_section(
                         type="button"
                         class=format!("{BTN} {BTN_PRIMARY}")
                         on:click=move |_| {
+                            // Base on the freshest record so a theme-only
+                            // import cannot discard non-theme fields other
+                            // tabs saved while Settings was open.
                             match import_theme_json(
-                                &preferences.get_untracked(),
+                                &crate::preferences::commit_base(),
                                 &theme_json.get_untracked(),
                             ) {
                                 Ok(next) => {
@@ -880,7 +890,7 @@ fn preferences_section(
                             class=format!("{FIELD} w-auto")
                             on:change=move |event| {
                                 let pessimistic = event_target_value(&event) == "pessimistic";
-                                update(preferences, on_change, |prefs| {
+                                update(on_change, |prefs| {
                                     prefs.mutation_mode = if pessimistic {
                                         MutationMode::Pessimistic
                                     } else {
@@ -911,7 +921,7 @@ fn preferences_section(
                             prop:checked=move || preferences.get().enable_realtime_sse
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
-                                update(preferences, on_change, |prefs| prefs.enable_realtime_sse = checked);
+                                update(on_change, |prefs| prefs.enable_realtime_sse = checked);
                             }
                         />
                         <span>"Realtime SSE"</span>
@@ -923,7 +933,7 @@ fn preferences_section(
                             prop:checked=move || preferences.get().enable_sound_effects
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
-                                update(preferences, on_change, |prefs| prefs.enable_sound_effects = checked);
+                                update(on_change, |prefs| prefs.enable_sound_effects = checked);
                             }
                         />
                         <span>"Sound effects"</span>

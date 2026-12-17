@@ -95,7 +95,7 @@ pub fn toggle_dark_mode() -> bool {
     let _ = class_list.toggle(DARK_CLASS);
     let enabled = class_list.contains(DARK_CLASS);
 
-    let mut preferences = crate::preferences::load_preferences();
+    let mut preferences = crate::preferences::commit_base();
     preferences.dark_mode = enabled;
     preferences.theme_mode = if enabled { "dark" } else { "light" }.to_string();
     apply_theme(&preferences.theme(), enabled);
@@ -108,7 +108,7 @@ pub fn toggle_dark_mode() -> bool {
 /// [`apply_preferences`].
 pub fn set_dark_mode(enabled: bool) {
     set_dark_class(enabled);
-    let preferences = crate::preferences::load_preferences();
+    let preferences = crate::preferences::commit_base();
     apply_theme(&preferences.theme(), enabled);
 }
 
@@ -184,7 +184,10 @@ fn ensure_system_theme_watch() {
         };
         let listener: wasm_bindgen::closure::Closure<dyn Fn(web_sys::Event)> =
             wasm_bindgen::closure::Closure::new(move |_event: web_sys::Event| {
-                let preferences = crate::preferences::load_preferences();
+                // The session copy: re-apply the choice this page accepted,
+                // not whatever storage holds (a failed write leaves them
+                // different, and storage can be edited by another tab).
+                let preferences = crate::preferences::current_preferences();
                 if preferences.theme_mode() == ThemeMode::System {
                     apply_preferences(&preferences);
                 }
