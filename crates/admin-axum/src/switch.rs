@@ -83,8 +83,10 @@ impl<T: AdminResource> SwitchableBackend<T> {
 
     pub async fn swap(&self, backend: Arc<dyn StorageBackend<T>>) {
         let driver = backend.driver_kind();
-        let next_gen = next_generation_token();
         let mut current = self.current.write().await;
+        // Allocate the sequence token while holding the write lock so
+        // concurrent swaps can never publish generations out of order.
+        let next_gen = next_generation_token();
         *current = backend;
         if let Ok(mut current_driver) = self.driver.write() {
             *current_driver = driver;

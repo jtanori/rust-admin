@@ -47,8 +47,10 @@ pub struct UndoRedoController<T: Clone + Send + Sync + 'static> {
     pub redo_stack: RwSignal<Vec<UndoCommand<T>>>,
     pub limit: usize,
     /// Identifies the currently in-flight asynchronous trash (`SoftDelete` or
-    /// `Restore`) transfer so subsequent undo/redo actions wait in order.
-    pending_transfer: RwSignal<Option<u64>>,
+    /// `Restore`) transfer along with its affected record IDs so subsequent
+    /// undo/redo actions wait in order and pruning an unrelated record does not
+    /// discard this transfer's inverse entry.
+    pending_transfer: RwSignal<Option<(u64, HashSet<RecordId>)>>,
     next_transfer_id: Arc<AtomicU64>,
     /// Monotonically incremented whenever history is branched, cleared, or
     /// pruned so a late-finishing trash transfer cannot push a stale command
@@ -90,11 +92,13 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.pending_transfer.get().is_none() && self.undo_stack.with(|stack| !stack.is_empty())
+        self.pending_transfer.with(Option::is_none)
+            && self.undo_stack.with(|stack| !stack.is_empty())
     }
 
     pub fn can_redo(&self) -> bool {
-        self.pending_transfer.get().is_none() && self.redo_stack.with(|stack| !stack.is_empty())
+        self.pending_transfer.with(Option::is_none)
+            && self.redo_stack.with(|stack| !stack.is_empty())
     }
 
     /// Drops both undo and redo history (for example when the backing data
@@ -112,7 +116,16 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
         if ids.is_empty() {
             return;
         }
-        self.history_version.fetch_add(1, Ordering::SeqCst);
+        let hits_pending = self
+            .pending_transfer
+            .try_with_untracked(|slot| {
+                slot.as_ref()
+                    .is_some_and(|(_, pending_ids)| pending_ids.iter().any(|id| ids.contains(id)))
+            })
+            .unwrap_or(false);
+        if hits_pending {
+            self.history_version.fetch_add(1, Ordering::SeqCst);
+        }
         let retain = |stack: &mut Vec<UndoCommand<T>>| {
             stack.retain(|command| !command.affected_ids.iter().any(|id| ids.contains(id)));
         };
@@ -171,9 +184,8 @@ where
     {
         if self
             .pending_transfer
-            .try_get_untracked()
-            .flatten()
-            .is_some()
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false)
         {
             return UndoApplyOutcome::Blocked;
         }
@@ -265,7 +277,8 @@ where
                 let start_version = self.history_version.load(Ordering::SeqCst);
                 let history_version = self.history_version.clone();
                 let pending_transfer = self.pending_transfer;
-                let _ = pending_transfer.try_set(Some(transfer_id));
+                let pending_ids: HashSet<RecordId> = dedup_ids.iter().cloned().collect();
+                let _ = pending_transfer.try_set(Some((transfer_id, pending_ids)));
                 leptos::task::spawn_local(async move {
                     let result = match transition {
                         UndoTransition::SoftDelete => {
@@ -314,7 +327,7 @@ where
                     };
 
                     let _ = pending_transfer.try_update(|slot| {
-                        if *slot == Some(transfer_id) {
+                        if slot.as_ref().is_some_and(|(id, _)| *id == transfer_id) {
                             *slot = None;
                         }
                     });
@@ -322,12 +335,12 @@ where
                         on_settled(id);
                     }
 
+                    let same_history = history_version.load(Ordering::SeqCst) == start_version
+                        && provider.source_epoch() == expected_epoch
+                        && is_same_generation();
+
                     match result {
                         Ok(applied) => {
-                            let same_history = history_version.load(Ordering::SeqCst)
-                                == start_version
-                                && provider.source_epoch() == expected_epoch
-                                && is_same_generation();
                             // Responses are count-only for batch trash writes:
                             // only remove rows locally and push the inverse
                             // command onto the target stack when every target
@@ -349,6 +362,20 @@ where
                             on_committed(transition, applied, requested, &label_for_task);
                         }
                         Err(error) => {
+                            // Preserve the command on the source stack when the
+                            // server rejected the call without committing (e.g.
+                            // transient 500 / chaos simulation / 403) and the
+                            // history timeline is still intact.
+                            if same_history
+                                && matches!(
+                                    error,
+                                    DataError::Unauthorized(_)
+                                        | DataError::Custom(_)
+                                        | DataError::Serialization(_)
+                                )
+                            {
+                                let _ = source_stack.try_update(|stack| stack.push(command));
+                            }
                             on_failed(transition, dedup_ids, error, &label_for_task);
                         }
                     }
@@ -699,18 +726,30 @@ mod tests {
         assert!(controller.can_undo());
 
         // Simulating an in-flight trash transfer disables undo/redo until settled.
-        controller.pending_transfer.set(Some(42));
+        let pending_a: std::collections::HashSet<RecordId> = [RecordId::Number(10)].into();
+        controller.pending_transfer.set(Some((42, pending_a)));
         assert!(!controller.can_undo());
         assert!(!controller.can_redo());
 
+        // Pruning an unrelated purged row does NOT invalidate the pending transfer.
+        controller.drop_entries_touching(&[RecordId::Number(99)].into());
+        assert_eq!(controller.history_version.load(Ordering::SeqCst), v1);
+
+        // Pruning a row touched by the pending transfer DOES bump history_version.
+        controller.drop_entries_touching(&[RecordId::Number(10)].into());
+        let v_pruned = controller.history_version.load(Ordering::SeqCst);
+        assert!(v_pruned > v1);
+
         // Pushing a new edit branches history and clears the old transfer block.
         controller.push(make_cmd(2));
-        assert!(controller.history_version.load(Ordering::SeqCst) > v1);
+        assert!(controller.history_version.load(Ordering::SeqCst) > v_pruned);
         assert!(controller.can_undo());
 
         // `clear` also bumps history_version and unblocks pending transfers.
         let v2 = controller.history_version.load(Ordering::SeqCst);
-        controller.pending_transfer.set(Some(43));
+        controller
+            .pending_transfer
+            .set(Some((43, [RecordId::Number(20)].into())));
         controller.clear();
         assert!(controller.history_version.load(Ordering::SeqCst) > v2);
         assert_eq!(controller.pending_transfer.get_untracked(), None);

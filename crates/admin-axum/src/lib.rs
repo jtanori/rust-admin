@@ -561,7 +561,12 @@ async fn invoke_rpc(
 }
 
 /// Builds the per-resource router with every CRUD and batch endpoint, backed by
-/// any [`StorageBackend`].
+/// a static [`StorageBackend`].
+///
+/// For a runtime-swappable [`SwitchableBackend`], use
+/// [`create_switchable_admin_router`] (or [`AdminAxumRouter::register_resource`])
+/// instead so `x-admin-backend-generation` tracks [`SwitchableBackend::swap`]
+/// under the backend read guard rather than holding a fixed token.
 pub fn create_admin_router<T>(backend: Arc<dyn StorageBackend<T>>, auth: auth::AuthGuard) -> Router
 where
     T: AdminResource + Serialize + DeserializeOwned,
@@ -579,6 +584,25 @@ where
         static_generation: Arc::from(switch::next_generation_token()),
         update_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
+}
+
+/// Like [`create_admin_router`], but retains the [`SwitchableBackend`] handle
+/// so reads and guarded mutations hold its read lock and validate against the
+/// live `x-admin-backend-generation` token across runtime swaps.
+pub fn create_switchable_admin_router<T>(
+    backend: Arc<switch::SwitchableBackend<T>>,
+    auth: auth::AuthGuard,
+) -> Router
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    assert_ne!(
+        T::RESOURCE_NAME,
+        "_rpc",
+        "`_rpc` is reserved for custom-action dispatch (POST /api/_rpc); \
+         rename the resource before registering it"
+    );
+    router_with_state(ResourceState::from_switchable(backend, auth))
 }
 
 fn router_with_state<T>(state: ResourceState<T>) -> Router
@@ -679,7 +703,7 @@ async fn get_many_records<T>(
     State(state): State<ResourceState<T>>,
     headers: HeaderMap,
     Query(query): Query<ManyQuery>,
-) -> Result<Json<Vec<T>>, (StatusCode, String)>
+) -> Result<(HeaderMap, Json<Vec<T>>), (StatusCode, String)>
 where
     T: AdminResource + Serialize + DeserializeOwned,
 {
@@ -692,11 +716,13 @@ where
         .map(parse_record_id)
         .collect();
 
-    let mut rows = state.backend.get_many(&ids).await.map_err(to_http)?;
+    let backend = state.acquire_backend().await;
+    let gen_headers = generation_headers(backend.generation());
+    let mut rows = backend.get_many(&ids).await.map_err(to_http)?;
     if T::supports_soft_delete() && !role.as_ref().is_some_and(Role::can_delete) {
         rows.retain(|row| !is_soft_deleted(row));
     }
-    Ok(Json(rows))
+    Ok((gen_headers, Json(rows)))
 }
 
 async fn get_record<T>(
@@ -855,15 +881,16 @@ where
             return Err(deny(role, "modify soft-delete state"));
         }
     }
-    // When updating an active row on a soft-delete resource without marking it
-    // deleted, guard the write on the row still being active at the storage
-    // layer so a second router instance sharing the same database cannot have
-    // its concurrent soft-delete overwritten by this merged snapshot.
+    // When updating a row that was either active or absent during the lookup
+    // (without marking it deleted), guard the write on the row still being
+    // active at the storage layer so a second router instance sharing the same
+    // database cannot have its concurrent soft-delete (or direct trashed
+    // insert) overwritten by this snapshot.
     let must_remain_active = T::supports_soft_delete()
+        && !is_soft_deleted(&record)
         && existing_snapshot
             .as_ref()
-            .is_some_and(|existing| !is_soft_deleted(existing))
-        && !is_soft_deleted(&record);
+            .is_none_or(|existing| !is_soft_deleted(existing));
     let updated = if must_remain_active {
         backend.update_if_active(&id, record).await
     } else {

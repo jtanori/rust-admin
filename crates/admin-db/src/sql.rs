@@ -104,6 +104,18 @@ macro_rules! sql_driver_ops {
             use super::*;
             type Pool = $pool;
 
+            fn is_retryable_lock_error(error: &sqlx::Error) -> bool {
+                let Some(db_error) = error.as_database_error() else {
+                    return false;
+                };
+                // SQLite: BUSY (5), LOCKED (6), BUSY_SNAPSHOT (517), BUSY_RECOVERY (261).
+                // PostgreSQL: serialization_failure (40001), deadlock_detected (40P01).
+                matches!(
+                    db_error.code().as_deref(),
+                    Some("5" | "6" | "261" | "517" | "40001" | "40P01")
+                )
+            }
+
             fn map_err(error: sqlx::Error) -> DataError {
                 if let Some(db_error) = error.as_database_error() {
                     if db_error.is_unique_violation() {
@@ -583,11 +595,14 @@ macro_rules! sql_driver_ops {
                         }
                         builder.push(")");
 
-                        let result = builder
-                            .build()
-                            .execute(&mut *transaction)
-                            .await
-                            .map_err(map_err)?;
+                        let result = match builder.build().execute(&mut *transaction).await {
+                            Ok(result) => result,
+                            Err(error) if is_retryable_lock_error(&error) => {
+                                contended = true;
+                                break;
+                            }
+                            Err(error) => return Err(map_err(error)),
+                        };
                         if result.rows_affected() != updates.len() as u64 {
                             contended = true;
                             break;
@@ -679,11 +694,14 @@ macro_rules! sql_driver_ops {
                         }
                         builder.push(")");
 
-                        let result = builder
-                            .build()
-                            .execute(&mut *transaction)
-                            .await
-                            .map_err(map_err)?;
+                        let result = match builder.build().execute(&mut *transaction).await {
+                            Ok(result) => result,
+                            Err(error) if is_retryable_lock_error(&error) => {
+                                contended = true;
+                                break;
+                            }
+                            Err(error) => return Err(map_err(error)),
+                        };
                         if result.rows_affected() != deletes.len() as u64 {
                             contended = true;
                             break;
@@ -697,11 +715,14 @@ macro_rules! sql_driver_ops {
                             row.push_bind(id.clone());
                         });
                         tombstone.push(" ON CONFLICT (resource, id) DO NOTHING");
-                        tombstone
-                            .build()
-                            .execute(&mut *transaction)
-                            .await
-                            .map_err(map_err)?;
+                        match tombstone.build().execute(&mut *transaction).await {
+                            Ok(_) => {}
+                            Err(error) if is_retryable_lock_error(&error) => {
+                                contended = true;
+                                break;
+                            }
+                            Err(error) => return Err(map_err(error)),
+                        }
                     }
 
                     if contended {

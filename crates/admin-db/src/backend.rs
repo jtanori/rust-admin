@@ -46,7 +46,16 @@ pub trait StorageBackend<T: AdminResource>: Send + Sync + 'static {
     /// `T::supports_soft_delete()` is `true`. Returns [`DataError::Conflict`]
     /// if the row exists but was concurrently soft-deleted, or
     /// [`DataError::NotFound`] if the row does not exist.
+    ///
+    /// Fails closed when `T::supports_soft_delete()` is `true` so a custom
+    /// backend cannot silently overwrite a soft-deleted row via [`Self::update`].
     async fn update_if_active(&self, id: &RecordId, record: T) -> Result<T, DataError> {
+        if T::supports_soft_delete() {
+            return Err(DataError::Custom(format!(
+                "storage backend for '{}' does not implement atomic update_if_active",
+                T::RESOURCE_NAME
+            )));
+        }
         self.update(id, record).await
     }
     /// Soft-deletes `id` when `T::supports_soft_delete()` is `true`; otherwise
@@ -59,7 +68,16 @@ pub trait StorageBackend<T: AdminResource>: Send + Sync + 'static {
     /// Like [`Self::batch_update`], but restricts updates to rows that are
     /// currently active when `T::supports_soft_delete()` is `true`, checked
     /// atomically at the storage layer.
+    ///
+    /// Fails closed when `T::supports_soft_delete()` is `true` so a custom
+    /// backend cannot silently mutate soft-deleted rows via [`Self::batch_update`].
     async fn batch_update_active(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+        if T::supports_soft_delete() {
+            return Err(DataError::Custom(format!(
+                "storage backend for '{}' does not implement atomic batch_update_active",
+                T::RESOURCE_NAME
+            )));
+        }
         self.batch_update(req).await
     }
 

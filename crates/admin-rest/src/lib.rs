@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use gloo_net::http::{Request, RequestBuilder};
 use leptos::prelude::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use web_sys::RequestCredentials;
 
@@ -42,6 +42,10 @@ pub struct RestDataProvider {
     /// generation token for any already-observed resource (e.g. after another
     /// admin switches the active database profile).
     epoch: Arc<AtomicU64>,
+    /// Set once any response from the remote server includes
+    /// `x-admin-backend-generation`. Once set, epoch-guarded writes refuse to
+    /// proceed without a recorded generation token for `(resource, epoch)`.
+    server_emits_generation: Arc<AtomicBool>,
     generations: Arc<StdRwLock<BackendGenerations>>,
 }
 
@@ -54,6 +58,7 @@ impl RestDataProvider {
             credentials: false,
             credentials_signal: None,
             epoch: Arc::new(AtomicU64::new(0)),
+            server_emits_generation: Arc::new(AtomicBool::new(false)),
             generations: Arc::new(StdRwLock::new(BackendGenerations::default())),
         }
     }
@@ -132,6 +137,7 @@ impl RestDataProvider {
     }
 
     fn record_backend_generation(&self, resource: &str, token: &str) {
+        self.server_emits_generation.store(true, Ordering::SeqCst);
         let Ok(mut state) = self.generations.write() else {
             return;
         };
@@ -187,6 +193,25 @@ impl RestDataProvider {
                 .get(&(resource.to_string(), expected_epoch))
                 .cloned()
         })
+    }
+
+    /// Resolves the backend generation token required for an epoch-guarded
+    /// mutation. Once the server has advertised `x-admin-backend-generation`
+    /// on any response, a missing token for `(resource, expected_epoch)` is
+    /// rejected rather than downgraded to an unguarded request.
+    fn generation_for_guarded(
+        &self,
+        resource: &str,
+        expected_epoch: u64,
+        operation: &str,
+    ) -> Result<Option<String>, DataError> {
+        match self.generation_for(resource, expected_epoch) {
+            Some(token) => Ok(Some(token)),
+            None if self.server_emits_generation.load(Ordering::SeqCst) => {
+                Err(admin_core::source_epoch_mismatch_for(operation))
+            }
+            None => Ok(None),
+        }
     }
 
     fn attach_generation(request: RequestBuilder, generation: Option<&str>) -> RequestBuilder {
@@ -518,7 +543,7 @@ impl DataProvider for RestDataProvider {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("delete"));
         }
-        let generation = self.generation_for(resource, expected_epoch);
+        let generation = self.generation_for_guarded(resource, expected_epoch, "delete")?;
         self.delete_with_generation(resource, id, generation.as_deref())
             .await
     }
@@ -546,6 +571,7 @@ impl DataProvider for RestDataProvider {
             .await
             .map_err(|error| DataError::Network(error.to_string()))?;
 
+        self.observe_response_generation(resource, &response);
         Self::decode(response).await
     }
 
@@ -568,7 +594,7 @@ impl DataProvider for RestDataProvider {
                 "The active data source changed before the bulk delete ran.".to_string(),
             ));
         }
-        let generation = self.generation_for(resource, expected_epoch);
+        let generation = self.generation_for_guarded(resource, expected_epoch, "bulk delete")?;
         self.delete_many_with_generation(resource, req, generation.as_deref())
             .await
     }
@@ -590,7 +616,7 @@ impl DataProvider for RestDataProvider {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("restore"));
         }
-        let generation = self.generation_for(resource, expected_epoch);
+        let generation = self.generation_for_guarded(resource, expected_epoch, "restore")?;
         self.restore_with_generation(resource, id, generation.as_deref())
             .await
     }
@@ -608,7 +634,7 @@ impl DataProvider for RestDataProvider {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("restore"));
         }
-        let generation = self.generation_for(resource, expected_epoch);
+        let generation = self.generation_for_guarded(resource, expected_epoch, "restore")?;
         self.restore_many_with_generation(resource, ids, generation.as_deref())
             .await
     }
@@ -626,7 +652,7 @@ impl DataProvider for RestDataProvider {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("purge"));
         }
-        let generation = self.generation_for(resource, expected_epoch);
+        let generation = self.generation_for_guarded(resource, expected_epoch, "purge")?;
         self.purge_with_generation(resource, id, generation.as_deref())
             .await
     }
@@ -644,7 +670,7 @@ impl DataProvider for RestDataProvider {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("purge"));
         }
-        let generation = self.generation_for(resource, expected_epoch);
+        let generation = self.generation_for_guarded(resource, expected_epoch, "purge")?;
         self.purge_many_with_generation(resource, ids, generation.as_deref())
             .await
     }
@@ -1467,6 +1493,13 @@ mod tests {
         let provider = RestDataProvider::new("http://127.0.0.1:3000/api");
         assert_eq!(provider.source_epoch(), 0);
         assert_eq!(provider.generation_for("customers", 0), None);
+        // Before the server has ever advertised a generation, guarded calls stay backwards-compatible.
+        assert_eq!(
+            provider
+                .generation_for_guarded("customers", 0, "purge")
+                .unwrap(),
+            None
+        );
 
         // First observation per resource binds without spuriously bumping.
         provider.record_backend_generation("customers", "abc-1");
@@ -1476,6 +1509,10 @@ mod tests {
             provider.generation_for("customers", 0).as_deref(),
             Some("abc-1")
         );
+        // Once the server advertises generations, an unobserved resource is rejected rather than unguarded.
+        assert!(provider
+            .generation_for_guarded("products", 0, "purge")
+            .is_err());
         assert_eq!(
             provider.generation_for("orders", 0).as_deref(),
             Some("abc-2")
