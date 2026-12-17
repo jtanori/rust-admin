@@ -8,6 +8,7 @@
 use std::sync::{OnceLock, RwLock};
 
 use admin_core::config::ResourceUiConfig;
+use admin_core::theme::Theme;
 use admin_core::WorkspacePreferences;
 use std::collections::HashMap;
 
@@ -45,6 +46,11 @@ fn read_stored() -> Option<WorkspacePreferences> {
 struct SessionState {
     current: WorkspacePreferences,
     last_persisted: WorkspacePreferences,
+    /// The theme record the DOM actually shows. Only the apply paths touch
+    /// it: a grid save may adopt a newer stored theme into `current`
+    /// without painting it, and the `prefers-color-scheme` watcher must
+    /// keep following the theme the page is showing.
+    applied: Option<(String, Theme)>,
 }
 
 fn session() -> &'static RwLock<SessionState> {
@@ -56,6 +62,7 @@ fn session() -> &'static RwLock<SessionState> {
         RwLock::new(SessionState {
             current: stored.clone(),
             last_persisted: stored,
+            applied: None,
         })
     })
 }
@@ -66,15 +73,34 @@ fn with_session<T>(f: impl FnOnce(&mut SessionState) -> T) -> T {
         .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
-/// The record storage currently holds, if any (clone).
-pub fn stored_preferences() -> Option<WorkspacePreferences> {
-    read_stored()
+/// Records the theme the page just painted: this — not `current` — is what
+/// the `prefers-color-scheme` watcher re-applies, so a later grid save that
+/// merely adopts a stored theme cannot re-point it.
+pub(crate) fn note_applied(mode: &str, theme: &Theme) {
+    with_session(|state| state.applied = Some((mode.to_string(), *theme)));
 }
 
-/// Advances `last_persisted` — storage has accepted this exact record, so
-/// its fields are no longer "unsaved" for [`commit_base`]'s merge.
-pub fn mark_persisted(preferences: &WorkspacePreferences) {
-    with_session(|state| state.last_persisted = preferences.clone());
+/// The theme record the DOM currently shows, if the page has applied one.
+pub(crate) fn applied_theme() -> Option<(String, Theme)> {
+    session()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .applied
+        .clone()
+}
+
+/// Overlays the theme fields the page has actually applied onto a working
+/// record, so committing it (settings edit, export, toggle) keeps showing
+/// the theme the user sees instead of a stored theme no one painted.
+pub fn with_applied_theme(mut preferences: WorkspacePreferences) -> WorkspacePreferences {
+    if let Some((mode, theme)) = applied_theme() {
+        preferences.theme_mode = mode;
+        preferences.accent_color = theme.accent.id().to_string();
+        preferences.theme_radius_px = theme.radius_px;
+        preferences.theme_font_scale_pct = theme.font_scale_pct;
+        preferences.theme_preset = theme.preset.id().to_string();
+    }
+    preferences
 }
 
 /// The session's current preferences (a clone).
@@ -159,6 +185,14 @@ fn merge_resource_configs(
             }
         }
     }
+    // Entries the baseline had and the session no longer does were deleted
+    // locally (a Reset whose write failed): the deletion is unsaved and
+    // must survive the next commit. Entries that only storage added stay.
+    for resource in last_persisted.keys() {
+        if !session.contains_key(resource) {
+            merged.remove(resource);
+        }
+    }
     merged
 }
 
@@ -199,13 +233,115 @@ fn merge_resource_config(
 /// is unavailable or unreadable the session copy keeps the live choices
 /// instead of resetting them.
 pub fn commit_base() -> WorkspacePreferences {
-    let state = session()
-        .read()
+    let mut state = session()
+        .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(stored) = read_stored() else {
         return state.current.clone();
     };
-    merge_unsaved(&state.current, &state.last_persisted, stored)
+    let merged = merge_unsaved(&state.current, &state.last_persisted, stored.clone());
+    // Rebase the baseline onto what storage actually holds for every field
+    // that was not locally edited: an adopted value is clean, not a local
+    // edit, and must not later block a newer write from another tab. The
+    // working copy becomes the merged record so the next commit builds on
+    // it rather than on pre-merge values.
+    state.last_persisted = rebase_persisted(&state.current, &state.last_persisted, &stored);
+    state.current = merged.clone();
+    merged
+}
+
+/// A fresh baseline for [`commit_base`]: storage's record, except for
+/// fields with locally unsaved changes (they keep their previous baseline
+/// so the merge still recognises them as unsaved).
+fn rebase_persisted(
+    current: &WorkspacePreferences,
+    last_persisted: &WorkspacePreferences,
+    stored: &WorkspacePreferences,
+) -> WorkspacePreferences {
+    let mut rebased = stored.clone();
+    macro_rules! keep_unsaved_baseline {
+        ($($field:ident),+ $(,)?) => {
+            $(if current.$field != last_persisted.$field {
+                rebased.$field = last_persisted.$field.clone();
+            })+
+        };
+    }
+    keep_unsaved_baseline!(
+        dark_mode,
+        accent_color,
+        density,
+        mutation_mode,
+        enable_realtime_sse,
+        enable_sound_effects,
+        locale,
+        theme_mode,
+        theme_radius_px,
+        theme_font_scale_pct,
+        theme_preset,
+    );
+    if current.resource_configs != last_persisted.resource_configs {
+        rebased.resource_configs = rebase_resource_configs(
+            &current.resource_configs,
+            &last_persisted.resource_configs,
+            &stored.resource_configs,
+        );
+    }
+    rebased
+}
+
+fn rebase_resource_configs(
+    current: &HashMap<String, ResourceUiConfig>,
+    last_persisted: &HashMap<String, ResourceUiConfig>,
+    stored: &HashMap<String, ResourceUiConfig>,
+) -> HashMap<String, ResourceUiConfig> {
+    let mut rebased = stored.clone();
+    for (resource, last_config) in last_persisted {
+        let dirty = current.get(resource) != Some(last_config);
+        if !dirty {
+            continue; // clean entry: storage's version is the baseline
+        }
+        match current.get(resource) {
+            Some(current_config) => {
+                let stored_config = stored.get(resource);
+                rebased.insert(
+                    resource.clone(),
+                    rebase_resource_config(current_config, last_config, stored_config),
+                );
+            }
+            None => {
+                // Locally deleted but unsaved: the baseline keeps the entry
+                // so the deletion still reads as unsaved next time.
+                rebased.insert(resource.clone(), last_config.clone());
+            }
+        }
+    }
+    // Entries only the session has are unsaved additions — they are not in
+    // `stored`, so cloning `stored` already left them out of the baseline.
+    rebased
+}
+
+fn rebase_resource_config(
+    current: &ResourceUiConfig,
+    last_persisted: &ResourceUiConfig,
+    stored: Option<&ResourceUiConfig>,
+) -> ResourceUiConfig {
+    let mut rebased = stored.cloned().unwrap_or_else(|| last_persisted.clone());
+    macro_rules! keep_unsaved_baseline {
+        ($($field:ident),+ $(,)?) => {
+            $(if current.$field != last_persisted.$field {
+                rebased.$field = last_persisted.$field.clone();
+            })+
+        };
+    }
+    keep_unsaved_baseline!(
+        resource_name,
+        hidden_columns,
+        column_order,
+        default_view,
+        column_widths,
+        pinned_columns,
+    );
+    rebased
 }
 
 /// Ordinary loads prefer the stored record and fall back to the session
@@ -290,21 +426,100 @@ mod tests {
             current_preferences().theme_mode()
         );
 
-        // Applying a record syncs the session copy, so the
-        // prefers-color-scheme watcher sees what the page actually applied
-        // (native tests have no DOM: the class/token writes no-op, the
-        // sync still runs).
+        // Applying a record registers it as the theme the page shows —
+        // what the prefers-color-scheme watcher re-applies — independently
+        // of the working copy (native tests have no DOM: the class/token
+        // writes no-op, the registration still runs).
         let applied = WorkspacePreferences {
             theme_mode: "system".to_string(),
             theme_preset: "material".to_string(),
             ..WorkspacePreferences::default()
         };
         crate::theme::apply_preferences(&applied);
-        assert_eq!(current_preferences().theme_mode(), ThemeMode::System);
-        assert_eq!(current_preferences().theme_preset, "material");
-        // With no storage the record cannot be marked persisted, so the
-        // unsaved-merge path stays armed.
-        assert!(stored_preferences().is_none());
+        let (applied_mode, applied_record) =
+            applied_theme().expect("apply registers the applied theme");
+        assert_eq!(applied_mode, "system");
+        assert_eq!(
+            applied_record.preset,
+            admin_core::theme::SurfacePreset::Material
+        );
+
+        // A later record that only adopts storage (a grid save) must not
+        // re-point the watcher away from the applied theme.
+        let mut grid_save = current_preferences();
+        grid_save.theme_mode = "light".to_string();
+        grid_save.theme_preset = "shadcn".to_string();
+        remember_preferences(&grid_save);
+        assert_eq!(current_preferences().theme_mode(), ThemeMode::Light);
+        let (applied_mode, _) = applied_theme().expect("applied theme survives a grid save");
+        assert_eq!(applied_mode, "system");
+    }
+
+    #[test]
+    fn rebase_marks_adopted_fields_clean_and_keeps_unsaved_baselines() {
+        let last = WorkspacePreferences {
+            density: GridDensity::Compact,
+            locale: "en-US".to_string(),
+            theme_mode: "system".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        // The working copy has an unsaved density edit and has adopted a
+        // locale and theme another tab saved (both still clean here).
+        let current = WorkspacePreferences {
+            density: GridDensity::Comfortable,
+            locale: "en-US".to_string(),
+            theme_mode: "system".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        let stored = WorkspacePreferences {
+            density: GridDensity::Compact,
+            locale: "de-DE".to_string(),
+            theme_mode: "light".to_string(),
+            theme_preset: "shadcn".to_string(),
+            ..WorkspacePreferences::default()
+        };
+
+        let rebased = rebase_persisted(&current, &last, &stored);
+        // Adopted fields are clean: the baseline follows storage, so they
+        // will never block a newer external write.
+        assert_eq!(rebased.locale, "de-DE");
+        assert_eq!(rebased.theme_mode, "light");
+        assert_eq!(rebased.theme_preset, "shadcn");
+        // The locally unsaved field keeps its old baseline so the next
+        // merge still recognises it as unsaved.
+        assert_eq!(rebased.density, GridDensity::Compact);
+        assert_ne!(rebased.density, current.density);
+    }
+
+    #[test]
+    fn locally_deleted_config_entries_stay_deleted() {
+        let entry = |name: &str| ResourceUiConfig {
+            resource_name: name.to_string(),
+            ..ResourceUiConfig::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([
+                ("customers".to_string(), entry("customers")),
+                ("orders".to_string(), entry("orders")),
+            ]),
+            ..WorkspacePreferences::default()
+        };
+        // Reset cleared the map but its write failed: only customers is
+        // left in the session — orders was deleted locally.
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), entry("customers"))]),
+            ..WorkspacePreferences::default()
+        };
+        // Storage still holds both entries plus one another tab added.
+        let mut stored = last.clone();
+        stored
+            .resource_configs
+            .insert("invoices".to_string(), entry("invoices"));
+
+        let merged = merge_unsaved(&session, &last, stored);
+        assert!(!merged.resource_configs.contains_key("orders"));
+        assert!(merged.resource_configs.contains_key("invoices"));
+        assert!(merged.resource_configs.contains_key("customers"));
     }
 
     #[test]

@@ -95,10 +95,12 @@ pub fn toggle_dark_mode() -> bool {
     let _ = class_list.toggle(DARK_CLASS);
     let enabled = class_list.contains(DARK_CLASS);
 
-    let mut preferences = crate::preferences::commit_base();
+    let mut preferences = crate::preferences::with_applied_theme(crate::preferences::commit_base());
     preferences.dark_mode = enabled;
     preferences.theme_mode = if enabled { "dark" } else { "light" }.to_string();
-    apply_theme(&preferences.theme(), enabled);
+    let theme = preferences.theme();
+    apply_theme(&theme, enabled);
+    crate::preferences::note_applied(preferences.theme_mode().id(), &theme);
     let _ = crate::preferences::persist_preferences(&preferences);
     enabled
 }
@@ -108,8 +110,10 @@ pub fn toggle_dark_mode() -> bool {
 /// [`apply_preferences`].
 pub fn set_dark_mode(enabled: bool) {
     set_dark_class(enabled);
-    let preferences = crate::preferences::commit_base();
-    apply_theme(&preferences.theme(), enabled);
+    let preferences = crate::preferences::with_applied_theme(crate::preferences::commit_base());
+    let theme = preferences.theme();
+    apply_theme(&theme, enabled);
+    crate::preferences::note_applied(if enabled { "dark" } else { "light" }, &theme);
 }
 
 pub fn is_dark_mode() -> bool {
@@ -155,21 +159,10 @@ pub fn apply_accent(accent: Accent) -> bool {
 pub fn apply_preferences(preferences: &WorkspacePreferences) {
     let dark = resolve_dark(preferences.theme_mode());
     set_dark_class(dark);
-    apply_theme(&preferences.theme(), dark);
-    sync_applied(preferences);
+    let theme = preferences.theme();
+    apply_theme(&theme, dark);
+    crate::preferences::note_applied(preferences.theme_mode().id(), &theme);
     ensure_system_theme_watch();
-}
-
-/// The page just applied `preferences`: the session copy must match it (the
-/// `prefers-color-scheme` watcher reads the session, not storage), and when
-/// storage already holds exactly this record it counts as persisted —
-/// otherwise locally unsaved fields stay marked so `commit_base` keeps them
-/// over newer values from other tabs.
-fn sync_applied(preferences: &WorkspacePreferences) {
-    crate::preferences::remember_preferences(preferences);
-    if crate::preferences::stored_preferences().as_ref() == Some(preferences) {
-        crate::preferences::mark_persisted(preferences);
-    }
 }
 
 /// One process-wide `prefers-color-scheme` listener: when the OS flips and
@@ -197,10 +190,13 @@ fn ensure_system_theme_watch() {
         };
         let listener: wasm_bindgen::closure::Closure<dyn Fn(web_sys::Event)> =
             wasm_bindgen::closure::Closure::new(move |_event: web_sys::Event| {
-                // The session copy: re-apply the choice this page accepted,
-                // not whatever storage holds (a failed write leaves them
-                // different, and storage can be edited by another tab).
-                let preferences = crate::preferences::current_preferences();
+                // Re-apply the record the page is actually showing: a grid
+                // save can adopt a newer stored theme into the working copy
+                // without painting it, and the watcher must not follow that
+                // adoption (nor a stale session value).
+                let preferences = crate::preferences::with_applied_theme(
+                    crate::preferences::current_preferences(),
+                );
                 if preferences.theme_mode() == ThemeMode::System {
                     apply_preferences(&preferences);
                 }

@@ -585,7 +585,7 @@ fn preferences_section(
         // being overwritten by this panel's older snapshot. Mode selection,
         // JSON import and reset go through the same base with their fields
         // set explicitly.
-        let mut next = crate::preferences::commit_base();
+        let mut next = crate::preferences::with_applied_theme(crate::preferences::commit_base());
         mutate(&mut next);
         on_change.run(next);
     }
@@ -616,7 +616,9 @@ fn preferences_section(
                                         },
                                     )
                                     on:click=move |_| {
-                                        if let Some(next) = with_accent(&crate::preferences::commit_base(), id) {
+                                        if let Some(next) =
+                                                with_accent(&crate::preferences::with_applied_theme(crate::preferences::commit_base()), id)
+                                            {
                                             on_change.run(next);
                                         }
                                     }
@@ -694,7 +696,12 @@ fn preferences_section(
                                             )
                                             on:click=move |_| {
                                                 if let Some(next) =
-                                                    with_preset(&crate::preferences::commit_base(), preset.id())
+                                                    with_preset(
+                                                        &crate::preferences::with_applied_theme(
+                                                            crate::preferences::commit_base(),
+                                                        ),
+                                                        preset.id(),
+                                                    )
                                                 {
                                                     on_change.run(next);
                                                 }
@@ -846,7 +853,9 @@ fn preferences_section(
                         class=format!("{BTN} {BTN_OUTLINE}")
                         on:click=move |_| {
                             theme_json.set(export_theme_json(
-                                &crate::preferences::commit_base(),
+                                &crate::preferences::with_applied_theme(
+                                    crate::preferences::commit_base(),
+                                ),
                             ));
                             json_error.set(None);
                         }
