@@ -736,19 +736,22 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         // holds a mounted snapshot for columns this tab never touched, and
         // writing those back would clobber widths other tabs saved.
         let mut merged_layout = next.column_layout_for(T::RESOURCE_NAME);
-        if layout.widths != previous.widths {
-            for (column, width) in &layout.widths {
-                if previous.widths.get(column) != Some(width) {
-                    merged_layout.widths.insert(column.clone(), *width);
-                }
-            }
-        }
         let newly_pinned: Vec<String> = layout
             .pinned
             .iter()
             .filter(|pin| !previous.pinned.contains(pin))
             .cloned()
             .collect();
+        if layout.widths != previous.widths {
+            for (column, width) in &layout.widths {
+                // A pin-derived width is a fallback, never a resize: the
+                // pin block below supplies it only where the fresh layout
+                // has none, so a concurrent width from another tab wins.
+                if previous.widths.get(column) != Some(width) && !newly_pinned.contains(column) {
+                    merged_layout.widths.insert(column.clone(), *width);
+                }
+            }
+        }
         if layout.order != previous.order {
             if newly_pinned.is_empty() {
                 // An explicit reorder (column arrows): this tab edited the
@@ -798,6 +801,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
             }
         }
+        let removed_pins: Vec<String> = previous
+            .pinned
+            .iter()
+            .filter(|pin| !layout.pinned.contains(pin))
+            .cloned()
+            .collect();
+        let explicit_order_edit = layout.order != previous.order && newly_pinned.is_empty();
         if let Some(mut slot) = previous_layout.try_write_value() {
             *slot = layout;
         }
@@ -809,6 +819,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             // keeps retrying, while the fallback must not overwrite a width
             // another tab saves later.
             for pin in &newly_pinned {
+                admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
                 if !base
                     .column_layout_for(T::RESOURCE_NAME)
                     .widths
@@ -816,6 +827,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 {
                     admin_ui::preferences::clear_column_width_marker(T::RESOURCE_NAME, pin);
                 }
+            }
+            for pin in &removed_pins {
+                admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
+            }
+            if explicit_order_edit {
+                admin_ui::preferences::mark_column_order_edit(T::RESOURCE_NAME);
             }
             if !persist_preferences(&next) {
                 // Storage can be unavailable (private mode); the UI keeps
@@ -829,6 +846,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         next.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
+            if next.view_for(T::RESOURCE_NAME) != base.view_for(T::RESOURCE_NAME) {
+                admin_ui::preferences::mark_view_edit();
+            }
             if !persist_preferences(&next) {
                 // Storage can be unavailable (private mode); the UI keeps
                 // working, it just will not survive a reload.

@@ -88,6 +88,16 @@ enum PendingField {
     /// A single column's membership in a resource's hidden list: hide and
     /// show operations replay per column instead of replacing the list.
     HiddenColumn(String, String),
+    /// A pin or unpin of one column: membership and placement replay per
+    /// column, so a rejected pin never strips another tab's pin and never
+    /// replays this tab's stale ordering of untouched columns.
+    Pin(String, String),
+    /// An explicit column reorder (the arrow controls): owns the whole
+    /// sequence, unlike a pin's placement of its own key.
+    ColumnOrder(String),
+    /// An explicit view selection at the view selector — not the `grid`
+    /// default an entry initializer writes.
+    View,
 }
 
 struct SessionState {
@@ -252,9 +262,44 @@ pub fn retire_column_markers() {
     state.pending.retain(|field| {
         !matches!(
             field,
-            PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
+            PendingField::ColumnWidth(..)
+                | PendingField::HiddenColumn(..)
+                | PendingField::Pin(..)
+                | PendingField::ColumnOrder(..)
+                | PendingField::View
         )
     });
+}
+
+/// Marks a pin/unpin of one column (layout effect only — the generic
+/// diff cannot tell a pin from an initializer).
+pub fn mark_pin_edit(resource: &str, column: &str) {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .pending
+        .insert(PendingField::Pin(resource.to_string(), column.to_string()));
+}
+
+/// Marks an explicit column reorder (arrow controls), which owns the
+/// whole sequence rather than a single key's placement.
+pub fn mark_column_order_edit(resource: &str) {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .pending
+        .insert(PendingField::ColumnOrder(resource.to_string()));
+}
+
+/// Marks an explicit view selection; entry initializers that write the
+/// `grid` default do not.
+pub fn mark_view_edit() {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending.insert(PendingField::View);
 }
 
 /// Drops a column-width marker this session no longer wants to own: a
@@ -311,7 +356,11 @@ fn merge_unsaved(
     let column_edits_pending = pending.iter().any(|field| {
         matches!(
             field,
-            PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
+            PendingField::ColumnWidth(..)
+                | PendingField::HiddenColumn(..)
+                | PendingField::Pin(..)
+                | PendingField::ColumnOrder(..)
+                | PendingField::View
         )
     });
     if session.resource_configs != last_persisted.resource_configs || column_edits_pending {
@@ -341,7 +390,11 @@ fn merge_resource_configs(
         let resource_pending = pending.iter().any(|field| {
             matches!(
                 field,
-                PendingField::ColumnWidth(r, _) | PendingField::HiddenColumn(r, _) if r == resource
+                PendingField::ColumnWidth(r, _)
+                    | PendingField::HiddenColumn(r, _)
+                    | PendingField::Pin(r, _)
+                    | PendingField::ColumnOrder(r)
+                    if r == resource
             )
         });
         if Some(session_config) == last_config && !resource_pending {
@@ -437,10 +490,33 @@ fn merge_resource_config(
         }
     }
     merged.hidden_columns = hidden;
-    if session.column_order != last.column_order {
-        merged.column_order = session.column_order.clone();
+    // Column order: an explicit reorder owns the whole sequence; a pin
+    // only replays its own key's placement onto storage's order, so the
+    // retry of a rejected pin cannot undo another tab's reorder of
+    // untouched columns.
+    if pending.contains(&PendingField::ColumnOrder(resource.to_string())) {
+        if session.column_order != last.column_order {
+            merged.column_order = session.column_order.clone();
+        }
+    } else {
+        for (pending_resource, column) in pending.iter().filter_map(|field| match field {
+            PendingField::Pin(r, c) => Some((r, c)),
+            _ => None,
+        }) {
+            if pending_resource != resource || !session.pinned_columns.contains(column) {
+                continue;
+            }
+            if let Some(at) = session.column_order.iter().position(|key| key == column) {
+                merged.column_order.retain(|key| key != column);
+                let at = at.min(merged.column_order.len());
+                merged.column_order.insert(at, column.clone());
+            }
+        }
     }
-    if session.default_view != last.default_view {
+    // View: only an explicit selection at the view selector replaces the
+    // stored view — a layout edit that created the entry with the `grid`
+    // default never claims an existing entry's view.
+    if pending.contains(&PendingField::View) && session.default_view != last.default_view {
         merged.default_view = session.default_view.clone();
     }
     // Column widths merge per column: only columns this tab edited (still
@@ -451,7 +527,20 @@ fn merge_resource_config(
         let owned = pending.iter().any(|field| {
             matches!(field, PendingField::ColumnWidth(r, c) if r == resource && c == column)
         });
-        if owned {
+        // Epoch guard: the marker may only replay onto the layout it was
+        // made against. Ordinary external *width* edits (any columns) are
+        // still retried, but if storage's entry differs in any non-width
+        // field — a Reset reverting view/order/pins/hidden, a successor
+        // write — the layout was replaced and the deferred resize must
+        // not land on it.
+        let same_layout = {
+            let mut last_ = last.clone();
+            let mut stored_ = stored.clone();
+            last_.column_widths.clear();
+            stored_.column_widths.clear();
+            last_ == stored_
+        };
+        if owned && same_layout {
             widths.insert(column.clone(), *width);
         }
     }
@@ -474,22 +563,24 @@ fn merge_resource_config(
     // Pins merge per column: only pins this session actually changed take
     // the session's membership; every other pin follows storage, so a
     // rejected pin never strips another tab's pin choice.
+    // Pins replay per column from the explicit markers: membership takes
+    // this session's value (pin or unpin), and every unmarked pin follows
+    // storage — so a rejected unpin against an originally-unpinned
+    // baseline is still retried, and another tab's pin survives.
     let mut pins = stored.pinned_columns.clone();
-    for pin in session
-        .pinned_columns
-        .iter()
-        .chain(last.pinned_columns.iter())
-    {
-        let edited = session.pinned_columns.contains(pin) != last.pinned_columns.contains(pin);
-        if !edited {
+    for (pending_resource, column) in pending.iter().filter_map(|field| match field {
+        PendingField::Pin(r, c) => Some((r, c)),
+        _ => None,
+    }) {
+        if pending_resource != resource {
             continue;
         }
-        if session.pinned_columns.contains(pin) {
-            if !pins.contains(pin) {
-                pins.push(pin.clone());
+        if session.pinned_columns.contains(column) {
+            if !pins.contains(column) {
+                pins.push(column.clone());
             }
         } else {
-            pins.retain(|existing| existing != pin);
+            pins.retain(|existing| existing != column);
         }
     }
     merged.pinned_columns = pins;
@@ -585,7 +676,11 @@ fn rebase_persisted(
     let column_edits_pending = pending.iter().any(|field| {
         matches!(
             field,
-            PendingField::ColumnWidth(..) | PendingField::HiddenColumn(..)
+            PendingField::ColumnWidth(..)
+                | PendingField::HiddenColumn(..)
+                | PendingField::Pin(..)
+                | PendingField::ColumnOrder(..)
+                | PendingField::View
         )
     });
     if current.resource_configs != last_persisted.resource_configs || column_edits_pending {
@@ -610,7 +705,11 @@ fn rebase_resource_configs(
         let resource_pending = pending.iter().any(|field| {
             matches!(
                 field,
-                PendingField::ColumnWidth(r, _) | PendingField::HiddenColumn(r, _) if r == resource
+                PendingField::ColumnWidth(r, _)
+                    | PendingField::HiddenColumn(r, _)
+                    | PendingField::Pin(r, _)
+                    | PendingField::ColumnOrder(r)
+                    if r == resource
             )
         });
         let dirty = current.get(resource) != Some(last_config);
@@ -671,29 +770,9 @@ fn rebase_resource_config(
         };
     }
     keep_unsaved_baseline!(resource_name, column_order, default_view,);
-    // Pins keep the same per-column rule as the merge: a pin this session
-    // changed keeps its old baseline membership (the unsaved edit), every
-    // other pin follows storage.
-    let mut pins = rebased.pinned_columns.clone();
-    for pin in current
-        .pinned_columns
-        .iter()
-        .chain(last_persisted.pinned_columns.iter())
-    {
-        let edited =
-            current.pinned_columns.contains(pin) != last_persisted.pinned_columns.contains(pin);
-        if !edited {
-            continue;
-        }
-        if last_persisted.pinned_columns.contains(pin) {
-            if !pins.contains(pin) {
-                pins.push(pin.clone());
-            }
-        } else {
-            pins.retain(|existing| existing != pin);
-        }
-    }
-    rebased.pinned_columns = pins;
+    // Pins: membership replays from the explicit markers at merge time;
+    // unmarked pins follow storage here (the baseline for a marked pin is
+    // irrelevant — the marker, not a value diff, drives the merge).
     // Pending hides keep their old baseline membership (still unsaved);
     // every other column follows storage — or the defaults adopted after
     // a Reset.
@@ -1309,10 +1388,115 @@ mod tests {
             resource_configs: HashMap::from([("customers".to_string(), config(&["email2"]))]),
             ..Default::default()
         };
-        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
+        let pending = HashSet::from([PendingField::Pin(
+            "customers".to_string(),
+            "email".to_string(),
+        )]);
+        let merged = merge_unsaved(&session, &last, stored, &pending);
         let pins = &merged.resource_configs["customers"].pinned_columns;
         assert!(pins.contains(&"email".to_string()), "{pins:?}");
         assert!(pins.contains(&"email2".to_string()), "{pins:?}");
+    }
+
+    #[test]
+    fn a_width_marker_replays_only_onto_the_layout_it_was_made_against() {
+        let config = |width: u32, view: &str| ResourceUiConfig {
+            column_widths: std::iter::once(("email".to_string(), width)).collect(),
+            default_view: view.to_string(),
+            ..Default::default()
+        };
+        let pending = HashSet::from([PendingField::ColumnWidth(
+            "customers".to_string(),
+            "email".to_string(),
+        )]);
+
+        // Same layout apart from the edited column: the deferred resize
+        // replays (session's 140 over storage's 100).
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(140, "grid"))]),
+            ..Default::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(100, "grid"))]),
+            ..Default::default()
+        };
+        let stored = last.clone();
+        let merged = merge_unsaved(&session, &last, stored, &pending);
+        assert_eq!(
+            merged.resource_configs["customers"].column_widths["email"],
+            140
+        );
+
+        // A successor layout (another field changed after a Reset): the
+        // deferred resize must not land on it.
+        let stored_successor = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(100, "kanban"))]),
+            ..Default::default()
+        };
+        let merged = merge_unsaved(&session, &last, stored_successor, &pending);
+        assert_eq!(
+            merged.resource_configs["customers"].column_widths["email"],
+            100
+        );
+        assert_eq!(merged.resource_configs["customers"].default_view, "kanban");
+    }
+
+    #[test]
+    fn an_initializer_never_claims_a_stored_view_but_an_explicit_choice_does() {
+        let config = |view: &str| ResourceUiConfig {
+            default_view: view.to_string(),
+            ..Default::default()
+        };
+        // A layout-only edit recreated the local entry with the `grid`
+        // default; storage holds `kanban` from another tab.
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config("grid"))]),
+            ..Default::default()
+        };
+        let last = WorkspacePreferences::default();
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config("kanban"))]),
+            ..Default::default()
+        };
+        let merged = merge_unsaved(&session, &last, stored.clone(), &HashSet::new());
+        assert_eq!(merged.resource_configs["customers"].default_view, "kanban");
+
+        // The view selector's explicit choice does replace it.
+        let merged = merge_unsaved(
+            &session,
+            &last,
+            stored,
+            &HashSet::from([PendingField::View]),
+        );
+        assert_eq!(merged.resource_configs["customers"].default_view, "grid");
+    }
+
+    #[test]
+    fn a_rejected_unpin_replays_even_when_the_baseline_was_unpinned() {
+        // Tab A's baseline never had the pin; tab B pinned it; A's unpin
+        // was rejected. The value diff (session == last) would miss it —
+        // the marker carries the intent.
+        let pinned = |pins: &[&str]| ResourceUiConfig {
+            pinned_columns: pins.iter().map(|pin| pin.to_string()).collect(),
+            ..Default::default()
+        };
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), pinned(&[]))]),
+            ..Default::default()
+        };
+        let last = session.clone();
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), pinned(&["email"]))]),
+            ..Default::default()
+        };
+        let pending = HashSet::from([PendingField::Pin(
+            "customers".to_string(),
+            "email".to_string(),
+        )]);
+        let merged = merge_unsaved(&session, &last, stored, &pending);
+        assert!(merged.resource_configs["customers"]
+            .pinned_columns
+            .is_empty());
     }
 
     #[test]

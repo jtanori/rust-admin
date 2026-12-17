@@ -218,6 +218,10 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
                     let options = web_sys::MutationObserverInit::new();
                     let filter = js_sys::Array::new();
                     filter.push(&"class".into());
+                    // Token writes rewrite the inline palette without
+                    // touching the class (System on a light host, a preset
+                    // change): the style attribute carries those.
+                    filter.push(&"style".into());
                     options.set_attributes(true);
                     options.set_attribute_filter(&filter);
                     let _ = observer.observe_with_options(&root, &options);
@@ -296,6 +300,15 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
                 "Language updated for this session only (persistence is disabled).".to_string(),
             )));
             return;
+        }
+        // The displayed selection follows the *controller* under a
+        // preview-only locale: an unrelated save must not flip the
+        // dropdown back to the stored locale while the page still shows
+        // (and speaks) the preview one.
+        if preview_only_locale {
+            if let Some(controller) = i18n {
+                next.locale = controller.current_untracked().id().to_string();
+            }
         }
         let mut to_save = next.clone();
         let preserve_stored_locale = if preview_only_locale {
@@ -843,6 +856,7 @@ fn preferences_section(
                                     view! {
                                         <button
                                             type="button"
+                                            aria-pressed=is_current
                                             class=move || format!(
                                                 "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
                                                 if is_current() {
@@ -876,6 +890,7 @@ fn preferences_section(
                                     view! {
                                         <button
                                             type="button"
+                                            aria-pressed=is_current
                                             class=move || format!(
                                                 "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
                                                 if is_current() {

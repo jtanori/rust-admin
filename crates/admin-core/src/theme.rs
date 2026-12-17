@@ -313,13 +313,44 @@ impl Theme {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeExport {
     pub accent: String,
-    /// Signed and wide on the wire so out-of-range JSON (`-1`, `256`, even
-    /// `9223372036854775808`) reaches the clamp in [`ThemeExport::to_theme`]
-    /// instead of failing deserialisation.
+    /// Any integer token on the wire — even `2^127` and beyond — is
+    /// validated and clamped before narrowing, so it reaches
+    /// [`ThemeExport::to_theme`] instead of failing deserialisation;
+    /// fractional values stay rejected.
+    #[serde(deserialize_with = "clamp_imported_int")]
     pub radius_px: i128,
+    #[serde(deserialize_with = "clamp_imported_int")]
     pub font_scale_pct: i128,
     pub preset: String,
     pub mode: String,
+}
+
+/// Reads an imported integer token without narrowing first: numbers that
+/// fit `i128` are taken as-is, larger integral values saturate to the
+/// `i128` bounds (the clamp in [`ThemeExport::to_theme`] then applies the
+/// real limits), and fractional values are rejected.
+fn clamp_imported_int<'de, D>(deserializer: D) -> Result<i128, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Number(number) => {
+            if let Some(integer) = number.as_i128() {
+                Ok(integer)
+            } else if let Some(float) = number.as_f64() {
+                if float.fract() == 0.0 {
+                    Ok(if float > 0.0 { i128::MAX } else { i128::MIN })
+                } else {
+                    Err(D::Error::custom("expected an integer"))
+                }
+            } else {
+                Err(D::Error::custom("expected an integer"))
+            }
+        }
+        _ => Err(D::Error::custom("expected an integer")),
+    }
 }
 
 impl ThemeExport {
@@ -375,6 +406,19 @@ mod tests {
         let (theme, mode) = snapshot.to_theme().expect("out-of-range clamps");
         assert_eq!(theme.radius_px, 24);
         assert_eq!(mode, ThemeMode::Dark);
+
+        // Beyond i128 (2^127) still reaches the clamp instead of failing
+        // the typed parse.
+        let huge = r#"{
+            "accent": "indigo",
+            "radius_px": 170141183460469231731687303715884105728,
+            "font_scale_pct": 100,
+            "preset": "shadcn",
+            "mode": "light"
+        }"#;
+        let snapshot: ThemeExport = serde_json::from_str(huge).expect("huge integer clamps");
+        let (theme, _) = snapshot.to_theme().expect("out-of-range clamps");
+        assert_eq!(theme.radius_px, 24);
 
         // Non-integers stay rejected.
         let bad = r#"{"accent":"indigo","radius_px":1.5,"font_scale_pct":100,"preset":"shadcn","mode":"dark"}"#;

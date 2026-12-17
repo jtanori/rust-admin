@@ -126,8 +126,10 @@ custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,
 `tailwind.config.js`; `admin-ui::theme` resolves the color mode (including
 live `prefers-color-scheme` tracking for `system`), sets the `dark` class and
 writes the full token set — accent, radius, font scale and the mode's surface
-palette from the selected preset — onto the document root
-(`apply_theme` / `apply_preferences`). Status tokens (`--ra-danger`,
+palette from the selected preset — onto the document root. The public
+entry point is `apply_preferences`; it resolves the mode itself and is
+what hosts should call (`apply_theme` is crate-internal). Status tokens
+(`--ra-danger`,
 `--ra-positive` and their `-fg` companions) are **not** written at runtime:
 they are stylesheet-owned constants, so a host must ship them — copy the
 `:root` / `.dark` blocks from `examples/crm-demo/input.css` — even when
