@@ -7,14 +7,18 @@ pub fn revision_timeline<T: AdminResource>(
     revisions: Signal<Vec<RecordRevision<T>>>,
     on_revert: Callback<RecordRevision<T>>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     view! {
         <div class="flex flex-col gap-4 py-3">
             <div class="flex items-center justify-between border-b border-zinc-200 pb-2 dark:border-zinc-800">
                 <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                    "Revision History & Field Diffs"
+                    {move || i18n.t("revisions.title")}
                 </h4>
                 <span class="font-mono text-[11px] text-zinc-500">
-                    {move || format!("{} versions", revisions.with(Vec::len))}
+                    {move || {
+                        let count = i18n.format_count(revisions.with(Vec::len) as u64);
+                        i18n.tf("revisions.versions", &[("count", &count)])
+                    }}
                 </span>
             </div>
 
@@ -53,7 +57,10 @@ pub fn revision_timeline<T: AdminResource>(
                                                 class="cursor-pointer rounded bg-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-700 transition-colors hover:bg-indigo-600 hover:text-white dark:bg-zinc-800 dark:text-zinc-200"
                                                 on:click=move |_| on_revert.run(revision_for_revert.clone())
                                             >
-                                                "↺ Revert to v"{revision_id}
+                                                {move || {
+                                                    let version = revision_id.to_string();
+                                                    format!("↺ {}", i18n.tf("action.revert_to_version", &[("version", &version)]))
+                                                }}
                                             </button>
                                         </div>
 

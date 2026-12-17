@@ -2,7 +2,18 @@ use admin_core::{ResourceMeta, Role, UserIdentity};
 use leptos::prelude::*;
 
 use crate::badge::{Badge, BadgeVariant};
+use crate::i18n::{try_use_i18n, use_i18n, I18nController, LocalesMenuButton};
 use crate::theme::toggle_dark_mode;
+use crate::toast::ToastController;
+
+fn localized_builtin_nav(i18n: &I18nController, name: &str, fallback: &str) -> String {
+    match (name, fallback) {
+        ("dashboard", "Dashboard" | "dashboard") => i18n.t("nav.dashboard"),
+        ("setup", "Setup" | "setup") => i18n.t("nav.setup"),
+        ("settings", "Settings" | "settings") => i18n.t("nav.settings"),
+        _ => fallback.to_string(),
+    }
+}
 
 #[component]
 pub fn AppShell(
@@ -23,10 +34,22 @@ pub fn AppShell(
     /// `x-admin-role`, so a local switch would only be theatre.
     #[prop(into, optional)]
     allow_role_switch: Option<Signal<bool>>,
+    /// Whether the header renders [`LocalesMenuButton`] when an
+    /// [`I18nController`] is provided in context. Defaults to `true`.
+    #[prop(optional, default = true)]
+    show_locale_switcher: bool,
     children: Children,
 ) -> impl IntoView {
+    let provided_i18n = try_use_i18n();
+    let has_i18n = provided_i18n.is_some();
+    let i18n = provided_i18n.unwrap_or_else(use_i18n);
+    let toaster = use_context::<ToastController>();
     let version = version.unwrap_or_else(|| "v0.12".to_string());
     let allow_role_switch = allow_role_switch.unwrap_or_else(|| Signal::derive(|| true));
+    let resource_labels: Vec<(String, &'static str)> = resources
+        .iter()
+        .map(|resource| (resource.name.to_string(), resource.label))
+        .collect();
 
     view! {
         <div class="flex min-h-screen bg-zinc-50/60 font-sans text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-50">
@@ -51,7 +74,7 @@ pub fn AppShell(
                     >
                         <span class="flex items-center gap-2">
                             <span>"⌕"</span>
-                            <span>"Quick actions…"</span>
+                            <span>{move || i18n.t("shell.quick_actions")}</span>
                         </span>
                         <kbd class="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] dark:border-zinc-800 dark:bg-zinc-950">
                             "⌘K"
@@ -60,13 +83,15 @@ pub fn AppShell(
 
                     <nav class="space-y-1">
                         <div class="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                            "Resources"
+                            {move || i18n.t("nav.resources")}
                         </div>
                         {resources
                             .into_iter()
                             .map(|resource| {
                                 let name = resource.name.to_string();
+                                let name_for_label = name.clone();
                                 let name_for_click = name.clone();
+                                let fallback_label = resource.label;
                                 let is_active = move || active_resource.get() == name;
                                 view! {
                                     <button
@@ -82,7 +107,7 @@ pub fn AppShell(
                                         on:click=move |_| on_select_resource.run(name_for_click.clone())
                                     >
                                         <span class="text-base leading-none">{resource.icon}</span>
-                                        <span>{resource.label}</span>
+                                        <span>{move || localized_builtin_nav(&i18n, &name_for_label, fallback_label)}</span>
                                     </button>
                                 }
                             })
@@ -117,14 +142,14 @@ pub fn AppShell(
                                 toggle_dark_mode();
                             }
                         >
-                            "◐ Theme"
+                            {move || format!("◐ {}", i18n.t("shell.theme"))}
                         </button>
                         <button
                             type="button"
                             class="cursor-pointer text-rose-500 hover:underline"
                             on:click=move |_| on_logout.run(())
                         >
-                            "Sign out"
+                            {move || i18n.t("action.sign_out")}
                         </button>
                     </div>
                 </div>
@@ -133,17 +158,27 @@ pub fn AppShell(
             <div class="flex min-w-0 flex-1 flex-col">
                 <header class="flex h-14 items-center justify-between border-b border-zinc-200 bg-white/80 px-8 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-950/80">
                     <div class="flex items-center gap-2 text-sm">
-                        <span class="text-zinc-400">"Workspace"</span>
+                        <span class="text-zinc-400">{move || i18n.t("nav.workspace")}</span>
                         <span class="text-zinc-300 dark:text-zinc-700">"/"</span>
-                        <span class="font-semibold capitalize text-zinc-900 dark:text-zinc-100">
-                            {move || active_resource.get()}
+                        <span class="font-semibold text-zinc-900 dark:text-zinc-100">
+                            {move || {
+                                let active = active_resource.get();
+                                let fallback = resource_labels
+                                    .iter()
+                                    .find(|(name, _)| name == &active)
+                                    .map(|(_, label)| *label)
+                                    .unwrap_or(active.as_str());
+                                localized_builtin_nav(&i18n, &active, fallback)
+                            }}
                         </span>
                     </div>
 
-                    <div class="flex items-center gap-4">
+                    <div class="flex items-center gap-3">
                         {move || allow_role_switch.get().then(|| view! {
                             <div class="hidden items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900 md:flex">
-                                <span class="px-2 font-mono text-[10px] uppercase text-zinc-400">"Role:"</span>
+                                <span class="px-2 font-mono text-[10px] uppercase text-zinc-400">
+                                    {move || i18n.t("shell.role")}
+                                </span>
                                 {Role::ALL
                                     .into_iter()
                                     .map(|role| {
@@ -169,14 +204,28 @@ pub fn AppShell(
                             </div>
                         })}
 
+                        {(show_locale_switcher && has_i18n).then(|| {
+                            let on_storage_error = Callback::new(move |_| {
+                                if let Some(toaster) = toaster {
+                                    toaster.warning(
+                                        i18n.t_untracked("shell.language"),
+                                        "Language updated for this session, but browser storage is unavailable — it may not survive a reload. Select it again once storage is available.",
+                                    );
+                                }
+                            });
+                            view! {
+                                <LocalesMenuButton on_storage_error=on_storage_error />
+                            }
+                        })}
+
                         <button
                             type="button"
                             class="inline-flex cursor-pointer items-center gap-2 rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium transition-colors hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:bg-zinc-800"
                             on:click=move |_| on_open_audit.run(())
                         >
-                            <span>"◴ Audit Log"</span>
+                            <span>{move || format!("◴ {}", i18n.t("shell.audit_log"))}</span>
                             <span class="rounded-full bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-white dark:bg-zinc-100 dark:text-zinc-900">
-                                {move || audit_count.get()}
+                                {move || i18n.format_count(audit_count.get() as u64)}
                             </span>
                         </button>
                     </div>
@@ -185,5 +234,41 @@ pub fn AppShell(
                 <main class="flex-1 overflow-y-auto">{children()}</main>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use admin_core::Locale;
+
+    use super::*;
+
+    #[test]
+    fn localized_builtin_nav_only_translates_canonical_defaults() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let i18n = I18nController::with_locale(Locale::DeDe).without_persistence();
+            assert_eq!(
+                localized_builtin_nav(&i18n, "dashboard", "Dashboard"),
+                i18n.t_untracked("nav.dashboard")
+            );
+            assert_eq!(
+                localized_builtin_nav(&i18n, "setup", "setup"),
+                i18n.t_untracked("nav.setup")
+            );
+            assert_eq!(
+                localized_builtin_nav(&i18n, "settings", "Settings"),
+                i18n.t_untracked("nav.settings")
+            );
+            // Caller-supplied labels must be preserved verbatim.
+            assert_eq!(
+                localized_builtin_nav(&i18n, "dashboard", "Overview"),
+                "Overview"
+            );
+            assert_eq!(
+                localized_builtin_nav(&i18n, "contacts", "Contacts"),
+                "Contacts"
+            );
+        });
     }
 }

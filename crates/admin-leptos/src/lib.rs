@@ -10,6 +10,7 @@ pub mod unsaved_guard;
 pub mod use_list;
 
 pub use admin_macros::AdminResource;
+pub use admin_ui::i18n::{provide_i18n, try_use_i18n, use_i18n, I18nController, I18nProvider};
 pub use auth_context::*;
 pub use calendar_view::*;
 pub use keyboard::*;

@@ -12,9 +12,10 @@ use admin_leptos::{
 use admin_query::QueryClient;
 use admin_rest::{ResilientDataProvider, RestDataProvider};
 use admin_ui::{
-    apply_preferences, load_preferences, settings_panel, setup_wizard, toggle_dark_mode,
-    AdminClient, AppShell, AuditDrawer, CommandItem, CommandPalette, LoginScreen, NotFoundState,
-    OfflineBanner, SessionAuthScreen, SessionUser, ToastController, Toaster,
+    apply_preferences, load_preferences, provide_i18n, settings_panel, setup_wizard,
+    toggle_dark_mode, AdminClient, AppShell, AuditDrawer, CommandItem, CommandPalette,
+    I18nController, LoginScreen, NotFoundState, OfflineBanner, SessionAuthScreen, SessionUser,
+    ToastController, Toaster,
 };
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
@@ -397,6 +398,7 @@ pub fn App() -> impl IntoView {
     });
 
     // ---- Contexts ---------------------------------------------------------
+    let i18n = provide_i18n(I18nController::from_preferences());
     provide_context(provider);
     provide_context(auth);
     provide_context(audit);
@@ -742,7 +744,7 @@ pub fn App() -> impl IntoView {
             if mode == AuthBoot::Loading {
                 return view! {
                     <div class="flex min-h-screen items-center justify-center bg-surface text-xs text-subtle">
-                        "Checking the server's auth mode…"
+                        {move || i18n.t("state.checking_auth")}
                     </div>
                 }
                 .into_any();
@@ -837,15 +839,21 @@ pub fn App() -> impl IntoView {
                             </span>
                             <span>
                                 "SWR HITS: "
-                                <strong class="text-emerald-400">{move || hits.get()}</strong>
+                                <strong class="text-emerald-400">
+                                    {move || i18n.format_count(hits.get())}
+                                </strong>
                             </span>
                             <span>
                                 "FETCHES: "
-                                <strong class="text-sky-400">{move || misses.get()}</strong>
+                                <strong class="text-sky-400">
+                                    {move || i18n.format_count(misses.get())}
+                                </strong>
                             </span>
                             <span>
                                 "ROLLBACKS: "
-                                <strong class="text-rose-400">{move || rollbacks.get()}</strong>
+                                <strong class="text-rose-400">
+                                    {move || i18n.format_count(rollbacks.get())}
+                                </strong>
                             </span>
                             <span>
                                 "REALTIME: "
@@ -864,7 +872,13 @@ pub fn App() -> impl IntoView {
                                 disabled=move || reconnecting.get()
                                 on:click=move |_| retry_backend.run(())
                             >
-                                {move || if reconnecting.get() { "Reconnecting…" } else { "Reconnect" }}
+                                {move || {
+                                    if reconnecting.get() {
+                                        i18n.t("action.reconnecting")
+                                    } else {
+                                        i18n.t("action.reconnect")
+                                    }
+                                }}
                             </button>
                             <label class="flex cursor-pointer select-none items-center gap-2">
                                 <input
@@ -947,7 +961,7 @@ pub fn App() -> impl IntoView {
 
                 <UnsavedChangesDialog
                     guard=unsaved_guard
-                    confirm_label="Leave without saving"
+                    confirm_label=move || i18n.t("action.leave_without_saving")
                 />
 
                 <Toaster />

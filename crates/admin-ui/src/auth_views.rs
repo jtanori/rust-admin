@@ -85,24 +85,28 @@ pub fn AuditDrawer(
     #[prop(into)] events: Signal<Vec<AuditEvent>>,
     on_clear: Callback<()>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     view! {
         <Sheet
             is_open=is_open
             on_close=on_close
-            title="Security & Activity Audit Log"
+            title=move || i18n.t("audit.title")
             description="Real-time ledger of workspace mutations and RBAC checks.".to_string()
         >
             <div class="space-y-4">
                 <div class="flex items-center justify-between">
                     <span class="font-mono text-xs text-zinc-500">
-                        {move || format!("{} recorded events", events.with(Vec::len))}
+                        {move || {
+                            let count = i18n.format_count(events.with(Vec::len) as u64);
+                            i18n.tf("audit.recorded_events", &[("count", &count)])
+                        }}
                     </span>
                     <Button
                         variant=ButtonVariant::Ghost
                         size=ButtonSize::Sm
                         on_click=Callback::new(move |_| on_clear.run(()))
                     >
-                        "Clear Log"
+                        {move || i18n.t("action.clear_log")}
                     </Button>
                 </div>
 

@@ -111,6 +111,7 @@ impl ViewMode {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn label(self) -> &'static str {
         match self {
             ViewMode::Grid => "Grid",
@@ -3123,6 +3124,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         BodyState::Content(view_mode.get())
     });
 
+    let i18n = admin_ui::use_i18n();
+
     view! {
         <div class="mx-auto max-w-7xl space-y-4 p-8">
             <TopLoadingBar active=bool_signal(move || loading.get() || is_revalidating.get()) />
@@ -3137,18 +3140,20 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             if loading.get() {
                                 view! {
                                     <span class="animate-pulse rounded-full border border-indigo-500/20 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] text-indigo-500 dark:text-indigo-300">
-                                        "↻ Loading…"
+                                        {format!("↻ {}", i18n.t("resource.loading_badge"))}
                                     </span>
                                 }.into_any()
                             } else if is_revalidating.get() {
                                 view! {
                                     <span class="animate-pulse rounded-full border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-500">
-                                        "↻ SWR revalidating"
+                                        {format!("↻ {}", i18n.t("resource.revalidating_badge"))}
                                     </span>
                                 }.into_any()
                             } else if !auth.role.get().can_edit() {
                                 view! {
-                                    <Badge variant=BadgeVariant::Neutral>"🔒 Read-only role"</Badge>
+                                    <Badge variant=BadgeVariant::Neutral>
+                                        {move || format!("🔒 {}", i18n.t("resource.readonly_badge"))}
+                                    </Badge>
                                 }.into_any()
                             } else {
                                 view! { <span class="hidden" /> }.into_any()
@@ -3191,31 +3196,43 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                         )
                                         on:click=move |_| view_mode.set(mode)
                                     >
-                                        {mode.label()}
+                                        {move || {
+                                            let key = match mode {
+                                                ViewMode::Grid => "view.grid",
+                                                ViewMode::Kanban => "view.kanban",
+                                                ViewMode::Tree => "view.tree",
+                                                ViewMode::Calendar => "view.calendar",
+                                            };
+                                            i18n.t(key)
+                                        }}
                                     </button>
                                 }
                             })
                             .collect_view()}
                     </div>
 
-                    <Button
-                        variant=ButtonVariant::Outline
-                        size=ButtonSize::Sm
-                        title="Refetch from the provider".to_string()
-                        on_click=Callback::new(move |_| {
-                            refetch.dispatch(());
-                        })
-                    >
-                        "↻"
-                    </Button>
+                    <span class="inline-flex" title=move || i18n.t("action.refetch")>
+                        <Button
+                            variant=ButtonVariant::Outline
+                            size=ButtonSize::Sm
+                            on_click=Callback::new(move |_| {
+                                refetch.dispatch(());
+                            })
+                        >
+                            <span aria-hidden="true">"↻"</span>
+                            <span class="sr-only">{move || i18n.t("action.refetch")}</span>
+                        </Button>
+                    </span>
 
                     <details class="relative">
                         <summary class="list-none cursor-pointer rounded-md border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100">
-                            "⚙ View"
+                            {move || format!("⚙ {}", i18n.t("resource.view_menu"))}
                         </summary>
                         <div class="absolute right-0 z-40 mt-1 w-80 space-y-3 rounded-lg border border-zinc-200 bg-white p-3 text-xs shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
                             <div>
-                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Row density"</p>
+                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">
+                                    {move || i18n.t("resource.row_density")}
+                                </p>
                                 <div class="flex gap-1">
                                     {GridDensity::ALL
                                         .into_iter()
@@ -3233,7 +3250,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                     )
                                                     on:click=move |_| density.set(option)
                                                 >
-                                                    {option.label()}
+                                                    {move || admin_ui::density_label(&i18n, option)}
                                                 </button>
                                             }
                                         })
@@ -3242,7 +3259,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             </div>
 
                             <div>
-                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Columns"</p>
+                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">
+                                    {move || i18n.t("resource.columns")}
+                                </p>
                                 <div class="max-h-48 space-y-1 overflow-y-auto">
                                     {T::columns()
                                         .into_iter()
@@ -3281,7 +3300,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                     <button
                                                         type="button"
                                                         class="rounded px-1 text-xs hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-700"
-                                                        title="Move left"
+                                                        title=move || i18n.t("resource.move_left")
                                                         disabled=move || {
                                                             column_layout.with(|layout| {
                                                                 layout.pinned.contains(&key_for_left_disabled)
@@ -3296,7 +3315,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                     <button
                                                         type="button"
                                                         class="rounded px-1 text-xs hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-700"
-                                                        title="Move right"
+                                                        title=move || i18n.t("resource.move_right")
                                                         disabled=move || {
                                                             column_layout.with(|layout| {
                                                                 layout.pinned.contains(&key_for_right_disabled)
@@ -3325,9 +3344,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                             if column_layout.with(|layout| {
                                                                 layout.pinned.contains(&key_for_pin_title)
                                                             }) {
-                                                                "Unpin from left"
+                                                                i18n.t("resource.unpin_left")
                                                             } else {
-                                                                "Pin to left"
+                                                                i18n.t("resource.pin_left")
                                                             }
                                                         }
                                                         on:click=move |_| toggle_pin(key_for_pin_click.clone())
@@ -3342,7 +3361,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             </div>
 
                             <div>
-                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">"Footer totals"</p>
+                                <p class="mb-1 font-semibold uppercase tracking-wide text-zinc-400">
+                                    {move || i18n.t("resource.footer_totals")}
+                                </p>
                                 <div class="max-h-40 space-y-1 overflow-y-auto">
                                     {T::columns()
                                         .into_iter()
@@ -3379,7 +3400,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                         {AggregationKind::ALL
                                                             .into_iter()
                                                             .map(|kind| view! {
-                                                                <option value=format!("{kind:?}")>{kind.label()}</option>
+                                                                <option value=format!("{kind:?}")>
+                                                                    {move || admin_ui::aggregation_label(&i18n, kind)}
+                                                                </option>
                                                             })
                                                             .collect_view()}
                                                     </select>
@@ -3409,16 +3432,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     return None;
                 }
                 list_error.get().map(|message| {
-                    let title = match error_kind.get().unwrap_or(ListErrorKind::Other) {
-                        ListErrorKind::Unauthorized => "Authentication required",
-                        ListErrorKind::AccessDenied => "Access denied",
-                        ListErrorKind::NotFound => "Resource not found",
-                        ListErrorKind::Network => "Network error",
-                        ListErrorKind::Other => "Could not refresh records",
+                    let kind = error_kind.get().unwrap_or(ListErrorKind::Other);
+                    let title_key = match kind {
+                        ListErrorKind::Unauthorized => "state.unauthorized_title",
+                        ListErrorKind::AccessDenied => "state.forbidden_short",
+                        ListErrorKind::NotFound => "state.not_found_resource",
+                        ListErrorKind::Network => "state.error_network",
+                        ListErrorKind::Other => "state.error_refresh_title",
                     };
                     view! {
                         <ErrorRetryState
-                            title=title
+                            title=move || i18n.t(title_key)
                             error_message=Signal::derive(move || message.clone())
                             on_retry=on_retry_list
                             compact=true
@@ -3431,13 +3455,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 <span>
                     {move || {
                         if loading.get() {
-                            "Loading rows…".to_string()
+                            i18n.t("resource.loading_rows")
                         } else {
+                            let shown = i18n.format_count(filtered_count.get() as u64);
+                            let all = i18n.format_count(total.get());
+                            let selected = i18n.format_count(selection.count() as u64);
                             format!(
-                                "{} of {} rows • {} selected",
-                                filtered_count.get(),
-                                total.get(),
-                                selection.count(),
+                                "{shown} / {all} • {}",
+                                i18n.tf("resource.bulk_selected", &[("count", &selected)]),
                             )
                         }
                     }}
@@ -3451,11 +3476,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         })
                         on_click=Callback::new(move |_| {
                             if let Some(label) = run_undo(false) {
-                                toaster.info("Undo", label);
+                                toaster.info(i18n.t_untracked("action.undo"), label);
                             }
                         })
                     >
-                        "↶ Undo"
+                        {move || format!("↶ {}", i18n.t("action.undo"))}
                     </Button>
                     <Button
                         variant=ButtonVariant::Outline
@@ -3465,34 +3490,39 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         })
                         on_click=Callback::new(move |_| {
                             if let Some(label) = run_undo(true) {
-                                toaster.info("Redo", label);
+                                toaster.info(i18n.t_untracked("action.redo"), label);
                             }
                         })
                     >
-                        "↷ Redo"
+                        {move || format!("↷ {}", i18n.t("action.redo"))}
                     </Button>
                     {T::supports_soft_delete().then(|| {
                         view! {
                             <Show when=move || can_delete.get()>
-                                <Button
-                                    variant=ButtonVariant::Outline
-                                    size=ButtonSize::Sm
-                                    title="Open soft-deleted recycle bin".to_string()
-                                    on_click=Callback::new(move |_| {
-                                        trash_open.set(true);
-                                        fetch_trash.run(());
-                                    })
-                                >
-                                    {move || {
-                                        let loaded = trash_generation.with(Option::is_some);
-                                        let count = trash_total.get();
-                                        if loaded && count > 0 {
-                                            format!("🗑 Recycle Bin ({count})")
-                                        } else {
-                                            "🗑 Recycle Bin".to_string()
-                                        }
-                                    }}
-                                </Button>
+                                <span class="inline-flex" title=move || i18n.t("trash.open_title")>
+                                    <Button
+                                        variant=ButtonVariant::Outline
+                                        size=ButtonSize::Sm
+                                        on_click=Callback::new(move |_| {
+                                            trash_open.set(true);
+                                            fetch_trash.run(());
+                                        })
+                                    >
+                                        {move || {
+                                            let loaded = trash_generation.with(Option::is_some);
+                                            let count = trash_total.get();
+                                            if loaded && count > 0 {
+                                                let count_str = i18n.format_count(count);
+                                                format!(
+                                                    "🗑 {}",
+                                                    i18n.tf("trash.button_count", &[("count", &count_str)])
+                                                )
+                                            } else {
+                                                format!("🗑 {}", i18n.t("trash.button"))
+                                            }
+                                        }}
+                                    </Button>
+                                </span>
                             </Show>
                         }
                     })}
@@ -3501,7 +3531,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         size=ButtonSize::Sm
                         on_click=Callback::new(move |_| on_export.run(ExportFormat::CsvExcel))
                     >
-                        "⬇ Export all"
+                        {move || format!("⬇ {}", i18n.t("action.export_all"))}
                     </Button>
                     <Button
                         variant=ButtonVariant::Outline
@@ -3509,7 +3539,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         title="Bulk import from CSV".to_string()
                         on_click=open_import
                     >
-                        "⬆ Import"
+                        {move || format!("⬆ {}", i18n.t("action.import"))}
                     </Button>
                 </div>
             </div>
@@ -3661,10 +3691,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         Some("Reload required")
                     }
                 })
-                delete_label=if T::supports_soft_delete() {
-                    "🗑 Move to Bin"
-                } else {
-                    "🗑 Delete Selected"
+                delete_label=move || {
+                    if T::supports_soft_delete() {
+                        format!("🗑 {}", i18n.t("action.move_to_bin"))
+                    } else {
+                        format!("🗑 {}", i18n.t("action.delete_selected"))
+                    }
                 }
                 on_select_all_filtered=on_select_all
                 on_clear_selection=on_clear_selection
@@ -3683,7 +3715,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             <Sheet
                 is_open=drawer_is_open
                 on_close=close_drawer
-                title=format!("Edit {}", T::RESOURCE_LABEL)
+                title=move || i18n.tf("resource.edit_title", &[("resource", T::RESOURCE_LABEL)])
                 description="Every mutation is validated, audited and optimistically applied."
             >
                 {move || editing.get().map(|(session_id, open_gen, record)| {
@@ -4319,10 +4351,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     />
                                 </div>
                                 <div class="flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
-                                    {["Fields", "History"]
+                                    {["resource.tab_fields", "resource.tab_history"]
                                         .into_iter()
                                         .enumerate()
-                                        .map(|(index, label)| {
+                                        .map(|(index, key)| {
                                             let is_current = move || drawer_tab.get() == index;
                                             view! {
                                                 <button
@@ -4337,7 +4369,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                     )
                                                     on:click=move |_| drawer_tab.set(index)
                                                 >
-                                                    {label}
+                                                    {move || i18n.t(key)}
                                                 </button>
                                             }
                                         })
@@ -4534,7 +4566,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                                         }));
                                                                     })
                                                                 >
-                                                                    "🗑 Move to Bin"
+                                                                    {move || format!("🗑 {}", i18n.t("action.move_to_bin"))}
                                                                 </Button>
                                                             </Show>
                                                         }
@@ -4546,7 +4578,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                         size=ButtonSize::Sm
                                                         on_click=close_drawer
                                                     >
-                                                        "Cancel"
+                                                        {move || i18n.t("action.cancel")}
                                                     </Button>
                                                     <Button
                                                         variant=ButtonVariant::Primary
@@ -4558,9 +4590,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                                     >
                                                         {move || {
                                                             if is_submitting.get() || auto_saving.get() {
-                                                                "Saving…"
+                                                                i18n.t("action.saving")
                                                             } else {
-                                                                "Save changes"
+                                                                i18n.t("action.save_changes")
                                                             }
                                                         }}
                                                     </Button>
@@ -4634,10 +4666,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
             <ConfirmDialog
                 is_open=Signal::derive(move || pending_delete.with(Option::is_some))
-                title=if T::supports_soft_delete() {
-                    format!("Move {} to recycle bin?", T::RESOURCE_LABEL.to_ascii_lowercase())
-                } else {
-                    format!("Delete selected {}?", T::RESOURCE_LABEL.to_ascii_lowercase())
+                title=move || {
+                    let resource = T::RESOURCE_LABEL.to_ascii_lowercase();
+                    if T::supports_soft_delete() {
+                        i18n.tf("trash.confirm_move_title", &[("resource", &resource)])
+                    } else {
+                        i18n.tf("trash.confirm_delete_title", &[("resource", &resource)])
+                    }
                 }
                 description=Signal::derive(move || {
                     let count = pending_delete
@@ -4654,12 +4689,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         )
                     }
                 })
-                confirm_label=if T::supports_soft_delete() {
-                    "Move to Bin"
-                } else {
-                    "Delete"
+                confirm_label=move || {
+                    if T::supports_soft_delete() {
+                        i18n.t("action.move_to_bin")
+                    } else {
+                        i18n.t("action.delete")
+                    }
                 }
-                cancel_label="Cancel"
+                cancel_label=move || i18n.t("action.cancel")
                 destructive=true
                 on_cancel=on_cancel_bulk_delete
                 on_confirm=on_confirm_bulk_delete
@@ -4669,7 +4706,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 view! {
                     <ConfirmDialog
                         is_open=Signal::derive(move || pending_purge.with(Option::is_some))
-                        title="Permanently delete from recycle bin?"
+                        title=move || i18n.t("trash.confirm_purge_title")
                         description=Signal::derive(move || {
                             pending_purge.with(|entry| match entry {
                                 Some(PendingPurge::Single { id, .. }) => format!(
@@ -4692,8 +4729,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 None => String::new(),
                             })
                         })
-                        confirm_label="Permanently delete"
-                        cancel_label="Cancel"
+                        confirm_label=move || i18n.t("action.permanently_delete")
+                        cancel_label=move || i18n.t("action.cancel")
                         destructive=true
                         on_cancel=on_cancel_purge
                         on_confirm=on_confirm_purge

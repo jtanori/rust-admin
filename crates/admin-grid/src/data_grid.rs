@@ -342,24 +342,33 @@ pub fn virtual_data_grid<T: AdminResource>(
         }
     };
 
+    let i18n = admin_ui::use_i18n();
     view! {
         <div class="relative overflow-hidden rounded-md border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-950">
             <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-900 px-4 py-2 font-mono text-xs text-zinc-100">
                 <div class="flex items-center gap-6">
                     <span>
-                        "TOTAL ROWS: "
-                        <strong class="text-emerald-400">{move || data.with(Vec::len)}</strong>
+                        {move || format!("{} ", i18n.t("grid.total_rows"))}
+                        <strong class="text-emerald-400">
+                            {move || i18n.format_count(data.with(Vec::len) as u64)}
+                        </strong>
                     </span>
                     <span>
-                        "DOM ROWS: "
-                        <strong class="text-amber-400">{move || metrics.get().visible_count}</strong>
+                        {move || format!("{} ", i18n.t("grid.dom_rows"))}
+                        <strong class="text-amber-400">
+                            {move || i18n.format_count(metrics.get().visible_count as u64)}
+                        </strong>
                     </span>
                     <span>
-                        "WINDOW: "
+                        {move || format!("{} ", i18n.t("grid.window"))}
                         <span class="text-zinc-400">
                             {move || {
                                 let metrics = metrics.get();
-                                format!("{}..{}", metrics.start_index, metrics.end_index)
+                                format!(
+                                    "{}..{}",
+                                    i18n.format_count(metrics.start_index as u64),
+                                    i18n.format_count(metrics.end_index as u64)
+                                )
                             }}
                         </span>
                     </span>
@@ -370,19 +379,23 @@ pub fn virtual_data_grid<T: AdminResource>(
                         if count > 0 {
                             view! {
                                 <span class="flex items-center gap-3">
-                                    <span class="font-semibold text-sky-400">{count} " selected"</span>
+                                    <span class="font-semibold text-sky-400">
+                                        {i18n.format_count(count as u64)} " " {i18n.t("grid.selected_suffix")}
+                                    </span>
                                     <button
                                         type="button"
                                         class="cursor-pointer text-xs text-zinc-400 underline hover:text-white"
                                         on:click=move |_| selection.clear()
                                     >
-                                        "Clear"
+                                        {i18n.t("action.clear")}
                                     </button>
                                 </span>
                             }.into_any()
                         } else if loading.get() {
                             view! {
-                                <span class="animate-pulse text-sky-400">"Loading records…"</span>
+                                <span class="animate-pulse text-sky-400">
+                                    {i18n.t("grid.loading_records")}
+                                </span>
                             }.into_any()
                         } else {
                             view! {
@@ -521,7 +534,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                             </div>
                                             <span
                                                 class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize touch-none hover:bg-indigo-500/70"
-                                                title="Drag to resize"
+                                                title=move || i18n.t("grid.resize_hint")
                                                 on:click=move |event: web_sys::MouseEvent| {
                                                     event.stop_propagation()
                                                 }
@@ -589,7 +602,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                     }
                                 })
                                 .collect_view()}
-                            <th class="w-28 p-3 text-right">"Actions"</th>
+                            <th class="w-28 p-3 text-right">{move || i18n.t("grid.actions")}</th>
                         </tr>
                     </thead>
 
@@ -623,11 +636,11 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                     view! {
                                                         <span class="inline-flex animate-pulse items-center gap-2 text-indigo-500 dark:text-indigo-400">
                                                             <span class="inline-block h-2 w-2 rounded-full bg-indigo-500"></span>
-                                                            "Loading records from the data provider…"
+                                                            {i18n.t("grid.loading_records")}
                                                         </span>
                                                     }.into_any()
                                                 } else {
-                                                    view! { <span>"No matching records found."</span> }.into_any()
+                                                    view! { <span>{i18n.t("grid.empty_matching")}</span> }.into_any()
                                                 }}
                                             </td>
                                         </tr>
@@ -836,7 +849,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                         class="!h-7 !px-2 !text-xs".to_string()
                                                         on_click=Callback::new(move |_| on_edit_row.run(row_for_edit.clone()))
                                                     >
-                                                        "Quick Edit"
+                                                        {move || i18n.t("action.quick_edit")}
                                                     </Button>
                                                 </td>
                                             </tr>
@@ -977,13 +990,18 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                 match aggregate(kind, &values) {
                                                     Some(value) => view! {
                                                         <span class="flex flex-col leading-tight">
-                                                            <span class="text-[10px] uppercase tracking-wide text-zinc-400">{kind.label()}</span>
+                                                            <span class="text-[10px] uppercase tracking-wide text-zinc-400">
+                                                                {admin_ui::aggregation_label(&i18n, kind)}
+                                                            </span>
                                                             <span class="font-mono text-zinc-900 dark:text-zinc-100">{value.display()}</span>
                                                         </span>
                                                     }.into_any(),
                                                     None => view! {
-                                                        <span class="text-[10px] text-zinc-400" title="No values to aggregate">
-                                                            {kind.label()} " —"
+                                                        <span
+                                                            class="text-[10px] text-zinc-400"
+                                                            title=i18n.t("grid.no_aggregate_values")
+                                                        >
+                                                            {admin_ui::aggregation_label(&i18n, kind)} " —"
                                                         </span>
                                                     }.into_any(),
                                                 }
@@ -993,7 +1011,7 @@ pub fn virtual_data_grid<T: AdminResource>(
                                 })
                                 .collect_view()}
                             <td class="px-3 py-2 text-right text-[10px] uppercase tracking-wide text-zinc-400">
-                                "aggregates"
+                                {move || i18n.t("grid.aggregates")}
                             </td>
                         </tr>
                     </tfoot>

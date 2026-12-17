@@ -22,6 +22,7 @@ pub fn WizardForm(
     on_submit_final: Callback<()>,
     children: ChildrenFn,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let total_steps = steps.len().max(1);
 
     view! {
@@ -86,7 +87,7 @@ pub fn WizardForm(
                     class="cursor-pointer rounded-md bg-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-300 disabled:opacity-30 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
                     on:click=move |_| active_step.update(|step| *step = step.saturating_sub(1))
                 >
-                    "← Previous Step"
+                    {move || format!("← {}", i18n.t("action.previous_step"))}
                 </button>
 
                 {move || {
@@ -98,7 +99,7 @@ pub fn WizardForm(
                                 class="cursor-pointer rounded-md bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
                                 on:click=move |_| active_step.update(|step| *step = (*step + 1).min(total_steps - 1))
                             >
-                                "Continue →"
+                                {move || format!("{} →", i18n.t("action.continue"))}
                             </button>
                         }.into_any()
                     } else {
@@ -109,7 +110,7 @@ pub fn WizardForm(
                                 class="cursor-pointer rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
                                 on:click=move |_| on_submit_final.run(())
                             >
-                                "✓ Complete & Save"
+                                {move || format!("✓ {}", i18n.t("action.complete_save"))}
                             </button>
                         }.into_any()
                     }

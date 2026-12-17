@@ -54,6 +54,7 @@ pub fn VisualFilterBuilder(
         set_open.set(false);
     };
 
+    let i18n = crate::i18n::use_i18n();
     view! {
         <div class="flex flex-wrap items-center gap-1.5">
             <div
@@ -72,7 +73,7 @@ pub fn VisualFilterBuilder(
                     class="cursor-pointer rounded-md border border-zinc-200 px-2 py-1 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-100"
                     on:click=move |_| set_open.update(|open| *open = !*open)
                 >
-                    "+ Filter"
+                    {move || i18n.t("filter.add")}
                 </button>
 
                 <div
@@ -85,7 +86,7 @@ pub fn VisualFilterBuilder(
                     }
                 >
                     <select
-                        aria-label="Filter field"
+                        aria-label=move || i18n.t("filter.field_aria")
                         class="w-full rounded border border-zinc-200 bg-white px-1.5 py-1 dark:border-zinc-700 dark:bg-zinc-900"
                         prop:value=move || field.get()
                         on:change=move |event| field.set(event_target_value(&event))
@@ -134,9 +135,9 @@ pub fn VisualFilterBuilder(
 
                     <input
                         type="text"
-                        aria-label="Filter value"
+                        aria-label=move || i18n.t("filter.value_aria")
                         class="w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-900"
-                        placeholder="Value"
+                        placeholder=move || i18n.t("filter.value_placeholder")
                         prop:value=move || value.get()
                         on:input=move |event| value.set(event_target_value(&event))
                         on:keydown=move |event| {
@@ -152,7 +153,7 @@ pub fn VisualFilterBuilder(
                             size=ButtonSize::Sm
                             on_click=Callback::new(move |_| set_open.set(false))
                         >
-                            "Cancel"
+                            {move || i18n.t("action.cancel")}
                         </Button>
                         <Button
                             variant=ButtonVariant::Primary
@@ -160,7 +161,7 @@ pub fn VisualFilterBuilder(
                             disabled=Signal::derive(move || value.get().trim().is_empty())
                             on_click=Callback::new(move |_| add())
                         >
-                            "Add"
+                            {move || i18n.t("action.add")}
                         </Button>
                     </div>
                 </div>
@@ -186,7 +187,7 @@ pub fn VisualFilterBuilder(
                                 <button
                                     type="button"
                                     class="cursor-pointer text-indigo-500 hover:text-rose-500"
-                                    title="Remove this filter"
+                                    title=move || i18n.t("filter.remove")
                                     aria-label=remove_label
                                     on:click=move |_| {
                                         query.update(|current| *current = remove_predicate_at(current, index));

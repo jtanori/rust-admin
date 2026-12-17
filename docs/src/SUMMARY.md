@@ -13,6 +13,7 @@
 - [The `DataProvider` contract](core-concepts/data-provider.md)
 - [Forms & validation](core-concepts/forms-and-validation.md)
 - [SWR cache & optimistic UI](core-concepts/swr-and-optimistic-ui.md)
+- [Internationalization (i18n)](core-concepts/internationalization.md)
 
 # Views & components
 
