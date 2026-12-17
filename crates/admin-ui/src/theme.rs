@@ -95,7 +95,11 @@ pub fn toggle_dark_mode() -> bool {
     let _ = class_list.toggle(DARK_CLASS);
     let enabled = class_list.contains(DARK_CLASS);
 
-    let mut preferences = crate::preferences::with_applied_theme(crate::preferences::commit_base());
+    // Persisted edits build from `commit_base()` alone: overlaying the
+    // applied record would republish this tab's older theme over a newer
+    // one another tab just saved. The applied record stays display-only
+    // (watcher, export, set_dark_mode).
+    let mut preferences = crate::preferences::commit_base();
     preferences.dark_mode = enabled;
     preferences.theme_mode = if enabled { "dark" } else { "light" }.to_string();
     let theme = preferences.theme();

@@ -27,14 +27,36 @@ fn local_storage() -> Option<web_sys::Storage> {
     }
 }
 
-/// The stored record, but only when storage actually holds a parseable one —
-/// `None` for no storage, an unreadable key, or corrupt JSON. Callers that
-/// commit changes fall back to the session copy instead of resetting to
-/// defaults.
-fn read_stored() -> Option<WorkspacePreferences> {
-    let storage = local_storage()?;
-    let raw = storage.get_item(PREFERENCES_KEY).ok()??;
-    serde_json::from_str(&raw).ok()
+/// What a storage read actually saw: a record, a key that is genuinely
+/// absent (first run, cleared, or corrupt payload), or storage that could
+/// not be read at all (blocked/private mode). Only the last case falls
+/// back to the session — a cleared key must not resurrect a live tab's
+/// working copy.
+enum StoredState {
+    Record(WorkspacePreferences),
+    Absent,
+    Unavailable,
+}
+
+/// Classification of a raw `localStorage` read, kept separate so the
+/// absent-key path is testable without a browser.
+fn classify_stored(json: Option<String>) -> StoredState {
+    match json {
+        None => StoredState::Absent,
+        Some(json) => serde_json::from_str(&json)
+            .map(StoredState::Record)
+            .unwrap_or(StoredState::Absent),
+    }
+}
+
+fn read_stored() -> StoredState {
+    let Some(storage) = local_storage() else {
+        return StoredState::Unavailable;
+    };
+    match storage.get_item(PREFERENCES_KEY) {
+        Ok(json) => classify_stored(json),
+        Err(_) => StoredState::Unavailable,
+    }
 }
 
 /// What the running session holds and what storage last agreed to: the
@@ -58,7 +80,10 @@ fn session() -> &'static RwLock<SessionState> {
     SESSION.get_or_init(|| {
         // Deliberately not `load_preferences()`: that falls back to
         // `current_preferences` and would recurse through this initializer.
-        let stored = read_stored().unwrap_or_default();
+        let stored = match read_stored() {
+            StoredState::Record(record) => record,
+            StoredState::Absent | StoredState::Unavailable => WorkspacePreferences::default(),
+        };
         RwLock::new(SessionState {
             current: stored.clone(),
             last_persisted: stored,
@@ -180,7 +205,24 @@ fn merge_resource_configs(
             Some(stored_config) => {
                 *stored_config = merge_resource_config(session_config, last_config, stored_config);
             }
+            None if last_persisted.contains_key(resource) => {
+                // Storage had this entry and no longer does (a Reset in
+                // another tab landed after our failed save): rebuild it
+                // from defaults and overlay only the fields that edit
+                // actually owns — the failed operation's untouched widths
+                // and pins must not be replayed over the reset.
+                let base = ResourceUiConfig {
+                    resource_name: session_config.resource_name.clone(),
+                    ..ResourceUiConfig::default()
+                };
+                merged.insert(
+                    resource.clone(),
+                    merge_resource_config(session_config, last_config, &base),
+                );
+            }
             None => {
+                // A genuinely new local entry (never in storage): keep it
+                // whole.
                 merged.insert(resource.clone(), session_config.clone());
             }
         }
@@ -236,8 +278,14 @@ pub fn commit_base() -> WorkspacePreferences {
     let mut state = session()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(stored) = read_stored() else {
-        return state.current.clone();
+    let stored = match read_stored() {
+        // Unreadable storage: build on the session copy (round-2 finding)
+        // rather than resetting to defaults.
+        StoredState::Unavailable => return state.current.clone(),
+        // Key cleared or never written: the fresh record is defaults, so a
+        // live tab's save cannot replay unrelated preferences over a clear.
+        StoredState::Absent => WorkspacePreferences::default(),
+        StoredState::Record(record) => record,
     };
     let merged = merge_unsaved(&state.current, &state.last_persisted, stored.clone());
     // Rebase the baseline onto what storage actually holds for every field
@@ -344,11 +392,18 @@ fn rebase_resource_config(
     rebased
 }
 
-/// Ordinary loads prefer the stored record and fall back to the session
-/// (not to defaults): without storage, a grid effect that loads, tweaks one
-/// field and persists must not reset the accepted theme.
 pub fn load_preferences() -> WorkspacePreferences {
-    read_stored().unwrap_or_else(current_preferences)
+    match read_stored() {
+        StoredState::Record(record) => record,
+        // Storage could not be read (private/blocked mode): the session
+        // copy is the best record of what this page accepted — a grid
+        // effect that loads, tweaks one field and persists must not reset
+        // the accepted theme.
+        StoredState::Unavailable => current_preferences(),
+        // The key is genuinely absent (first run or cleared): defaults —
+        // a live tab's working copy must not outlive a clear.
+        StoredState::Absent => WorkspacePreferences::default(),
+    }
 }
 
 /// Persists the preferences and reports whether the write succeeded, so a
@@ -614,6 +669,60 @@ mod tests {
         assert_eq!(customers.column_widths["name"], 300);
         // An untouched resource keeps the external entry (resource boundary).
         assert_eq!(merged.resource_configs["orders"].column_widths["id"], 200);
+    }
+
+    #[test]
+    fn stored_reads_distinguish_absent_keys_from_records() {
+        // A cleared key (Absent) must not be conflated with storage that
+        // could not be read (Unavailable): only the latter falls back to
+        // the session copy.
+        assert!(matches!(classify_stored(None), StoredState::Absent));
+        let json = serde_json::to_string(&WorkspacePreferences::default()).unwrap();
+        assert!(matches!(
+            classify_stored(Some(json)),
+            StoredState::Record(_)
+        ));
+        assert!(matches!(
+            classify_stored(Some("{not json".to_string())),
+            StoredState::Absent
+        ));
+    }
+
+    #[test]
+    fn failed_save_after_external_reset_replays_only_the_unsaved_fields() {
+        let entry = |hidden: &[&str], width: u32| ResourceUiConfig {
+            resource_name: "customers".to_string(),
+            hidden_columns: hidden.iter().map(|s| s.to_string()).collect(),
+            column_widths: HashMap::from([("name".to_string(), width)]),
+            pinned_columns: vec!["id".to_string()],
+            ..ResourceUiConfig::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), entry(&["note"], 100))]),
+            ..WorkspacePreferences::default()
+        };
+        // A Customers hidden-columns edit failed while storage still held
+        // the full entry…
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([(
+                "customers".to_string(),
+                entry(&["note", "secret"], 100),
+            )]),
+            ..WorkspacePreferences::default()
+        };
+        // …then another tab reset preferences: the entry is gone from
+        // storage entirely.
+        let stored = WorkspacePreferences::default();
+
+        let merged = merge_unsaved(&session, &last, stored);
+        let customers = &merged.resource_configs["customers"];
+        // The field the failed edit actually owns survives…
+        assert_eq!(customers.hidden_columns, vec!["note", "secret"]);
+        // …but its untouched widths and pins are not replayed over the
+        // reset — they rebuild from defaults.
+        assert!(customers.column_widths.is_empty());
+        assert!(customers.pinned_columns.is_empty());
+        assert_eq!(customers.resource_name, "customers");
     }
 
     #[test]
