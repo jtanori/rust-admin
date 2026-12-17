@@ -249,19 +249,6 @@ pub fn retire_column_markers() {
     });
 }
 
-/// Force-owns a column's width for this session: pins carry an explicit
-/// width into recovery even when the width itself did not change, so
-/// re-applying a pending pin after a cross-tab reset cannot lose it.
-pub fn mark_column_width(resource: &str, column: &str) {
-    let mut state = session()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.pending.insert(PendingField::ColumnWidth(
-        resource.to_string(),
-        column.to_string(),
-    ));
-}
-
 /// Fields with a locally edited, storage-rejected value (the `pending`
 /// set) keep the session's value; every other field takes the stored
 /// record (fresh writes from other tabs, adopted values). Pure so the
@@ -446,10 +433,44 @@ fn merge_resource_config(
             widths.insert(column.clone(), *width);
         }
     }
-    merged.column_widths = widths;
-    if session.pinned_columns != last.pinned_columns {
-        merged.pinned_columns = session.pinned_columns.clone();
+    // A locally added pin's width is a fallback, not an ownership claim:
+    // a width another tab saved for the column wins; only a target that
+    // has no width for it (a Reset elsewhere) receives the pinner's value.
+    for pin in session
+        .pinned_columns
+        .iter()
+        .chain(last.pinned_columns.iter())
+    {
+        let added = session.pinned_columns.contains(pin) && !last.pinned_columns.contains(pin);
+        if added && !widths.contains_key(pin) {
+            if let Some(width) = session.column_widths.get(pin) {
+                widths.insert(pin.clone(), *width);
+            }
+        }
     }
+    merged.column_widths = widths;
+    // Pins merge per column: only pins this session actually changed take
+    // the session's membership; every other pin follows storage, so a
+    // rejected pin never strips another tab's pin choice.
+    let mut pins = stored.pinned_columns.clone();
+    for pin in session
+        .pinned_columns
+        .iter()
+        .chain(last.pinned_columns.iter())
+    {
+        let edited = session.pinned_columns.contains(pin) != last.pinned_columns.contains(pin);
+        if !edited {
+            continue;
+        }
+        if session.pinned_columns.contains(pin) {
+            if !pins.contains(pin) {
+                pins.push(pin.clone());
+            }
+        } else {
+            pins.retain(|existing| existing != pin);
+        }
+    }
+    merged.pinned_columns = pins;
     merged
 }
 
@@ -613,7 +634,30 @@ fn rebase_resource_config(
             })+
         };
     }
-    keep_unsaved_baseline!(resource_name, column_order, default_view, pinned_columns,);
+    keep_unsaved_baseline!(resource_name, column_order, default_view,);
+    // Pins keep the same per-column rule as the merge: a pin this session
+    // changed keeps its old baseline membership (the unsaved edit), every
+    // other pin follows storage.
+    let mut pins = rebased.pinned_columns.clone();
+    for pin in current
+        .pinned_columns
+        .iter()
+        .chain(last_persisted.pinned_columns.iter())
+    {
+        let edited =
+            current.pinned_columns.contains(pin) != last_persisted.pinned_columns.contains(pin);
+        if !edited {
+            continue;
+        }
+        if last_persisted.pinned_columns.contains(pin) {
+            if !pins.contains(pin) {
+                pins.push(pin.clone());
+            }
+        } else {
+            pins.retain(|existing| existing != pin);
+        }
+    }
+    rebased.pinned_columns = pins;
     // Pending hides keep their old baseline membership (still unsaved);
     // every other column follows storage — or the defaults adopted after
     // a Reset.
@@ -1201,6 +1245,33 @@ mod tests {
         let merged = merge_unsaved(&session, &last, stored, &pending);
         let customers = &merged.resource_configs["customers"];
         assert_eq!(customers.hidden_columns, Vec::<String>::new());
+    }
+
+    #[test]
+    fn pins_merge_per_column_so_a_rejected_pin_keeps_the_other_tabs_choice() {
+        // Tab A pins `email` (write rejected, so it differs from the
+        // baseline); tab B already saved a pin of `email2`. A's unrelated
+        // save must retry its own pin without stripping B's.
+        let config = |pins: &[&str]| ResourceUiConfig {
+            pinned_columns: pins.iter().map(|pin| pin.to_string()).collect(),
+            ..Default::default()
+        };
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&["email"]))]),
+            ..Default::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&[]))]),
+            ..Default::default()
+        };
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&["email2"]))]),
+            ..Default::default()
+        };
+        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
+        let pins = &merged.resource_configs["customers"].pinned_columns;
+        assert!(pins.contains(&"email".to_string()), "{pins:?}");
+        assert!(pins.contains(&"email2".to_string()), "{pins:?}");
     }
 
     #[test]

@@ -698,7 +698,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         // list can lag another tab's fresh hides, and replaying the whole
         // list would mark (and retry) shows this grid never made.
         let changed: Vec<String> = previous_hidden
-            .get()
+            .get_untracked()
             .symmetric_difference(&mounted)
             .cloned()
             .collect();
@@ -731,21 +731,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let layout = column_layout.get();
         let previous = previous_layout.get_value();
         let base = admin_ui::preferences::commit_base();
-        // A newly pinned column carries its explicit width into recovery:
-        // re-applying the pending pin after a cross-tab reset must not lose
-        // the width that made it render correctly, even when the width
-        // itself did not change (so no width diff marks it).
-        for pinned in &layout.pinned {
-            if !previous.pinned.contains(pinned)
-                && layout.widths.contains_key(pinned)
-                && !base
-                    .column_layout_for(T::RESOURCE_NAME)
-                    .pinned
-                    .contains(pinned)
-            {
-                admin_ui::preferences::mark_column_width(T::RESOURCE_NAME, pinned);
-            }
-        }
         let mut next = base.clone();
         // Patch what this tab changed onto the freshest record: the signal
         // holds a mounted snapshot for columns this tab never touched, and
