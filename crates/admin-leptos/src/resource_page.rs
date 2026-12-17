@@ -999,6 +999,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             format!("{verb}: {label}"),
                             AuditStatus::Committed,
                         );
+                        if applied < requested {
+                            toaster.info(
+                                verb,
+                                format!(
+                                    "Updated {applied} of {requested} records (remaining rows had already changed or been purged)."
+                                ),
+                            );
+                        }
                     } else {
                         toaster.info(
                             verb,
@@ -1020,6 +1028,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         };
         let client_for_fail = query_client.get_value();
         let controller_for_fail = controller.clone();
+        let provider_for_fail_inner = provider.get_value();
         let on_failed =
             move |transition: UndoTransition, ids: Vec<RecordId>, error: DataError, label: &str| {
                 let action = match (transition, ids.len() == 1) {
@@ -1046,11 +1055,20 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     format!("{verb} failed ({label}): {error}"),
                     status,
                 );
-                if matches!(error, DataError::NotFound(_)) {
+                if matches!(error, DataError::NotFound(_))
+                    && undo_generation.try_get_untracked() == Some(Some(current))
+                {
                     let id_set: HashSet<RecordId> = ids.into_iter().collect();
                     controller_for_fail.drop_entries_touching(&id_set);
                 }
-                client_for_fail.invalidate_resource(T::RESOURCE_NAME);
+                let provider_for_fail = provider_for_fail_inner.clone();
+                if invalidation_revision.try_get_untracked() == Some(current.revision)
+                    && provider_for_fail.source_epoch() != current.source_epoch
+                {
+                    client_for_fail.invalidate_all();
+                } else {
+                    client_for_fail.invalidate_resource(T::RESOURCE_NAME);
+                }
                 if data_generation.try_get_untracked().is_some() {
                     refetch_for_fail.dispatch(());
                 }
@@ -1072,13 +1090,21 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 .try_update_value(|edits| edits.try_reserve_all(ids, epoch).is_some())
                 .unwrap_or(false)
         };
+        let provider_for_apply = provider.get_value();
+        let provider_for_gen = provider_for_apply.clone();
+        let is_same_generation = move || {
+            invalidation_revision.try_get_untracked() == Some(current.revision)
+                && provider_for_gen.source_epoch() == current.source_epoch
+                && undo_generation.try_get_untracked() == Some(Some(current))
+        };
         match controller.try_apply_if_unblocked(
             redo,
             set_data,
-            provider.get_value(),
+            provider_for_apply,
             epoch,
             try_reserve,
             UndoApplyCallbacks {
+                is_same_generation,
                 on_committed,
                 on_failed,
                 on_settled,
@@ -1782,12 +1808,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             },
                             AuditStatus::Committed,
                         );
+                        let unique_requested = id_set.len();
+                        let captured_ids: HashSet<RecordId> =
+                            deleted.iter().map(AdminResource::record_id).collect();
+                        let all_requested_captured_and_moved =
+                            removed > 0 && removed == unique_requested && captured_ids == id_set;
                         if soft_delete && !deleted.is_empty() {
-                            // Only record an undo entry when every captured row
-                            // was actually moved by this request, so undoing
-                            // cannot silently restore a row another admin
-                            // already deleted.
-                            let command = (removed > 0 && removed == count).then(|| {
+                            // Batch delete responses are count-only: only push
+                            // an undo entry when we captured the exact full
+                            // requested ID set (e.g. nothing selected off-page
+                            // or filtered out) and every distinct requested ID
+                            // was moved, so undoing cannot restore the wrong
+                            // row when counts accidentally match.
+                            let command = all_requested_captured_and_moved.then(|| {
                                 let noun = if removed == 1 { "row" } else { "rows" };
                                 UndoCommand {
                                     label: format!("Move {removed} {noun} to recycle bin"),
@@ -1821,7 +1854,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 {
                                     let _ = fetch_trash.try_run(());
                                 }
-                                if removed < count && data_generation.try_get_untracked().is_some()
+                                if !all_requested_captured_and_moved
+                                    && data_generation.try_get_untracked().is_some()
                                 {
                                     refetch_list.dispatch(());
                                 }
@@ -1840,8 +1874,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             let noun = if removed == 1 { "row" } else { "rows" };
                             let detail = if !same_source {
                                 "Committed to the previous data source — refreshing view."
-                            } else if removed == count && removed > 0 {
+                            } else if all_requested_captured_and_moved {
                                 "Restore from the Recycle Bin or press ⌘Z to undo."
+                            } else if removed == unique_requested && removed > 0 {
+                                "Some selected rows were outside the loaded view — restore from the Recycle Bin if needed."
                             } else {
                                 "Some rows were already moved or removed."
                             };
@@ -1893,7 +1929,32 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         let Some(live_rev) = live_rev_opt else {
                             return;
                         };
-                        if same_source {
+                        if same_source && matches!(error, DataError::Network(_)) {
+                            // A dropped connection or timeout leaves the remote
+                            // commit outcome uncertain; invalidate and refetch
+                            // instead of asserting that the batch rolled back.
+                            query_client.invalidate_resource(T::RESOURCE_NAME);
+                            if data_generation.try_get_untracked().is_some() {
+                                refetch_list.dispatch(());
+                            }
+                            if soft_delete {
+                                if trash_open.try_get_untracked() == Some(true)
+                                    && can_delete.try_get_untracked().unwrap_or(false)
+                                {
+                                    let _ = fetch_trash.try_run(());
+                                } else {
+                                    let _ = trash_generation.try_set(None);
+                                }
+                            }
+                            toaster.error(
+                                if soft_delete {
+                                    "Move to recycle bin failed"
+                                } else {
+                                    "Bulk delete failed"
+                                },
+                                format!("{error} — refreshing view to confirm server state."),
+                            );
+                        } else if same_source {
                             let _ = set_data.try_update(|rows| {
                                 let existing: HashSet<RecordId> =
                                     rows.iter().map(AdminResource::record_id).collect();
@@ -2202,7 +2263,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
-                    if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    if !same_source
+                        && invalidation_revision.try_get_untracked() == Some(current.revision)
+                        && provider.source_epoch() != current.source_epoch
+                    {
+                        query_client.invalidate_all();
+                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
@@ -2343,7 +2409,8 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         "Permanently purged from recycle bin",
                         AuditStatus::Committed,
                     );
-                    if is_single || purged_count == ids.len() {
+                    let all_purged = is_single || purged_count == purged_set.len();
+                    if all_purged {
                         if undo_generation.try_get_untracked() == Some(Some(expected_gen)) {
                             undo_controller.drop_entries_touching(&purged_set);
                         }
@@ -2355,7 +2422,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     }
                     query_client.invalidate_resource(T::RESOURCE_NAME);
                     if same_source {
-                        if !truncated && (is_single || purged_count == ids.len()) {
+                        if !truncated && all_purged {
                             let _ = trash_rows.try_update(|rows| {
                                 rows.retain(|row| !purged_set.contains(&row.record_id()));
                             });
@@ -2378,9 +2445,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             format!("Permanently purged #{}", ids[0]),
                             "This record can no longer be restored.",
                         );
-                    } else if purged_count < ids.len() {
+                    } else if purged_count < purged_set.len() {
                         toaster.success(
-                            format!("Purged {purged_count} of {} records", ids.len()),
+                            format!("Purged {purged_count} of {} records", purged_set.len()),
                             "Remaining records were already restored or removed.",
                         );
                     } else {
@@ -2418,7 +2485,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         let missing: HashSet<RecordId> = ids.into_iter().collect();
                         undo_controller.drop_entries_touching(&missing);
                     }
-                    if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    if !same_source
+                        && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
+                        && provider.source_epoch() != expected_gen.source_epoch
+                    {
+                        query_client.invalidate_all();
+                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {

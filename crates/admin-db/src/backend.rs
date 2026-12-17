@@ -42,6 +42,13 @@ pub trait StorageBackend<T: AdminResource>: Send + Sync + 'static {
     async fn get_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError>;
     async fn create(&self, record: T) -> Result<T, DataError>;
     async fn update(&self, id: &RecordId, record: T) -> Result<T, DataError>;
+    /// Updates `id` only while the stored row is still active when
+    /// `T::supports_soft_delete()` is `true`. Returns [`DataError::Conflict`]
+    /// if the row exists but was concurrently soft-deleted, or
+    /// [`DataError::NotFound`] if the row does not exist.
+    async fn update_if_active(&self, id: &RecordId, record: T) -> Result<T, DataError> {
+        self.update(id, record).await
+    }
     /// Soft-deletes `id` when `T::supports_soft_delete()` is `true`; otherwise
     /// removes the row permanently.
     async fn delete(&self, id: &RecordId) -> Result<(), DataError>;
@@ -49,6 +56,12 @@ pub trait StorageBackend<T: AdminResource>: Send + Sync + 'static {
     /// is `true`; otherwise removes matching rows permanently.
     async fn batch_delete(&self, req: &BatchDeleteRequest) -> Result<usize, DataError>;
     async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError>;
+    /// Like [`Self::batch_update`], but restricts updates to rows that are
+    /// currently active when `T::supports_soft_delete()` is `true`, checked
+    /// atomically at the storage layer.
+    async fn batch_update_active(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+        self.batch_update(req).await
+    }
 
     /// Restores a single soft-deleted record. Returns [`DataError::NotFound`]
     /// if missing, [`DataError::Conflict`] if the record is already active.
@@ -178,6 +191,27 @@ where
         Ok(record)
     }
 
+    async fn update_if_active(&self, id: &RecordId, record: T) -> Result<T, DataError> {
+        if !T::supports_soft_delete() {
+            return self.update(id, record).await;
+        }
+        let mut guard = self.data.write().await;
+        let Some(slot) = guard
+            .iter_mut()
+            .find(|existing| &existing.record_id() == id)
+        else {
+            return Err(DataError::NotFound(id.to_string()));
+        };
+        if is_soft_deleted(slot) {
+            return Err(DataError::Conflict(format!(
+                "record #{id} in {} was soft-deleted concurrently",
+                T::RESOURCE_NAME
+            )));
+        }
+        *slot = record.clone();
+        Ok(record)
+    }
+
     async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
         let mut guard = self.data.write().await;
         if T::supports_soft_delete() {
@@ -210,14 +244,22 @@ where
         }
         if T::supports_soft_delete() {
             let timestamp = iso_timestamp_now();
-            let mut moved = 0usize;
-            for record in guard.iter_mut() {
+            // Stage all mutations before committing into `guard` so an error
+            // (e.g. a malformed custom resource lacking `deleted_at`) leaves
+            // the store untouched.
+            let mut staged: Vec<(usize, T)> = Vec::new();
+            for (idx, record) in guard.iter().enumerate() {
                 if wanted.contains(&record.record_id()) && !is_soft_deleted(record) {
-                    if !soft_delete_in_place(record, &timestamp) {
+                    let mut next = record.clone();
+                    if !soft_delete_in_place(&mut next, &timestamp) {
                         return Err(missing_deleted_at_field::<T>());
                     }
-                    moved += 1;
+                    staged.push((idx, next));
                 }
+            }
+            let moved = staged.len();
+            for (idx, next) in staged {
+                guard[idx] = next;
             }
             return Ok(moved);
         }
@@ -231,6 +273,27 @@ where
         let mut updated = 0;
         for record in guard.iter_mut() {
             if req.ids.contains(&record.record_id())
+                && record.set_field_value(&req.field, &req.value)
+            {
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn batch_update_active(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+        if !T::supports_soft_delete() {
+            return self.batch_update(req).await;
+        }
+        let wanted: HashSet<&RecordId> = req.ids.iter().collect();
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.data.write().await;
+        let mut updated = 0usize;
+        for record in guard.iter_mut() {
+            if wanted.contains(&record.record_id())
+                && !is_soft_deleted(record)
                 && record.set_field_value(&req.field, &req.value)
             {
                 updated += 1;

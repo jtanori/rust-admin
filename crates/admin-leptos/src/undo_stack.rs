@@ -12,6 +12,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Result of attempting to apply the next undo or redo entry when callers
 /// enforce an in-flight write reservation.
@@ -44,6 +46,14 @@ pub struct UndoRedoController<T: Clone + Send + Sync + 'static> {
     pub undo_stack: RwSignal<Vec<UndoCommand<T>>>,
     pub redo_stack: RwSignal<Vec<UndoCommand<T>>>,
     pub limit: usize,
+    /// Identifies the currently in-flight asynchronous trash (`SoftDelete` or
+    /// `Restore`) transfer so subsequent undo/redo actions wait in order.
+    pending_transfer: RwSignal<Option<u64>>,
+    next_transfer_id: Arc<AtomicU64>,
+    /// Monotonically incremented whenever history is branched, cleared, or
+    /// pruned so a late-finishing trash transfer cannot push a stale command
+    /// into a newer history timeline.
+    history_version: Arc<AtomicU64>,
 }
 
 impl<T: Clone + Send + Sync + 'static> Default for UndoRedoController<T> {
@@ -58,10 +68,18 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
             undo_stack: RwSignal::new(Vec::new()),
             redo_stack: RwSignal::new(Vec::new()),
             limit: 20,
+            pending_transfer: RwSignal::new(None),
+            next_transfer_id: Arc::new(AtomicU64::new(1)),
+            history_version: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn push(&self, command: UndoCommand<T>) {
+        // Branching history invalidates any in-flight trash transfer's right to
+        // publish onto the new redo/undo stack and unblocks fresh edits (while
+        // per-record in-flight reservations still guard the same row).
+        self.history_version.fetch_add(1, Ordering::SeqCst);
+        let _ = self.pending_transfer.try_set(None);
         self.redo_stack.update(Vec::clear);
         self.undo_stack.update(|stack| {
             stack.push(command);
@@ -72,16 +90,18 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.undo_stack.with(|stack| !stack.is_empty())
+        self.pending_transfer.get().is_none() && self.undo_stack.with(|stack| !stack.is_empty())
     }
 
     pub fn can_redo(&self) -> bool {
-        self.redo_stack.with(|stack| !stack.is_empty())
+        self.pending_transfer.get().is_none() && self.redo_stack.with(|stack| !stack.is_empty())
     }
 
     /// Drops both undo and redo history (for example when the backing data
     /// source changes, so compensating updates cannot target a different store).
     pub fn clear(&self) {
+        self.history_version.fetch_add(1, Ordering::SeqCst);
+        let _ = self.pending_transfer.try_set(None);
         let _ = self.undo_stack.try_update(Vec::clear);
         let _ = self.redo_stack.try_update(Vec::clear);
     }
@@ -92,6 +112,7 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
         if ids.is_empty() {
             return;
         }
+        self.history_version.fetch_add(1, Ordering::SeqCst);
         let retain = |stack: &mut Vec<UndoCommand<T>>| {
             stack.retain(|command| !command.affected_ids.iter().any(|id| ids.contains(id)));
         };
@@ -100,7 +121,8 @@ impl<T: Clone + Send + Sync + 'static> UndoRedoController<T> {
     }
 }
 
-pub(crate) struct UndoApplyCallbacks<FCommit, FFail, FSettle> {
+pub(crate) struct UndoApplyCallbacks<FGen, FCommit, FFail, FSettle> {
+    pub is_same_generation: FGen,
     pub on_committed: FCommit,
     pub on_failed: FFail,
     pub on_settled: FSettle,
@@ -132,21 +154,31 @@ where
             .flatten()
     }
 
-    pub(crate) fn try_apply_if_unblocked<FCommit, FFail, FSettle>(
+    pub(crate) fn try_apply_if_unblocked<FGen, FCommit, FFail, FSettle>(
         &self,
         redo: bool,
         rows: WriteSignal<Vec<T>>,
         provider: SharedProvider,
         expected_epoch: u64,
         try_reserve: impl FnOnce(&[RecordId]) -> bool,
-        callbacks: UndoApplyCallbacks<FCommit, FFail, FSettle>,
+        callbacks: UndoApplyCallbacks<FGen, FCommit, FFail, FSettle>,
     ) -> UndoApplyOutcome
     where
+        FGen: Fn() -> bool + 'static,
         FCommit: Fn(UndoTransition, usize, usize, &str) + Clone + 'static,
         FFail: Fn(UndoTransition, Vec<RecordId>, DataError, &str) + Clone + 'static,
         FSettle: Fn(RecordId) + Clone + 'static,
     {
+        if self
+            .pending_transfer
+            .try_get_untracked()
+            .flatten()
+            .is_some()
+        {
+            return UndoApplyOutcome::Blocked;
+        }
         let UndoApplyCallbacks {
+            is_same_generation,
             on_committed,
             on_failed,
             on_settled,
@@ -229,6 +261,11 @@ where
                 let requested = dedup_ids.len();
                 let label_for_task = label.clone();
                 let all_ids_to_settle: Vec<RecordId> = counts.into_keys().collect();
+                let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::SeqCst);
+                let start_version = self.history_version.load(Ordering::SeqCst);
+                let history_version = self.history_version.clone();
+                let pending_transfer = self.pending_transfer;
+                let _ = pending_transfer.try_set(Some(transfer_id));
                 leptos::task::spawn_local(async move {
                     let result = match transition {
                         UndoTransition::SoftDelete => {
@@ -276,13 +313,29 @@ where
                         UndoTransition::Update => unreachable!(),
                     };
 
+                    let _ = pending_transfer.try_update(|slot| {
+                        if *slot == Some(transfer_id) {
+                            *slot = None;
+                        }
+                    });
                     for id in all_ids_to_settle {
                         on_settled(id);
                     }
 
                     match result {
                         Ok(applied) => {
-                            if provider.source_epoch() == expected_epoch {
+                            let same_history = history_version.load(Ordering::SeqCst)
+                                == start_version
+                                && provider.source_epoch() == expected_epoch
+                                && is_same_generation();
+                            // Responses are count-only for batch trash writes:
+                            // only remove rows locally and push the inverse
+                            // command onto the target stack when every target
+                            // succeeded, so a partial result never hides an
+                            // unchanged row or lets redo flip a row another
+                            // admin already moved. `on_committed` still fires
+                            // to log and refetch authoritative state.
+                            if same_history && should_transfer_command(applied, requested) {
                                 if transition == UndoTransition::SoftDelete {
                                     let target_rows = if redo {
                                         &command.after_rows
@@ -291,9 +344,7 @@ where
                                     };
                                     apply_rows(&rows, target_rows);
                                 }
-                                if applied > 0 {
-                                    let _ = target_stack.try_update(|stack| stack.push(command));
-                                }
+                                let _ = target_stack.try_update(|stack| stack.push(command));
                             }
                             on_committed(transition, applied, requested, &label_for_task);
                         }
@@ -328,6 +379,7 @@ where
             epoch,
             |_| true,
             UndoApplyCallbacks {
+                is_same_generation: || true,
                 on_committed: move |_: UndoTransition, _: usize, _: usize, _: &str| on_committed(),
                 on_failed: |_: UndoTransition, _: Vec<RecordId>, _: DataError, _: &str| {},
                 on_settled: |_| {},
@@ -356,6 +408,7 @@ where
             epoch,
             |_| true,
             UndoApplyCallbacks {
+                is_same_generation: || true,
                 on_committed: move |_: UndoTransition, _: usize, _: usize, _: &str| on_committed(),
                 on_failed: |_: UndoTransition, _: Vec<RecordId>, _: DataError, _: &str| {},
                 on_settled: |_| {},
@@ -417,6 +470,10 @@ fn decrement_remaining(remaining: &mut HashMap<RecordId, usize>, id: &RecordId) 
     }
 }
 
+fn should_transfer_command(applied: usize, requested: usize) -> bool {
+    applied > 0 && applied == requested
+}
+
 /// Replaces matching rows by id, appending any rows that are missing — or
 /// removing soft-deleted rows when `T` supports soft delete so they do not
 /// reappear in the active table.
@@ -425,27 +482,75 @@ fn apply_rows<T: AdminResource>(rows: &WriteSignal<Vec<T>>, replacement: &[T]) {
         return;
     }
 
-    let _ = rows.try_update(|current| {
-        for candidate in replacement {
-            let id = candidate.record_id();
-            if T::supports_soft_delete() && is_soft_deleted(candidate) {
-                current.retain(|row| row.record_id() != id);
-                continue;
-            }
-            match current.iter().position(|row| row.record_id() == id) {
-                Some(position) => current[position] = candidate.clone(),
-                None => current.push(candidate.clone()),
+    let _ = rows.try_update(|current| apply_rows_in_place(current, replacement));
+}
+
+fn apply_rows_in_place<T: AdminResource>(current: &mut Vec<T>, replacement: &[T]) {
+    if replacement.is_empty() {
+        return;
+    }
+
+    // Resolve each candidate's final disposition (last entry wins for duplicate
+    // IDs) so removals happen in a single O(N) `retain` pass and bulk upserts
+    // run in O(N + M) instead of repeated linear scans.
+    let mut to_remove: HashSet<RecordId> = HashSet::new();
+    let mut to_upsert: Vec<&T> = Vec::new();
+    for candidate in replacement {
+        let id = candidate.record_id();
+        if T::supports_soft_delete() && is_soft_deleted(candidate) {
+            to_remove.insert(id);
+        } else {
+            to_remove.remove(&id);
+            to_upsert.push(candidate);
+        }
+    }
+
+    if !to_remove.is_empty() {
+        current.retain(|row| !to_remove.contains(&row.record_id()));
+    }
+    if !to_remove.is_empty() {
+        to_upsert.retain(|candidate| !to_remove.contains(&candidate.record_id()));
+    }
+    if to_upsert.is_empty() {
+        return;
+    }
+
+    if to_upsert.len() == 1 {
+        let candidate = to_upsert[0];
+        let id = candidate.record_id();
+        match current.iter().position(|row| row.record_id() == id) {
+            Some(position) => current[position] = candidate.clone(),
+            None => current.push(candidate.clone()),
+        }
+        return;
+    }
+
+    let mut index: HashMap<RecordId, usize> = HashMap::with_capacity(current.len());
+    for (position, row) in current.iter().enumerate() {
+        index.insert(row.record_id(), position);
+    }
+    for candidate in to_upsert {
+        let id = candidate.record_id();
+        match index.get(&id).copied() {
+            Some(position) => current[position] = candidate.clone(),
+            None => {
+                let position = current.len();
+                current.push(candidate.clone());
+                index.insert(id, position);
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_transition, count_ids, decrement_remaining, deduplicate_ids, UndoTransition,
+        apply_rows_in_place, classify_transition, count_ids, decrement_remaining, deduplicate_ids,
+        should_transfer_command, UndoCommand, UndoRedoController, UndoTransition,
     };
     use admin_core::{AdminResource, ColumnDef, RecordId};
+    use leptos::prelude::{GetUntracked, Set};
+    use std::sync::atomic::Ordering;
 
     #[derive(Clone)]
     struct SoftRow {
@@ -521,5 +626,94 @@ mod tests {
             classify_transition(&deleted, &deleted),
             UndoTransition::Update
         );
+    }
+
+    #[test]
+    fn should_transfer_command_requires_full_non_empty_match() {
+        assert!(!should_transfer_command(0, 0));
+        assert!(!should_transfer_command(0, 2));
+        assert!(!should_transfer_command(1, 2));
+        assert!(should_transfer_command(1, 1));
+        assert!(should_transfer_command(2, 2));
+    }
+
+    #[test]
+    fn apply_rows_in_place_removes_soft_deleted_in_one_pass_and_upserts() {
+        let mut rows = vec![
+            SoftRow {
+                id: 1,
+                deleted_at: String::new(),
+            },
+            SoftRow {
+                id: 2,
+                deleted_at: String::new(),
+            },
+            SoftRow {
+                id: 3,
+                deleted_at: String::new(),
+            },
+        ];
+        let replacements = vec![
+            SoftRow {
+                id: 1,
+                deleted_at: "2026-12-15T00:00:00Z".into(),
+            },
+            // Active then deleted for id 3 -> last wins (removed).
+            SoftRow {
+                id: 3,
+                deleted_at: String::new(),
+            },
+            SoftRow {
+                id: 3,
+                deleted_at: "2026-12-15T00:00:00Z".into(),
+            },
+            SoftRow {
+                id: 4,
+                deleted_at: String::new(),
+            },
+        ];
+        apply_rows_in_place(&mut rows, &replacements);
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![2, 4]);
+    }
+
+    #[test]
+    fn pending_transfer_and_history_version_guard_undo_controller() {
+        let owner = leptos::prelude::Owner::new();
+        owner.set();
+        let controller = UndoRedoController::<SoftRow>::new();
+        let make_cmd = |id| UndoCommand {
+            label: format!("edit {id}"),
+            before_rows: vec![SoftRow {
+                id,
+                deleted_at: String::new(),
+            }],
+            after_rows: vec![SoftRow {
+                id,
+                deleted_at: String::new(),
+            }],
+            affected_ids: vec![RecordId::Number(id)],
+        };
+        controller.push(make_cmd(1));
+        let v1 = controller.history_version.load(Ordering::SeqCst);
+        assert!(controller.can_undo());
+
+        // Simulating an in-flight trash transfer disables undo/redo until settled.
+        controller.pending_transfer.set(Some(42));
+        assert!(!controller.can_undo());
+        assert!(!controller.can_redo());
+
+        // Pushing a new edit branches history and clears the old transfer block.
+        controller.push(make_cmd(2));
+        assert!(controller.history_version.load(Ordering::SeqCst) > v1);
+        assert!(controller.can_undo());
+
+        // `clear` also bumps history_version and unblocks pending transfers.
+        let v2 = controller.history_version.load(Ordering::SeqCst);
+        controller.pending_transfer.set(Some(43));
+        controller.clear();
+        assert!(controller.history_version.load(Ordering::SeqCst) > v2);
+        assert_eq!(controller.pending_transfer.get_untracked(), None);
+        assert!(!controller.can_undo());
     }
 }

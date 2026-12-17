@@ -186,6 +186,25 @@ x-admin-role: Editor
 `batch-delete` returns the number of removed rows and emits one `Deleted` delta per
 ID.
 
+On `SqlBackend`, soft-delete `batch-delete`, `batch-restore`, `batch-purge`, and
+`batch-update` execute inside a single transaction using chunked compare-and-swap
+statements (100 rows per statement), so any terminal error rolls back the entire
+batch. `purge` and `batch-purge` also record tombstones in `admin_purged_ids`
+inside the same transaction so reactivating a SQL profile does not re-seed
+purged demo rows (explicitly creating a record with the same ID clears its
+tombstone). Permanent purge is intentionally irreversible: it requires an
+explicit confirmation dialog, records a `Purge`/`BulkPurge` audit event, and
+prunes stale undo entries referencing the purged IDs, while soft-delete and
+restore remain undoable.
+
+`GET /api/{res}` and `GET /api/{res}/{id}` emit an opaque
+`x-admin-backend-generation` response header (exposed by `session_cors` and the
+default development CORS layer) that advances on every `SwitchableBackend::swap`.
+Sending it back on `DELETE`, `batch-delete`, `restore`, `batch-restore`, `purge`,
+or `batch-purge` validates the active backend under the read guard and fails with
+`409 Conflict` (carrying the fresh header) if another administrator switched
+profiles while the request was in flight.
+
 ## Testing the router
 
 The crate's own tests use `tower::ServiceExt::oneshot` against an in-process

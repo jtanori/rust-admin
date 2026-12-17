@@ -135,6 +135,17 @@ macro_rules! sql_driver_ops {
                 .await
                 .map_err(map_err)?;
 
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS admin_purged_ids (
+                        resource TEXT NOT NULL,
+                        id TEXT NOT NULL,
+                        PRIMARY KEY (resource, id)
+                    )",
+                )
+                .execute(pool)
+                .await
+                .map_err(map_err)?;
+
                 Ok(())
             }
 
@@ -259,6 +270,7 @@ macro_rules! sql_driver_ops {
                 payload: &str,
                 deleted_at: Option<&str>,
             ) -> Result<(), DataError> {
+                let mut transaction = pool.begin().await.map_err(map_err)?;
                 let mut builder = QueryBuilder::<$db>::new(
                     "INSERT INTO admin_records (resource, id, payload, deleted_at, updated_at) ",
                 );
@@ -273,7 +285,21 @@ macro_rules! sql_driver_ops {
                 builder.push(", ");
                 builder.push_bind(0_i64);
                 builder.push(")");
-                builder.build().execute(pool).await.map_err(map_err)?;
+                builder.build().execute(&mut *transaction).await.map_err(map_err)?;
+
+                let mut clear_tombstone = QueryBuilder::<$db>::new(
+                    "DELETE FROM admin_purged_ids WHERE resource = ",
+                );
+                clear_tombstone.push_bind(resource.to_string());
+                clear_tombstone.push(" AND id = ");
+                clear_tombstone.push_bind(id.to_string());
+                clear_tombstone
+                    .build()
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(map_err)?;
+
+                transaction.commit().await.map_err(map_err)?;
                 Ok(())
             }
 
@@ -298,6 +324,28 @@ macro_rules! sql_driver_ops {
                 Ok(result.rows_affected() > 0)
             }
 
+            pub async fn update_if_active(
+                pool: &Pool,
+                resource: &str,
+                id: &str,
+                payload: &str,
+                deleted_at: Option<&str>,
+            ) -> Result<bool, DataError> {
+                let mut builder = QueryBuilder::<$db>::new(
+                    "UPDATE admin_records SET payload = ",
+                );
+                builder.push_bind(payload.to_string());
+                builder.push(", deleted_at = ");
+                builder.push_bind(deleted_at.map(str::to_string));
+                builder.push(" WHERE resource = ");
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id = ");
+                builder.push_bind(id.to_string());
+                builder.push(" AND (deleted_at IS NULL OR deleted_at = '' OR deleted_at = '0')");
+                let result = builder.build().execute(pool).await.map_err(map_err)?;
+                Ok(result.rows_affected() > 0)
+            }
+
             pub async fn delete(pool: &Pool, resource: &str, id: &str) -> Result<bool, DataError> {
                 let mut builder = QueryBuilder::<$db>::new(
                     "DELETE FROM admin_records WHERE resource = ",
@@ -309,12 +357,17 @@ macro_rules! sql_driver_ops {
                 Ok(result.rows_affected() > 0)
             }
 
-            pub async fn delete_if_payload_unchanged(
+            /// Atomically deletes the row only while its payload still equals
+            /// `expected` and records a tombstone in `admin_purged_ids` so a
+            /// later `seed_if_missing` on profile reactivation will not
+            /// resurrect the purged seed row.
+            pub async fn delete_and_tombstone_if_payload_unchanged(
                 pool: &Pool,
                 resource: &str,
                 id: &str,
                 expected: &str,
             ) -> Result<bool, DataError> {
+                let mut transaction = pool.begin().await.map_err(map_err)?;
                 let mut builder = QueryBuilder::<$db>::new(
                     "DELETE FROM admin_records WHERE resource = ",
                 );
@@ -323,8 +376,30 @@ macro_rules! sql_driver_ops {
                 builder.push_bind(id.to_string());
                 builder.push(" AND payload = ");
                 builder.push_bind(expected.to_string());
-                let result = builder.build().execute(pool).await.map_err(map_err)?;
-                Ok(result.rows_affected() > 0)
+                let result = builder
+                    .build()
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(map_err)?;
+                if result.rows_affected() == 0 {
+                    return Ok(false);
+                }
+
+                let mut tombstone = QueryBuilder::<$db>::new(
+                    "INSERT INTO admin_purged_ids (resource, id) VALUES (",
+                );
+                tombstone.push_bind(resource.to_string());
+                tombstone.push(", ");
+                tombstone.push_bind(id.to_string());
+                tombstone.push(") ON CONFLICT (resource, id) DO NOTHING");
+                tombstone
+                    .build()
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(map_err)?;
+
+                transaction.commit().await.map_err(map_err)?;
+                Ok(true)
             }
 
             pub async fn delete_many(
@@ -357,7 +432,23 @@ macro_rules! sql_driver_ops {
                 rows: &[(String, String, Option<String>)],
             ) -> Result<u64, DataError> {
                 let mut transaction = pool.begin().await.map_err(map_err)?;
+                let mut purged_query = QueryBuilder::<$db>::new(
+                    "SELECT id FROM admin_purged_ids WHERE resource = ",
+                );
+                purged_query.push_bind(resource.to_string());
+                let purged: HashSet<String> = purged_query
+                    .build_query_scalar::<String>()
+                    .fetch_all(&mut *transaction)
+                    .await
+                    .map_err(map_err)?
+                    .into_iter()
+                    .collect();
+
+                let mut submitted = 0u64;
                 for (id, payload, deleted_at) in rows {
+                    if purged.contains(id) {
+                        continue;
+                    }
                     let mut builder = QueryBuilder::<$db>::new(
                         "INSERT INTO admin_records (resource, id, payload, deleted_at, updated_at) ",
                     );
@@ -373,34 +464,262 @@ macro_rules! sql_driver_ops {
                     builder.push_bind(0_i64);
                     builder.push(") ON CONFLICT (resource, id) DO NOTHING");
                     builder.build().execute(&mut *transaction).await.map_err(map_err)?;
+                    submitted += 1;
                 }
                 transaction.commit().await.map_err(map_err)?;
-                Ok(rows.len() as u64)
+                Ok(submitted)
             }
 
-            pub async fn apply_updates(
+            async fn fetch_payloads_by_ids_tx(
+                transaction: &mut sqlx::Transaction<'_, $db>,
+                resource: &str,
+                ids: &[&str],
+            ) -> Result<Vec<(String, String)>, DataError> {
+                if ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut builder = QueryBuilder::<$db>::new(
+                    "SELECT id, payload FROM admin_records WHERE resource = ",
+                );
+                builder.push_bind(resource.to_string());
+                builder.push(" AND id IN (");
+                {
+                    let mut separated = builder.separated(", ");
+                    for id in ids {
+                        separated.push_bind((*id).to_string());
+                    }
+                    separated.push_unseparated(")");
+                }
+                builder
+                    .build_query_as::<(String, String)>()
+                    .fetch_all(&mut **transaction)
+                    .await
+                    .map_err(map_err)
+            }
+
+            /// Runs a chunked, compare-and-swap batch update inside a single
+            /// SQL transaction so a failure on any chunk rolls back the entire
+            /// batch, and a concurrent modification retries cleanly up to
+            /// [`MAX_TRASH_CAS_ATTEMPTS`] times.
+            pub async fn apply_cas_updates_atomic<R, F>(
                 pool: &Pool,
                 resource: &str,
-                updates: &[(String, String, Option<String>)],
-            ) -> Result<(), DataError> {
-                if updates.is_empty() {
-                    return Ok(());
+                ids: &[String],
+                operation: &str,
+                mut transform: F,
+            ) -> Result<Vec<R>, DataError>
+            where
+                F: FnMut(&str, &str) -> Result<Option<(String, Option<String>, R)>, DataError>,
+            {
+                let mut seen = HashSet::with_capacity(ids.len());
+                let unique: Vec<&str> = ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+                if unique.is_empty() {
+                    return Ok(Vec::new());
                 }
-                let mut transaction = pool.begin().await.map_err(map_err)?;
-                for (id, payload, deleted_at) in updates {
-                    let mut builder =
-                        QueryBuilder::<$db>::new("UPDATE admin_records SET payload = ");
-                    builder.push_bind(payload.clone());
-                    builder.push(", deleted_at = ");
-                    builder.push_bind(deleted_at.clone());
-                    builder.push(" WHERE resource = ");
-                    builder.push_bind(resource.to_string());
-                    builder.push(" AND id = ");
-                    builder.push_bind(id.clone());
-                    builder.build().execute(&mut *transaction).await.map_err(map_err)?;
+
+                for _ in 0..MAX_TRASH_CAS_ATTEMPTS {
+                    let mut transaction = pool.begin().await.map_err(map_err)?;
+                    let mut by_id: std::collections::HashMap<String, R> =
+                        std::collections::HashMap::new();
+                    let mut contended = false;
+
+                    for chunk in unique.chunks(SQL_BATCH_CHUNK) {
+                        let fetched =
+                            fetch_payloads_by_ids_tx(&mut transaction, resource, chunk).await?;
+                        let mut updates: Vec<(String, String, String, Option<String>)> = Vec::new();
+                        for (id, expected) in fetched {
+                            if let Some((next_payload, deleted_at, output)) =
+                                transform(&id, &expected)?
+                            {
+                                by_id.insert(id.clone(), output);
+                                updates.push((id, expected, next_payload, deleted_at));
+                            }
+                        }
+                        if updates.is_empty() {
+                            continue;
+                        }
+
+                        // At most SQL_BATCH_CHUNK * 7 + 1 = 701 bind params.
+                        let mut builder = QueryBuilder::<$db>::new(
+                            "UPDATE admin_records SET payload = CASE id",
+                        );
+                        for (id, _, next_payload, _) in &updates {
+                            builder.push(" WHEN ");
+                            builder.push_bind(id.clone());
+                            builder.push(" THEN ");
+                            builder.push_bind(next_payload.clone());
+                        }
+                        builder.push(" END, deleted_at = CASE id");
+                        for (id, _, _, deleted_at) in &updates {
+                            builder.push(" WHEN ");
+                            builder.push_bind(id.clone());
+                            builder.push(" THEN ");
+                            builder.push_bind(deleted_at.clone());
+                        }
+                        builder.push(" END WHERE resource = ");
+                        builder.push_bind(resource.to_string());
+                        builder.push(" AND id IN (");
+                        {
+                            let mut separated = builder.separated(", ");
+                            for (id, _, _, _) in &updates {
+                                separated.push_bind(id.clone());
+                            }
+                            separated.push_unseparated(")");
+                        }
+                        builder.push(" AND (");
+                        for (idx, (id, expected, _, _)) in updates.iter().enumerate() {
+                            if idx > 0 {
+                                builder.push(" OR ");
+                            }
+                            builder.push("(id = ");
+                            builder.push_bind(id.clone());
+                            builder.push(" AND payload = ");
+                            builder.push_bind(expected.clone());
+                            builder.push(")");
+                        }
+                        builder.push(")");
+
+                        let result = builder
+                            .build()
+                            .execute(&mut *transaction)
+                            .await
+                            .map_err(map_err)?;
+                        if result.rows_affected() != updates.len() as u64 {
+                            contended = true;
+                            break;
+                        }
+                    }
+
+                    if contended {
+                        drop(transaction);
+                        continue;
+                    }
+
+                    transaction.commit().await.map_err(map_err)?;
+                    let ordered = unique
+                        .iter()
+                        .filter_map(|id| by_id.remove(*id))
+                        .collect();
+                    return Ok(ordered);
                 }
-                transaction.commit().await.map_err(map_err)?;
-                Ok(())
+
+                Err(DataError::Conflict(format!(
+                    "concurrent modification while performing {operation} on {resource}"
+                )))
+            }
+
+            /// Runs a chunked, compare-and-swap batch purge inside a single SQL
+            /// transaction and records purged tombstones in `admin_purged_ids`.
+            pub async fn apply_cas_purges_atomic<R, F>(
+                pool: &Pool,
+                resource: &str,
+                ids: &[String],
+                mut predicate: F,
+            ) -> Result<Vec<R>, DataError>
+            where
+                F: FnMut(&str, &str) -> Result<Option<R>, DataError>,
+            {
+                let mut seen = HashSet::with_capacity(ids.len());
+                let unique: Vec<&str> = ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+                if unique.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                for _ in 0..MAX_TRASH_CAS_ATTEMPTS {
+                    let mut transaction = pool.begin().await.map_err(map_err)?;
+                    let mut by_id: std::collections::HashMap<String, R> =
+                        std::collections::HashMap::new();
+                    let mut contended = false;
+
+                    for chunk in unique.chunks(SQL_BATCH_CHUNK) {
+                        let fetched =
+                            fetch_payloads_by_ids_tx(&mut transaction, resource, chunk).await?;
+                        let mut deletes: Vec<(String, String)> = Vec::new();
+                        for (id, expected) in fetched {
+                            if let Some(output) = predicate(&id, &expected)? {
+                                by_id.insert(id.clone(), output);
+                                deletes.push((id, expected));
+                            }
+                        }
+                        if deletes.is_empty() {
+                            continue;
+                        }
+
+                        // At most SQL_BATCH_CHUNK * 3 + 1 = 301 bind params.
+                        let mut builder = QueryBuilder::<$db>::new(
+                            "DELETE FROM admin_records WHERE resource = ",
+                        );
+                        builder.push_bind(resource.to_string());
+                        builder.push(" AND id IN (");
+                        {
+                            let mut separated = builder.separated(", ");
+                            for (id, _) in &deletes {
+                                separated.push_bind(id.clone());
+                            }
+                            separated.push_unseparated(")");
+                        }
+                        builder.push(" AND (");
+                        for (idx, (id, expected)) in deletes.iter().enumerate() {
+                            if idx > 0 {
+                                builder.push(" OR ");
+                            }
+                            builder.push("(id = ");
+                            builder.push_bind(id.clone());
+                            builder.push(" AND payload = ");
+                            builder.push_bind(expected.clone());
+                            builder.push(")");
+                        }
+                        builder.push(")");
+
+                        let result = builder
+                            .build()
+                            .execute(&mut *transaction)
+                            .await
+                            .map_err(map_err)?;
+                        if result.rows_affected() != deletes.len() as u64 {
+                            contended = true;
+                            break;
+                        }
+
+                        let mut tombstone = QueryBuilder::<$db>::new(
+                            "INSERT INTO admin_purged_ids (resource, id) ",
+                        );
+                        tombstone.push_values(deletes.iter(), |mut row, (id, _)| {
+                            row.push_bind(resource.to_string());
+                            row.push_bind(id.clone());
+                        });
+                        tombstone.push(" ON CONFLICT (resource, id) DO NOTHING");
+                        tombstone
+                            .build()
+                            .execute(&mut *transaction)
+                            .await
+                            .map_err(map_err)?;
+                    }
+
+                    if contended {
+                        drop(transaction);
+                        continue;
+                    }
+
+                    transaction.commit().await.map_err(map_err)?;
+                    let ordered = unique
+                        .iter()
+                        .filter_map(|id| by_id.remove(*id))
+                        .collect();
+                    return Ok(ordered);
+                }
+
+                Err(DataError::Conflict(format!(
+                    "concurrent modification while purging records in {resource}"
+                )))
             }
         }
     };
@@ -654,6 +973,10 @@ fn alias_conflict<T: serde::de::DeserializeOwned>(
 }
 
 const MAX_TRASH_CAS_ATTEMPTS: usize = 8;
+/// Maximum rows processed per SQL `IN` / `CASE` statement inside a batched
+/// transaction. `100 * 7 + 1 = 701` bind parameters stays safely under
+/// SQLite's historical 999-parameter default as well as PostgreSQL's 65,535.
+const SQL_BATCH_CHUNK: usize = 100;
 
 fn deleted_at_of<T: AdminResource>(record: &T) -> Option<String> {
     is_soft_deleted(record).then(|| record.field_value("deleted_at"))
@@ -703,13 +1026,66 @@ where
         }
     }
 
-    async fn cas_delete_payload(&self, key: &str, expected: &str) -> Result<bool, DataError> {
+    async fn cas_purge_payload(&self, key: &str, expected: &str) -> Result<bool, DataError> {
         match &self.pool {
             SqlPool::Sqlite(pool) => {
-                sqlite_ops::delete_if_payload_unchanged(pool, self.resource, key, expected).await
+                sqlite_ops::delete_and_tombstone_if_payload_unchanged(
+                    pool,
+                    self.resource,
+                    key,
+                    expected,
+                )
+                .await
             }
             SqlPool::Postgres(pool) => {
-                postgres_ops::delete_if_payload_unchanged(pool, self.resource, key, expected).await
+                postgres_ops::delete_and_tombstone_if_payload_unchanged(
+                    pool,
+                    self.resource,
+                    key,
+                    expected,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn cas_batch_update<R, F>(
+        &self,
+        ids: &[String],
+        operation: &str,
+        transform: F,
+    ) -> Result<Vec<R>, DataError>
+    where
+        F: FnMut(&str, &str) -> Result<Option<(String, Option<String>, R)>, DataError>,
+    {
+        match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::apply_cas_updates_atomic(pool, self.resource, ids, operation, transform)
+                    .await
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::apply_cas_updates_atomic(
+                    pool,
+                    self.resource,
+                    ids,
+                    operation,
+                    transform,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn cas_batch_purge<R, F>(&self, ids: &[String], predicate: F) -> Result<Vec<R>, DataError>
+    where
+        F: FnMut(&str, &str) -> Result<Option<R>, DataError>,
+    {
+        match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::apply_cas_purges_atomic(pool, self.resource, ids, predicate).await
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::apply_cas_purges_atomic(pool, self.resource, ids, predicate).await
             }
         }
     }
@@ -866,6 +1242,48 @@ where
         }
     }
 
+    async fn update_if_active(&self, id: &RecordId, record: T) -> Result<T, DataError> {
+        if !T::supports_soft_delete() {
+            return self.update(id, record).await;
+        }
+        let key = id.to_string();
+        let payload = serde_json::to_string(&record)
+            .map_err(|error| DataError::Serialization(error.to_string()))?;
+        let deleted_at = deleted_at_of(&record);
+        let updated = match &self.pool {
+            SqlPool::Sqlite(pool) => {
+                sqlite_ops::update_if_active(
+                    pool,
+                    self.resource,
+                    &key,
+                    &payload,
+                    deleted_at.as_deref(),
+                )
+                .await?
+            }
+            SqlPool::Postgres(pool) => {
+                postgres_ops::update_if_active(
+                    pool,
+                    self.resource,
+                    &key,
+                    &payload,
+                    deleted_at.as_deref(),
+                )
+                .await?
+            }
+        };
+        if updated {
+            Ok(record)
+        } else if self.fetch_payload(&key).await?.is_some() {
+            Err(DataError::Conflict(format!(
+                "record #{key} in {} was soft-deleted concurrently",
+                self.resource
+            )))
+        } else {
+            Err(DataError::NotFound(key))
+        }
+    }
+
     async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
         if T::supports_soft_delete() {
             let timestamp = iso_timestamp_now();
@@ -884,23 +1302,27 @@ where
     }
 
     async fn batch_delete(&self, req: &BatchDeleteRequest) -> Result<usize, DataError> {
+        let ids: Vec<String> = req.ids.iter().map(ToString::to_string).collect();
         if T::supports_soft_delete() {
             let timestamp = iso_timestamp_now();
-            let mut seen = HashSet::with_capacity(req.ids.len());
-            let mut moved = 0usize;
-            for id in &req.ids {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                match self.soft_delete_one(id, &timestamp).await {
-                    Ok(()) => moved += 1,
-                    Err(DataError::NotFound(_)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            return Ok(moved);
+            let moved: Vec<()> = self
+                .cas_batch_update(&ids, "batch soft-delete", |_id, expected| {
+                    let mut record: T = serde_json::from_str(expected)
+                        .map_err(|error| DataError::Serialization(error.to_string()))?;
+                    if is_soft_deleted(&record) {
+                        return Ok(None);
+                    }
+                    if !soft_delete_in_place(&mut record, &timestamp) {
+                        return Err(missing_deleted_at_field::<T>());
+                    }
+                    let next_payload = serde_json::to_string(&record)
+                        .map_err(|error| DataError::Serialization(error.to_string()))?;
+                    let deleted_at = deleted_at_of(&record);
+                    Ok(Some((next_payload, deleted_at, ())))
+                })
+                .await?;
+            return Ok(moved.len());
         }
-        let ids: Vec<String> = req.ids.iter().map(ToString::to_string).collect();
         let removed = match &self.pool {
             SqlPool::Sqlite(pool) => sqlite_ops::delete_many(pool, self.resource, &ids).await?,
             SqlPool::Postgres(pool) => postgres_ops::delete_many(pool, self.resource, &ids).await?,
@@ -909,37 +1331,46 @@ where
     }
 
     async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
-        let wanted: std::collections::HashSet<String> =
-            req.ids.iter().map(ToString::to_string).collect();
-        let payloads = match &self.pool {
-            SqlPool::Sqlite(pool) => sqlite_ops::fetch_payloads(pool, self.resource).await?,
-            SqlPool::Postgres(pool) => postgres_ops::fetch_payloads(pool, self.resource).await?,
-        };
-
-        let mut updates: Vec<(String, String, Option<String>)> = Vec::new();
-        for payload in payloads {
-            let Ok(mut record) = serde_json::from_str::<T>(&payload) else {
-                continue;
-            };
-            let id = record.record_id().to_string();
-            if wanted.contains(&id) && record.set_field_value(&req.field, &req.value) {
+        let ids: Vec<String> = req.ids.iter().map(ToString::to_string).collect();
+        let updated: Vec<()> = self
+            .cas_batch_update(&ids, "batch update", |_id, expected| {
+                let mut record: T = match serde_json::from_str(expected) {
+                    Ok(record) => record,
+                    Err(_) => return Ok(None),
+                };
+                if !record.set_field_value(&req.field, &req.value) {
+                    return Ok(None);
+                }
                 let new_payload = serde_json::to_string(&record)
                     .map_err(|error| DataError::Serialization(error.to_string()))?;
                 let deleted_at = deleted_at_of(&record);
-                updates.push((id, new_payload, deleted_at));
-            }
-        }
+                Ok(Some((new_payload, deleted_at, ())))
+            })
+            .await?;
+        Ok(updated.len())
+    }
 
-        let count = updates.len();
-        match &self.pool {
-            SqlPool::Sqlite(pool) => {
-                sqlite_ops::apply_updates(pool, self.resource, &updates).await?
-            }
-            SqlPool::Postgres(pool) => {
-                postgres_ops::apply_updates(pool, self.resource, &updates).await?
-            }
+    async fn batch_update_active(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+        if !T::supports_soft_delete() {
+            return self.batch_update(req).await;
         }
-        Ok(count)
+        let ids: Vec<String> = req.ids.iter().map(ToString::to_string).collect();
+        let updated: Vec<()> = self
+            .cas_batch_update(&ids, "batch update", |_id, expected| {
+                let mut record: T = match serde_json::from_str(expected) {
+                    Ok(record) => record,
+                    Err(_) => return Ok(None),
+                };
+                if is_soft_deleted(&record) || !record.set_field_value(&req.field, &req.value) {
+                    return Ok(None);
+                }
+                let new_payload = serde_json::to_string(&record)
+                    .map_err(|error| DataError::Serialization(error.to_string()))?;
+                let deleted_at = deleted_at_of(&record);
+                Ok(Some((new_payload, deleted_at, ())))
+            })
+            .await?;
+        Ok(updated.len())
     }
 
     async fn restore(&self, id: &RecordId) -> Result<T, DataError> {
@@ -980,19 +1411,21 @@ where
         if !T::supports_soft_delete() {
             return Err(soft_delete_unsupported::<T>("restore"));
         }
-        let mut seen = HashSet::with_capacity(ids.len());
-        let mut restored = Vec::new();
-        for id in ids {
-            if !seen.insert(id.clone()) {
-                continue;
+        let keys: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        self.cas_batch_update(&keys, "batch restore", |_id, expected| {
+            let mut record: T = serde_json::from_str(expected)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            if !is_soft_deleted(&record) {
+                return Ok(None);
             }
-            match self.restore(id).await {
-                Ok(record) => restored.push(record),
-                Err(DataError::NotFound(_) | DataError::Conflict(_)) => {}
-                Err(error) => return Err(error),
+            if !restore_in_place(&mut record) {
+                return Err(missing_deleted_at_field::<T>());
             }
-        }
-        Ok(restored)
+            let next_payload = serde_json::to_string(&record)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            Ok(Some((next_payload, None, record)))
+        })
+        .await
     }
 
     async fn purge(&self, id: &RecordId) -> Result<(), DataError> {
@@ -1012,7 +1445,7 @@ where
                     self.resource
                 )));
             }
-            if self.cas_delete_payload(&key, &expected).await? {
+            if self.cas_purge_payload(&key, &expected).await? {
                 return Ok(());
             }
         }
@@ -1025,19 +1458,16 @@ where
         if !T::supports_soft_delete() {
             return Err(soft_delete_unsupported::<T>("purge"));
         }
-        let mut seen = HashSet::with_capacity(ids.len());
-        let mut purged = Vec::new();
-        for id in ids {
-            if !seen.insert(id.clone()) {
-                continue;
+        let keys: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        self.cas_batch_purge(&keys, |_id, expected| {
+            let record: T = serde_json::from_str(expected)
+                .map_err(|error| DataError::Serialization(error.to_string()))?;
+            if !is_soft_deleted(&record) {
+                return Ok(None);
             }
-            match self.purge(id).await {
-                Ok(()) => purged.push(id.clone()),
-                Err(DataError::NotFound(_) | DataError::Conflict(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(purged)
+            Ok(Some(record.record_id()))
+        })
+        .await
     }
 }
 
@@ -1561,5 +1991,213 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(purged, vec![RecordId::Number(1)]);
+    }
+
+    #[tokio::test]
+    async fn sqlite_batch_trash_operations_roll_back_atomically_on_trigger_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/atomic.db", dir.path().display());
+        let backend = SqlBackend::<SoftTicket>::sqlite(&uri, 1).await.unwrap();
+        backend.ensure_schema().await.unwrap();
+        for id in 1..=250 {
+            backend
+                .create(SoftTicket {
+                    id,
+                    title: format!("row-{id}"),
+                    deleted_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let SqlPool::Sqlite(pool) = backend.pool() else {
+            panic!("expected sqlite pool");
+        };
+        sqlx::query(
+            "CREATE TRIGGER abort_row_205_upd BEFORE UPDATE ON admin_records
+             WHEN NEW.id = '205'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let all_ids: Vec<RecordId> = (1..=250).map(RecordId::Number).collect();
+        // Fails on the 3rd chunk (id 205); chunks 1 and 2 must roll back cleanly.
+        assert!(backend
+            .batch_delete(&BatchDeleteRequest::new(all_ids.clone()))
+            .await
+            .is_err());
+        assert!(!is_soft_deleted(
+            &backend.get_one(&RecordId::Number(1)).await.unwrap()
+        ));
+        assert!(!is_soft_deleted(
+            &backend.get_one(&RecordId::Number(150)).await.unwrap()
+        ));
+
+        sqlx::query("DROP TRIGGER abort_row_205_upd")
+            .execute(pool)
+            .await
+            .unwrap();
+        // Multi-chunk soft-delete now succeeds across all 250 rows.
+        assert_eq!(
+            backend
+                .batch_delete(&BatchDeleteRequest::new(all_ids.clone()))
+                .await
+                .unwrap(),
+            250
+        );
+
+        // Trigger on restore must roll back earlier chunks too.
+        sqlx::query(
+            "CREATE TRIGGER abort_row_205_rst BEFORE UPDATE ON admin_records
+             WHEN NEW.id = '205'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(backend.restore_many(&all_ids).await.is_err());
+        assert!(is_soft_deleted(
+            &backend.get_one(&RecordId::Number(1)).await.unwrap()
+        ));
+        sqlx::query("DROP TRIGGER abort_row_205_rst")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // Trigger on purge must roll back both deletes and tombstones.
+        sqlx::query(
+            "CREATE TRIGGER abort_row_205_del BEFORE DELETE ON admin_records
+             WHEN OLD.id = '205'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(backend.purge_many(&all_ids).await.is_err());
+        assert!(backend.get_one(&RecordId::Number(1)).await.is_ok());
+        sqlx::query("DROP TRIGGER abort_row_205_del")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let purged = backend.purge_many(&all_ids).await.unwrap();
+        assert_eq!(purged.len(), 250);
+    }
+
+    #[tokio::test]
+    async fn sqlite_purged_seed_rows_are_not_resurrected_until_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/seed.db", dir.path().display());
+        let seed_rows = vec![
+            SoftTicket {
+                id: 1,
+                title: "seed-1".into(),
+                deleted_at: String::new(),
+            },
+            SoftTicket {
+                id: 2,
+                title: "seed-2".into(),
+                deleted_at: String::new(),
+            },
+        ];
+        let backend = SqlBackend::<SoftTicket>::sqlite(&uri, 1).await.unwrap();
+        backend.seed_if_missing(&seed_rows).await.unwrap();
+
+        backend.delete(&RecordId::Number(1)).await.unwrap();
+        backend.purge(&RecordId::Number(1)).await.unwrap();
+        backend.delete(&RecordId::Number(2)).await.unwrap();
+        backend.purge_many(&[RecordId::Number(2)]).await.unwrap();
+
+        // Reactivating the profile calls `seed_if_missing` again; neither row returns.
+        backend.seed_if_missing(&seed_rows).await.unwrap();
+        assert!(matches!(
+            backend.get_one(&RecordId::Number(1)).await,
+            Err(DataError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.get_one(&RecordId::Number(2)).await,
+            Err(DataError::NotFound(_))
+        ));
+
+        // Explicitly creating id 1 clears its tombstone.
+        backend
+            .create(SoftTicket {
+                id: 1,
+                title: "recreated".into(),
+                deleted_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.get_one(&RecordId::Number(1)).await.unwrap().title,
+            "recreated"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_update_if_active_and_batch_update_active_skip_soft_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("sqlite://{}/active.db", dir.path().display());
+        let backend = SqlBackend::<SoftTicket>::sqlite(&uri, 1).await.unwrap();
+        backend.ensure_schema().await.unwrap();
+        for id in 1..=2 {
+            backend
+                .create(SoftTicket {
+                    id,
+                    title: format!("initial-{id}"),
+                    deleted_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        backend.delete(&RecordId::Number(1)).await.unwrap();
+
+        let err = backend
+            .update_if_active(
+                &RecordId::Number(1),
+                SoftTicket {
+                    id: 1,
+                    title: "stale".into(),
+                    deleted_at: String::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataError::Conflict(_)));
+        assert!(is_soft_deleted(
+            &backend.get_one(&RecordId::Number(1)).await.unwrap()
+        ));
+
+        let missing = backend
+            .update_if_active(
+                &RecordId::Number(99),
+                SoftTicket {
+                    id: 99,
+                    title: "missing".into(),
+                    deleted_at: String::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, DataError::NotFound(_)));
+
+        let updated = backend
+            .batch_update_active(&BatchUpdateRequest {
+                ids: vec![RecordId::Number(1), RecordId::Number(2)],
+                field: "title".into(),
+                value: "bulk".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(
+            backend.get_one(&RecordId::Number(1)).await.unwrap().title,
+            "initial-1"
+        );
+        assert_eq!(
+            backend.get_one(&RecordId::Number(2)).await.unwrap().title,
+            "bulk"
+        );
     }
 }
