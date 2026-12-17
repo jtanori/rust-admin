@@ -241,6 +241,33 @@ impl GetListParams {
         };
         self
     }
+
+    /// Selects the soft-delete view carried in
+    /// [`crate::querying::TRASH_FILTER_KEY`]. `ActiveOnly` (the default) removes
+    /// the key so default query envelopes and cache keys stay unchanged.
+    pub fn with_trash(mut self, trash: crate::trash::TrashFilter) -> Self {
+        if trash == crate::trash::TrashFilter::ActiveOnly {
+            self.filter.fields.remove(crate::querying::TRASH_FILTER_KEY);
+        } else {
+            self.filter.fields.insert(
+                crate::querying::TRASH_FILTER_KEY.to_string(),
+                serde_json::Value::String(trash.key().to_string()),
+            );
+        }
+        self
+    }
+
+    /// Extracts the soft-delete view stored in
+    /// [`crate::querying::TRASH_FILTER_KEY`], defaulting to
+    /// [`crate::trash::TrashFilter::ActiveOnly`].
+    pub fn trash_filter(&self) -> crate::trash::TrashFilter {
+        self.filter
+            .fields
+            .get(crate::querying::TRASH_FILTER_KEY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::trash::TrashFilter::from_key)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -330,11 +357,12 @@ impl From<&GetListParams> for RestListQuery {
             sort_order: None,
             sorts: Vec::new(),
             search: params.filter.search.clone(),
-            trash: crate::trash::TrashFilter::ActiveOnly,
+            trash: params.trash_filter(),
             filters: params
                 .filter
                 .fields
                 .iter()
+                .filter(|(key, _)| key.as_str() != crate::querying::TRASH_FILTER_KEY)
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         };
@@ -355,10 +383,12 @@ impl RestListQuery {
                 fields: self
                     .filters
                     .iter()
+                    .filter(|(k, _)| k.as_str() != crate::querying::TRASH_FILTER_KEY)
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
             },
-        };
+        }
+        .with_trash(self.trash);
         params.set_sorts(self.sort_chain());
         params
     }
@@ -433,5 +463,42 @@ mod tests {
         assert_eq!(back.pagination, params.pagination);
         assert_eq!(back.sort, params.sort);
         assert_eq!(back.filter.search, params.filter.search);
+        assert_eq!(back.trash_filter(), crate::trash::TrashFilter::ActiveOnly);
+        assert!(back
+            .filter
+            .fields
+            .get(crate::querying::TRASH_FILTER_KEY)
+            .is_none());
+    }
+
+    #[test]
+    fn rest_query_round_trips_trash_filter_without_leaking_field() {
+        use crate::querying::TRASH_FILTER_KEY;
+        use crate::trash::TrashFilter;
+
+        let mut params = GetListParams::default().with_trash(TrashFilter::DeletedOnly);
+        params
+            .filter
+            .fields
+            .insert("status".into(), serde_json::json!("Active"));
+
+        let wire = RestListQuery::from(&params);
+        assert_eq!(wire.trash, TrashFilter::DeletedOnly);
+        assert!(!wire.filters.contains_key(TRASH_FILTER_KEY));
+        assert_eq!(
+            wire.filters.get("status"),
+            Some(&serde_json::json!("Active"))
+        );
+
+        let back = wire.to_get_list_params();
+        assert_eq!(back.trash_filter(), TrashFilter::DeletedOnly);
+        assert_eq!(
+            back.filter.fields.get("status"),
+            Some(&serde_json::json!("Active"))
+        );
+
+        let cleared = back.with_trash(TrashFilter::ActiveOnly);
+        assert_eq!(cleared.trash_filter(), TrashFilter::ActiveOnly);
+        assert!(!cleared.filter.fields.contains_key(TRASH_FILTER_KEY));
     }
 }

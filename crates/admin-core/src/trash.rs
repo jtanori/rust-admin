@@ -69,6 +69,39 @@ pub fn restore_in_place<T: AdminResource>(record: &mut T) -> bool {
     record.set_field_value("deleted_at", "")
 }
 
+/// Formats a Unix-epoch timestamp (milliseconds) as RFC-3339 / ISO-8601 UTC
+/// (`YYYY-MM-DDTHH:MM:SSZ`) without pulling in `chrono`.
+pub fn format_utc_timestamp_ms(epoch_ms: u64) -> String {
+    let total_secs = epoch_ms / 1_000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let (year, month, day) = crate::calendar::civil_from_days(days);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Returns the current UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SSZ`,
+/// suitable for populating a soft-delete `deleted_at` field.
+pub fn iso_timestamp_now() -> String {
+    #[cfg(target_arch = "wasm32")]
+    let ms = {
+        let now = js_sys::Date::now();
+        if now.is_finite() && now >= 0.0 {
+            now as u64
+        } else {
+            0
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0);
+    format_utc_timestamp_ms(ms)
+}
+
 /// Permanently removes a record from a local collection.
 #[inline]
 pub fn permanently_purge<T: AdminResource>(records: &mut Vec<T>, id: &RecordId) {
@@ -175,5 +208,21 @@ mod tests {
             assert_eq!(TrashFilter::from_key(filter.key()), Some(filter));
         }
         assert_eq!(TrashFilter::default(), TrashFilter::ActiveOnly);
+    }
+
+    #[test]
+    fn format_utc_timestamp_handles_epoch_and_leap_dates() {
+        assert_eq!(format_utc_timestamp_ms(0), "1970-01-01T00:00:00Z");
+        // 2026-01-02T03:04:05Z = 20455 days * 86400 + 3*3600 + 4*60 + 5 = 1_767_323_045 s
+        assert_eq!(
+            format_utc_timestamp_ms(1_767_323_045_999),
+            "2026-01-02T03:04:05Z"
+        );
+        // 2024-02-29T23:59:59Z = 1_709_251_199 s
+        assert_eq!(
+            format_utc_timestamp_ms(1_709_251_199_000),
+            "2024-02-29T23:59:59Z"
+        );
+        assert!(iso_timestamp_now().ends_with('Z'));
     }
 }

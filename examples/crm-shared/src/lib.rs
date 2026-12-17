@@ -6,6 +6,9 @@
 //! The definitions below are the *single* source of truth: the generated forms,
 //! columns, validation rules and Kanban metadata all derive from these structs.
 
+use admin_core::trash::{
+    is_soft_deleted, iso_timestamp_now, restore_in_place, soft_delete_in_place,
+};
 use admin_core::{
     apply_list_query_refs, AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError,
     DataProvider, GetListParams, GetListResult, RecordId, RestListQuery, SharedProvider,
@@ -13,6 +16,7 @@ use admin_core::{
 use admin_leptos::AdminResource;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 
@@ -46,6 +50,10 @@ pub struct Customer {
         select = "Active:Active,Pending:Pending,Inactive:Inactive"
     )]
     pub status: String,
+
+    #[admin(soft_delete)]
+    #[serde(default)]
+    pub deleted_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, AdminResource)]
@@ -75,6 +83,10 @@ pub struct Product {
         select = "Active:In Stock,Pending:Low Stock,Inactive:Out of Stock"
     )]
     pub status: String,
+
+    #[admin(soft_delete)]
+    #[serde(default)]
+    pub deleted_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, AdminResource)]
@@ -114,6 +126,10 @@ pub struct Order {
 
     #[admin(label = "Placed On", sortable)]
     pub placed_on: String,
+
+    #[admin(soft_delete)]
+    #[serde(default)]
+    pub deleted_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, AdminResource)]
@@ -134,6 +150,10 @@ pub struct Category {
 
     #[admin(label = "Status", sortable, select = "Active:Active,Archived:Archived")]
     pub status: String,
+
+    #[admin(soft_delete)]
+    #[serde(default)]
+    pub deleted_at: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +184,7 @@ pub fn seed_customers(count: u64) -> Vec<Customer> {
             email: format!("user{index:06}@enterprise.io"),
             company: COMPANIES[(index as usize) % COMPANIES.len()].to_string(),
             status: STATUSES[(index as usize) % STATUSES.len()].to_string(),
+            deleted_at: String::new(),
         })
         .collect()
 }
@@ -176,6 +197,7 @@ pub fn seed_products(count: u64) -> Vec<Product> {
             category: CATEGORIES[(index as usize) % CATEGORIES.len()].to_string(),
             price: format!("${}.00", (index % 50 + 1) * 99),
             status: STATUSES[(index as usize) % STATUSES.len()].to_string(),
+            deleted_at: String::new(),
         })
         .collect()
 }
@@ -203,6 +225,7 @@ pub fn seed_orders(count: u64) -> Vec<Order> {
             total_amount: format!("${}.00", (index % 20 + 1) * 250),
             status: STATUSES[(index as usize) % STATUSES.len()].to_string(),
             placed_on: order_date(index),
+            deleted_at: String::new(),
         })
         .collect()
 }
@@ -220,6 +243,7 @@ pub fn seed_categories() -> Vec<Category> {
             parent_id: None,
             product_count: 0,
             status: "Active".into(),
+            deleted_at: String::new(),
         });
         id += 1;
 
@@ -231,6 +255,7 @@ pub fn seed_categories() -> Vec<Category> {
                 parent_id: Some(root_id),
                 product_count: 0,
                 status: "Active".into(),
+                deleted_at: String::new(),
             });
             id += 1;
 
@@ -251,6 +276,7 @@ pub fn seed_categories() -> Vec<Category> {
                         "Active"
                     }
                     .into(),
+                    deleted_at: String::new(),
                 });
                 id += 1;
             }
@@ -298,9 +324,13 @@ trait ResourceStore: Send + Sync {
         id: &RecordId,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, DataError>;
-    fn delete(&self, id: &RecordId) -> bool;
+    fn delete(&self, id: &RecordId) -> Result<(), DataError>;
     fn batch_update(&self, request: &BatchUpdateRequest) -> usize;
-    fn batch_delete(&self, request: &BatchDeleteRequest) -> usize;
+    fn batch_delete(&self, request: &BatchDeleteRequest) -> Result<usize, DataError>;
+    fn restore(&self, id: &RecordId) -> Result<serde_json::Value, DataError>;
+    fn restore_many(&self, ids: &[RecordId]) -> Result<usize, DataError>;
+    fn purge(&self, id: &RecordId) -> Result<(), DataError>;
+    fn purge_many(&self, ids: &[RecordId]) -> Result<usize, DataError>;
 }
 
 struct TypedStore<T> {
@@ -371,11 +401,31 @@ where
         serde_json::to_value(&updated).map_err(|error| DataError::Serialization(error.to_string()))
     }
 
-    fn delete(&self, id: &RecordId) -> bool {
+    fn delete(&self, id: &RecordId) -> Result<(), DataError> {
         let mut rows = self.write();
+        if T::supports_soft_delete() {
+            let Some(slot) = rows.iter_mut().find(|row| row.record_id() == *id) else {
+                return Err(DataError::NotFound(id.to_string()));
+            };
+            if is_soft_deleted(slot) {
+                return Err(DataError::NotFound(id.to_string()));
+            }
+            let timestamp = iso_timestamp_now();
+            if !soft_delete_in_place(slot, &timestamp) {
+                return Err(DataError::Custom(format!(
+                    "resource '{}' declares soft delete without a writable `deleted_at` field",
+                    T::RESOURCE_NAME
+                )));
+            }
+            return Ok(());
+        }
         let before = rows.len();
         rows.retain(|row| row.record_id() != *id);
-        rows.len() != before
+        if rows.len() == before {
+            Err(DataError::NotFound(id.to_string()))
+        } else {
+            Ok(())
+        }
     }
 
     fn batch_update(&self, request: &BatchUpdateRequest) -> usize {
@@ -391,11 +441,122 @@ where
         updated
     }
 
-    fn batch_delete(&self, request: &BatchDeleteRequest) -> usize {
+    fn batch_delete(&self, request: &BatchDeleteRequest) -> Result<usize, DataError> {
+        let wanted: HashSet<&RecordId> = request.ids.iter().collect();
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        let mut rows = self.write();
+        if T::supports_soft_delete() {
+            let timestamp = iso_timestamp_now();
+            let mut moved = 0usize;
+            for row in rows.iter_mut() {
+                if wanted.contains(&row.record_id()) && !is_soft_deleted(row) {
+                    if !soft_delete_in_place(row, &timestamp) {
+                        return Err(DataError::Custom(format!(
+                            "resource '{}' declares soft delete without a writable `deleted_at` field",
+                            T::RESOURCE_NAME
+                        )));
+                    }
+                    moved += 1;
+                }
+            }
+            return Ok(moved);
+        }
+        let before = rows.len();
+        rows.retain(|row| !wanted.contains(&row.record_id()));
+        Ok(before - rows.len())
+    }
+
+    fn restore(&self, id: &RecordId) -> Result<serde_json::Value, DataError> {
+        if !T::supports_soft_delete() {
+            return Err(DataError::Custom(format!(
+                "restore is not supported for '{}'",
+                T::RESOURCE_NAME
+            )));
+        }
+        let mut rows = self.write();
+        let Some(slot) = rows.iter_mut().find(|row| row.record_id() == *id) else {
+            return Err(DataError::NotFound(id.to_string()));
+        };
+        if !is_soft_deleted(slot) {
+            return Err(DataError::Conflict(format!(
+                "record #{id} in {} is not in the recycle bin",
+                T::RESOURCE_NAME
+            )));
+        }
+        if !restore_in_place(slot) {
+            return Err(DataError::Custom(format!(
+                "resource '{}' declares soft delete without a writable `deleted_at` field",
+                T::RESOURCE_NAME
+            )));
+        }
+        serde_json::to_value(&*slot).map_err(|error| DataError::Serialization(error.to_string()))
+    }
+
+    fn restore_many(&self, ids: &[RecordId]) -> Result<usize, DataError> {
+        if !T::supports_soft_delete() {
+            return Err(DataError::Custom(format!(
+                "restore is not supported for '{}'",
+                T::RESOURCE_NAME
+            )));
+        }
+        let wanted: HashSet<&RecordId> = ids.iter().collect();
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        let mut rows = self.write();
+        let mut restored = 0usize;
+        for row in rows.iter_mut() {
+            if wanted.contains(&row.record_id()) && is_soft_deleted(row) {
+                if !restore_in_place(row) {
+                    return Err(DataError::Custom(format!(
+                        "resource '{}' declares soft delete without a writable `deleted_at` field",
+                        T::RESOURCE_NAME
+                    )));
+                }
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    fn purge(&self, id: &RecordId) -> Result<(), DataError> {
+        if !T::supports_soft_delete() {
+            return Err(DataError::Custom(format!(
+                "purge is not supported for '{}'",
+                T::RESOURCE_NAME
+            )));
+        }
+        let mut rows = self.write();
+        let Some(position) = rows.iter().position(|row| row.record_id() == *id) else {
+            return Err(DataError::NotFound(id.to_string()));
+        };
+        if !is_soft_deleted(&rows[position]) {
+            return Err(DataError::Conflict(format!(
+                "record #{id} in {} is active and cannot be purged; soft-delete it first",
+                T::RESOURCE_NAME
+            )));
+        }
+        rows.remove(position);
+        Ok(())
+    }
+
+    fn purge_many(&self, ids: &[RecordId]) -> Result<usize, DataError> {
+        if !T::supports_soft_delete() {
+            return Err(DataError::Custom(format!(
+                "purge is not supported for '{}'",
+                T::RESOURCE_NAME
+            )));
+        }
+        let wanted: HashSet<&RecordId> = ids.iter().collect();
+        if wanted.is_empty() {
+            return Ok(0);
+        }
         let mut rows = self.write();
         let before = rows.len();
-        rows.retain(|row| !request.ids.contains(&row.record_id()));
-        before - rows.len()
+        rows.retain(|row| !(wanted.contains(&row.record_id()) && is_soft_deleted(row)));
+        Ok(before - rows.len())
     }
 }
 
@@ -518,11 +679,7 @@ impl DataProvider for MemoryDataProvider {
 
     async fn delete(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
         self.check_chaos()?;
-        if self.store(resource)?.delete(id) {
-            Ok(())
-        } else {
-            Err(DataError::NotFound(id.to_string()))
-        }
+        self.store(resource)?.delete(id)
     }
 
     async fn get_many_raw(
@@ -539,7 +696,31 @@ impl DataProvider for MemoryDataProvider {
         request: &BatchDeleteRequest,
     ) -> Result<usize, DataError> {
         self.check_chaos()?;
-        Ok(self.store(resource)?.batch_delete(request))
+        self.store(resource)?.batch_delete(request)
+    }
+
+    async fn restore_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<serde_json::Value, DataError> {
+        self.check_chaos()?;
+        self.store(resource)?.restore(id)
+    }
+
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        self.check_chaos()?;
+        self.store(resource)?.restore_many(ids)
+    }
+
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        self.check_chaos()?;
+        self.store(resource)?.purge(id)
+    }
+
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        self.check_chaos()?;
+        self.store(resource)?.purge_many(ids)
     }
 
     async fn update_many(
@@ -606,6 +787,7 @@ mod tests {
             email: "not-an-email".into(),
             company: String::new(),
             status: "Active".into(),
+            deleted_at: String::new(),
         };
         let errors = Customer::validate_resource(&invalid).unwrap_err();
         assert!(errors.contains_key("name"));
@@ -618,6 +800,7 @@ mod tests {
             email: "ada@acme.io".into(),
             company: "Acme".into(),
             status: "Active".into(),
+            deleted_at: String::new(),
         };
         assert!(Customer::validate_resource(&valid).is_ok());
     }
@@ -723,6 +906,7 @@ mod tests {
                 email: "chaos@acme.io".into(),
                 company: "Acme Corp".into(),
                 status: "Active".into(),
+                deleted_at: String::new(),
             },
         ));
         assert!(update.is_err());
@@ -819,5 +1003,99 @@ mod tests {
 
         assert_eq!(page.total, 5);
         assert!(page.data.iter().all(|order| order.customer_id == 1));
+    }
+
+    #[test]
+    fn crm_resources_enable_soft_delete_and_hide_deleted_at_column() {
+        use admin_core::trash::TrashFilter;
+        use admin_core::DataProviderExt;
+
+        assert!(Customer::supports_soft_delete());
+        assert!(Product::supports_soft_delete());
+        assert!(Order::supports_soft_delete());
+        assert!(Category::supports_soft_delete());
+        assert!(!Customer::columns().iter().any(|c| c.key == "deleted_at"));
+
+        let mut provider = MemoryDataProvider::default();
+        provider.register(seed_customers(3));
+
+        let serialized = serde_json::to_value(&seed_customers(1)[0]).unwrap();
+        assert!(
+            serialized.get("deleted_at").is_some(),
+            "deleted_at must be serialized even when empty so PUT merges can clear it"
+        );
+
+        futures::executor::block_on(async {
+            provider
+                .delete("customers", &RecordId::Number(1))
+                .await
+                .unwrap();
+            let active = provider
+                .get_list::<Customer>("customers", GetListParams::new(1, 10))
+                .await
+                .unwrap();
+            assert_eq!(active.total, 2);
+
+            let trashed = provider
+                .get_list::<Customer>(
+                    "customers",
+                    GetListParams::new(1, 10).with_trash(TrashFilter::DeletedOnly),
+                )
+                .await
+                .unwrap();
+            assert_eq!(trashed.total, 1);
+            assert_eq!(trashed.data[0].id, 1);
+
+            let restored = provider
+                .restore::<Customer>("customers", &RecordId::Number(1))
+                .await
+                .unwrap();
+            assert!(restored.deleted_at.is_empty());
+
+            assert!(matches!(
+                provider.purge("customers", &RecordId::Number(1)).await,
+                Err(DataError::Conflict(_))
+            ));
+
+            assert_eq!(
+                provider
+                    .delete_many(
+                        "customers",
+                        &BatchDeleteRequest::new(vec![RecordId::Number(2), RecordId::Number(3)]),
+                    )
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                provider
+                    .purge_many(
+                        "customers",
+                        &[
+                            RecordId::Number(2),
+                            RecordId::Number(2),
+                            RecordId::Number(1)
+                        ],
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            provider
+                .purge("customers", &RecordId::Number(3))
+                .await
+                .unwrap();
+            assert_eq!(
+                provider
+                    .get_list::<Customer>(
+                        "customers",
+                        GetListParams::new(1, 10).with_trash(TrashFilter::All),
+                    )
+                    .await
+                    .unwrap()
+                    .total,
+                1
+            );
+        });
     }
 }

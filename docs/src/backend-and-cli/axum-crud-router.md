@@ -1,6 +1,6 @@
 # The Axum CRUD router
 
-`admin-axum` turns any `AdminResource` into eight REST endpoints and an SSE stream.
+`admin-axum` turns any `AdminResource` into twelve REST endpoints (CRUD, batch update/delete, and soft-delete restore/purge) plus an SSE stream.
 
 ## Mount it
 
@@ -31,15 +31,19 @@ async fn main() {
 
 | Method | Path | Behaviour |
 | :--- | :--- | :--- |
-| `GET` | `/api/{res}` | search + sort + paginate, returns `{ data, total }` |
+| `GET` | `/api/{res}` | search + sort + paginate (`?trash=deleted\|all` requires Admin), returns `{ data, total }` |
 | `POST` | `/api/{res}` | create (Editor/Admin) |
 | `GET` | `/api/{res}/many?ids=1,2` | batched fetch (`DataLoader`) |
 | `POST` | `/api/{res}/batch-update` | atomic field update (Editor/Admin) |
-| `POST` | `/api/{res}/batch-delete` | atomic delete (Admin) |
-| `GET` | `/api/{res}/{id}` | read one |
-| `PUT` | `/api/{res}/{id}` | update (Editor/Admin) |
-| `DELETE` | `/api/{res}/{id}` | delete (Admin) |
-| `GET` | `/api/events/live-stream` | SSE deltas for all resources |
+| `POST` | `/api/{res}/batch-delete` | atomic delete (soft-delete when enabled) (Admin) |
+| `POST` | `/api/{res}/batch-restore` | restore multiple soft-deleted records (Admin, `501` if disabled) |
+| `POST` | `/api/{res}/batch-purge` | permanently purge multiple soft-deleted records (Admin, `501` if disabled) |
+| `GET` | `/api/{res}/{id}` | read one (soft-deleted rows return `404` to non-admins) |
+| `PUT` | `/api/{res}/{id}` | update (Editor/Admin; non-admins cannot mutate soft-deleted state) |
+| `DELETE` | `/api/{res}/{id}` | delete (soft-delete when enabled) (Admin) |
+| `POST` | `/api/{res}/{id}/restore` | restore one soft-deleted record (Admin, `409` if active, `501` if disabled) |
+| `DELETE` | `/api/{res}/{id}/purge` | permanently purge one soft-deleted record (Admin, `409` if active, `501` if disabled) |
+| `GET` | `/api/events/live-stream` | SSE deltas for all resources (soft-deleted rows emit `Deleted` without payload) |
 | `POST` | `/api/_rpc` | custom action dispatch (Editor/Admin, `with_rpc_provider`) |
 
 ## Custom actions (`POST /api/_rpc`)
@@ -181,6 +185,29 @@ x-admin-role: Editor
 
 `batch-delete` returns the number of removed rows and emits one `Deleted` delta per
 ID.
+
+On `SqlBackend`, soft-delete `batch-delete`, `batch-restore`, `batch-purge`, and
+`batch-update` execute inside a single transaction using chunked compare-and-swap
+statements (100 rows per statement), so any terminal error rolls back the entire
+batch (and transient SQLite lock/busy/snapshot or PostgreSQL
+serialization/deadlock errors retry cleanly). `purge` and `batch-purge` also
+record tombstones in `admin_purged_ids` inside the same transaction so
+reactivating a SQL profile does not re-seed purged demo rows (explicitly
+creating a record with the same ID clears its tombstone). Permanent purge is
+intentionally irreversible; the built-in `admin-leptos` UI displays a
+confirmation dialog, writes a `Purge`/`BulkPurge` audit event, and prunes stale
+undo entries referencing the purged IDs (API callers invoking the raw HTTP
+endpoints directly must supply their own confirmation and audit workflow), while
+soft-delete and restore remain undoable in the UI.
+
+`GET /api/{res}`, `GET /api/{res}/many`, and `GET /api/{res}/{id}` emit an
+opaque `x-admin-backend-generation` response header (exposed by `session_cors`
+and the default development CORS layer) that advances on every
+`SwitchableBackend::swap`. Sending it back on `DELETE`, `batch-delete`,
+`restore`, `batch-restore`, `purge`, or `batch-purge` validates the active
+backend under the read guard and fails with `409 Conflict` (carrying the fresh
+header) if another administrator switched profiles while the request was in
+flight.
 
 ## Testing the router
 

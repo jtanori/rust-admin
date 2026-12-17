@@ -13,6 +13,7 @@ pub fn BulkActionToolbar(
     #[prop(into)] can_edit: Signal<bool>,
     #[prop(into)] can_delete: Signal<bool>,
     #[prop(optional, into)] delete_blocked: Option<Signal<Option<&'static str>>>,
+    #[prop(optional, into)] delete_label: Option<String>,
     on_select_all_filtered: Callback<usize>,
     on_clear_selection: Callback<()>,
     on_bulk_update_field: Callback<(String, String)>,
@@ -33,6 +34,7 @@ pub fn BulkActionToolbar(
 
     let fields = select_fields.clone();
     let fields_for_lookup = select_fields;
+    let delete_label = StoredValue::new(delete_label.unwrap_or_else(|| "🗑 Delete Selected".into()));
 
     view! {
         {move || {
@@ -158,11 +160,13 @@ pub fn BulkActionToolbar(
                     >
                         {move || {
                             if !can_delete.get() {
-                                "🔒 Delete (Admin)"
+                                "🔒 Delete (Admin)".to_string()
+                            } else if let Some(reason) =
+                                delete_blocked.and_then(|signal| signal.get())
+                            {
+                                reason.to_string()
                             } else {
-                                delete_blocked
-                                    .and_then(|signal| signal.get())
-                                    .unwrap_or("🗑 Delete Selected")
+                                delete_label.get_value()
                             }
                         }}
                     </Button>

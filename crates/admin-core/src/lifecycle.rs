@@ -8,16 +8,18 @@
 //! | `before_create` | `create_raw` | FIFO before `inner`; first `Err` aborts before calling `inner`. |
 //! | `after_read` | `get_one_raw`, `get_list_raw`, `get_many_raw`, `get_many_reference_raw` | FIFO once per returned record; first `Err` aborts. Does **not** run on `create_raw` or `update_raw` responses. |
 //! | `before_update` | `update_raw` | FIFO before `inner`; first `Err` aborts before calling `inner`. Does **not** run on `update_many`, because [`BatchUpdateRequest`] carries a single `(field, value)` patch rather than per-record JSON payloads. |
-//! | `before_delete` | `delete`, `delete_many`, `delete_many_in_epoch` | FIFO per ID before `inner`; for bulk deletes, every ID is checked before calling `inner` so a failure aborts the whole batch. `delete_many_in_epoch` checks `source_epoch()` before running hooks. |
+//! | `before_delete` | `delete`, `delete_in_epoch`, `delete_many`, `delete_many_in_epoch`, `purge`, `purge_in_epoch`, `purge_many`, `purge_many_in_epoch` | FIFO per ID before `inner`; for bulk operations, every ID is checked before calling `inner` so a failure aborts the whole batch. `*_in_epoch` checks `source_epoch()` before running hooks. |
 //!
-//! `source_epoch`, `update_many`, and `invoke_rpc_raw` delegate directly to
-//! the wrapped provider.
+//! `source_epoch`, `update_many`, `restore*`, and `invoke_rpc_raw` delegate
+//! directly to the wrapped provider (`after_read` does not run on `restore*`).
 //!
 //! Hooks are synchronous closures (`Send + Sync + 'static`) so wrapping a
 //! `Send + Sync` provider still yields a [`crate::SharedProvider`], and large
 //! list reads avoid allocating a boxed future per row.
 
-use crate::data_provider::{source_epoch_mismatch_error, DataError, DataProvider};
+use crate::data_provider::{
+    source_epoch_mismatch_error, source_epoch_mismatch_for, DataError, DataProvider,
+};
 use crate::types::{
     BatchDeleteRequest, BatchUpdateRequest, GetListParams, GetListResult, RecordId,
 };
@@ -118,11 +120,12 @@ impl<P> LifecycleDataProvider<P> {
     }
 
     /// Appends a hook executed in registration order before `delete`,
-    /// `delete_many`, and `delete_many_in_epoch`.
+    /// `delete_in_epoch`, `delete_many`, `delete_many_in_epoch`, `purge`,
+    /// `purge_in_epoch`, `purge_many`, and `purge_many_in_epoch`.
     ///
-    /// For bulk deletes, every ID is validated before invoking the underlying
-    /// batch delete so a failing hook prevents partial deletions. For
-    /// `delete_many_in_epoch`, `source_epoch()` is checked before hooks run.
+    /// For bulk operations, every ID is validated before invoking the
+    /// underlying batch call so a failing hook prevents partial deletions. For
+    /// `*_in_epoch`, `source_epoch()` is checked before hooks run.
     pub fn before_delete<F>(mut self, hook: F) -> Self
     where
         F: Fn(&str, &RecordId) -> Result<(), DataError> + Send + Sync + 'static,
@@ -266,6 +269,97 @@ impl<P: DataProvider> DataProvider for LifecycleDataProvider<P> {
         self.run_before_delete_many(resource, &req.ids)?;
         self.inner
             .delete_many_in_epoch(resource, req, expected_epoch)
+            .await
+    }
+
+    async fn delete_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        if self.inner.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("delete"));
+        }
+        self.run_before_delete(resource, id)?;
+        self.inner
+            .delete_in_epoch(resource, id, expected_epoch)
+            .await
+    }
+
+    async fn restore_raw(&self, resource: &str, id: &RecordId) -> Result<Value, DataError> {
+        self.inner.restore_raw(resource, id).await
+    }
+
+    async fn restore_in_epoch_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<Value, DataError> {
+        if self.inner.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("restore"));
+        }
+        self.inner
+            .restore_in_epoch_raw(resource, id, expected_epoch)
+            .await
+    }
+
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        self.inner.restore_many(resource, ids).await
+    }
+
+    async fn restore_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        if self.inner.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("restore"));
+        }
+        self.inner
+            .restore_many_in_epoch(resource, ids, expected_epoch)
+            .await
+    }
+
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        self.run_before_delete(resource, id)?;
+        self.inner.purge(resource, id).await
+    }
+
+    async fn purge_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        if self.inner.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("purge"));
+        }
+        self.run_before_delete(resource, id)?;
+        self.inner
+            .purge_in_epoch(resource, id, expected_epoch)
+            .await
+    }
+
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        self.run_before_delete_many(resource, ids)?;
+        self.inner.purge_many(resource, ids).await
+    }
+
+    async fn purge_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        if self.inner.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("purge"));
+        }
+        self.run_before_delete_many(resource, ids)?;
+        self.inner
+            .purge_many_in_epoch(resource, ids, expected_epoch)
             .await
     }
 
@@ -774,6 +868,61 @@ mod tests {
                 "d2:orders:5",
                 "inner:delete_many_in_epoch:orders:2:3",
             ]
+        );
+    }
+
+    #[test]
+    fn lifecycle_runs_before_delete_for_purge_and_delete_in_epoch() {
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stub = StubProvider::with_events(events.clone(), Vec::new());
+        stub.epoch.store(5, Ordering::SeqCst);
+        let events_hook = events.clone();
+        let provider = LifecycleDataProvider::new(stub).before_delete(move |resource, id| {
+            events_hook
+                .lock()
+                .unwrap()
+                .push(format!("hook:{resource}:{id}"));
+            if *id == RecordId::Number(9) {
+                Err(DataError::Custom("blocked".into()))
+            } else {
+                Ok(())
+            }
+        });
+
+        // Wrong epoch skips before_delete hooks entirely.
+        assert!(
+            block_on_ready(provider.delete_in_epoch("items", &RecordId::Number(1), 4)).is_err()
+        );
+        assert!(block_on_ready(provider.purge_in_epoch("items", &RecordId::Number(1), 4)).is_err());
+        assert!(
+            block_on_ready(provider.purge_many_in_epoch("items", &[RecordId::Number(1)], 4))
+                .is_err()
+        );
+        assert!(events.lock().unwrap().is_empty());
+
+        // Matching epoch executes hooks.
+        block_on_ready(provider.delete_in_epoch("items", &RecordId::Number(1), 5)).unwrap();
+        // Blocked id aborts purge and purge_many before calling inner.
+        assert!(block_on_ready(provider.purge("items", &RecordId::Number(9))).is_err());
+        assert!(block_on_ready(
+            provider.purge_many("items", &[RecordId::Number(2), RecordId::Number(9)])
+        )
+        .is_err());
+        // Allowed purge hits inner (default unsupported error).
+        assert!(block_on_ready(provider.purge("items", &RecordId::Number(3))).is_err());
+        // Restore skips before_delete.
+        let _ = block_on_ready(provider.restore_raw("items", &RecordId::Number(3)));
+
+        let log = events.lock().unwrap().clone();
+        assert!(log.contains(&"hook:items:1".to_string()));
+        assert!(log.contains(&"hook:items:2".to_string()));
+        assert!(log.contains(&"hook:items:9".to_string()));
+        assert!(log.contains(&"hook:items:3".to_string()));
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.as_str() == "hook:items:3")
+                .count(),
+            1
         );
     }
 }
