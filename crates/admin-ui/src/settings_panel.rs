@@ -106,10 +106,11 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     let preferences = RwSignal::new(initial_preferences);
 
     // Keep the Locale select aligned if the user switches language from the
-    // header `<LocalesMenuButton />` while this panel stays mounted. Skip
-    // mirroring when the controller is unpersisted so a preview-only language
-    // switch cannot leak into subsequent unrelated preference saves.
-    if let Some(controller) = i18n.filter(crate::i18n::I18nController::persists) {
+    // header `<LocalesMenuButton />` while this panel stays mounted. Mirror
+    // unpersisted controllers too so the select and "Reset to defaults" stay in
+    // sync with the active preview locale; the save path below keeps preview
+    // locales out of browser storage.
+    if let Some(controller) = i18n {
         Effect::new(move |_| {
             let active_id = controller.locale.get().id();
             let differs = preferences
@@ -123,18 +124,19 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         });
     }
 
-    let persist = move |mut next: WorkspacePreferences| {
+    let persist = move |mut next: WorkspacePreferences, is_reset: bool| {
         // The `<html class="dark">` toggle is the truth for dark mode: the
         // panel's dark-mode checkbox and the reset button set the class before
         // calling this, and a toggle from the command palette while the panel
         // is open is picked up here instead of being overwritten by a stale
         // copy of `preferences`.
         next.dark_mode = crate::theme::is_dark_mode();
-        let previous_locale = preferences.get_untracked().locale;
-        let locale_changed = next.locale != previous_locale;
+        let previous = preferences.get_untracked();
+        let locale_changed = next.locale != previous.locale;
+        let preview_only_locale = i18n.is_some_and(|controller| !controller.persists());
         let mut parsed_locale = None;
         if let Some(controller) = i18n {
-            if locale_changed {
+            if locale_changed || is_reset {
                 if let Some(parsed) = Locale::from_id_or_language(&next.locale) {
                     if controller.set_locale_ephemeral(parsed) {
                         parsed_locale = Some(parsed);
@@ -144,11 +146,33 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
                 }
             }
         }
+        // Under `without_persistence()`, an explicit language change applies
+        // only to the active session and must neither write to storage nor
+        // report "Preferences saved.".
+        let only_locale_changed = !is_reset && {
+            let mut compared = previous.clone();
+            compared.locale = next.locale.clone();
+            compared == next
+        };
+        if preview_only_locale && locale_changed && only_locale_changed {
+            apply_preferences(&next);
+            preferences.set(next);
+            let _ = message.try_set(Some((
+                true,
+                "Language updated for this session only (persistence is disabled).".to_string(),
+            )));
+            return;
+        }
         let mut to_save = next.clone();
-        let preserve_stored_locale = match i18n {
-            Some(controller) if !controller.persists() => true,
-            Some(controller) => !locale_changed && controller.is_current_persisted(),
-            None => !locale_changed,
+        let preserve_stored_locale = if preview_only_locale {
+            true
+        } else if is_reset {
+            false
+        } else {
+            match i18n {
+                Some(controller) => !locale_changed && controller.is_current_persisted(),
+                None => !locale_changed,
+            }
         };
         if preserve_stored_locale {
             to_save.locale = load_preferences().locale;
@@ -166,7 +190,14 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
             }
         }
         if saved {
-            let _ = message.try_set(Some((true, "Preferences saved.".to_string())));
+            let note = if is_reset && preview_only_locale {
+                "Preferences reset; language stays session-only while persistence is disabled."
+            } else if preview_only_locale && locale_changed {
+                "Preferences saved; language stays session-only while persistence is disabled."
+            } else {
+                "Preferences saved."
+            };
+            let _ = message.try_set(Some((true, note.to_string())));
         } else {
             let _ = message.try_set(Some((
                 false,
@@ -346,7 +377,12 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
                 )
                 .into_any()
             } else {
-                preferences_section(preferences, Callback::new(move |next: WorkspacePreferences| persist(next))).into_any()
+                preferences_section(
+                    preferences,
+                    Callback::new(move |next: WorkspacePreferences| persist(next, false)),
+                    Callback::new(move |_| persist(WorkspacePreferences::default(), true)),
+                )
+                .into_any()
             }}
         </section>
     }
@@ -581,6 +617,7 @@ const SECTION: &str = "rounded-[var(--ra-radius)] border border-line bg-panel p-
 fn preferences_section(
     preferences: RwSignal<WorkspacePreferences>,
     on_change: Callback<WorkspacePreferences>,
+    on_reset: Callback<()>,
 ) -> impl IntoView {
     fn update(
         preferences: RwSignal<WorkspacePreferences>,
@@ -793,7 +830,7 @@ fn preferences_section(
                     class=format!("{BTN} {BTN_OUTLINE}")
                     on:click=move |_| {
                         crate::theme::set_dark_mode(WorkspacePreferences::default().dark_mode);
-                        on_change.run(WorkspacePreferences::default());
+                        on_reset.run(());
                     }
                 >
                     "Reset to defaults"

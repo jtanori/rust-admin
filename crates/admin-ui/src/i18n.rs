@@ -102,6 +102,16 @@ pub fn persist_locale(locale: Locale) -> bool {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn persisted_matches_storage(locale: Locale) -> bool {
+    load_persisted_locale() == locale
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persisted_matches_storage(_locale: Locale) -> bool {
+    true
+}
+
 /// Sets `lang="<bcp-47>"` on `document.documentElement` on `wasm32`. Returns
 /// `false` when no DOM is available (such as native unit tests).
 pub fn apply_document_lang(locale: Locale) -> bool {
@@ -240,7 +250,7 @@ impl I18nController {
             available: StoredValue::new(Locale::ALL.to_vec()),
             overrides: StoredValue::new(Arc::new(TranslationOverrides::new())),
             persist: true,
-            persisted_locale: StoredValue::new(Some(initial)),
+            persisted_locale: StoredValue::new(None),
             storage_ok,
             set_storage_ok,
         }
@@ -251,7 +261,9 @@ impl I18nController {
     pub fn from_preferences() -> Self {
         let initial = load_persisted_locale();
         apply_document_lang(initial);
-        Self::with_locale(initial)
+        let controller = Self::with_locale(initial);
+        controller.persisted_locale.set_value(Some(initial));
+        controller
     }
 
     /// Disables `localStorage` persistence when switching locales (useful for
@@ -365,7 +377,10 @@ impl I18nController {
         if !self.persist {
             return true;
         }
-        if self.storage_ok.get_untracked() && self.persisted_locale.get_value() == Some(next) {
+        if self.storage_ok.get_untracked()
+            && self.persisted_locale.get_value() == Some(next)
+            && persisted_matches_storage(next)
+        {
             return true;
         }
         let saved = persist_locale(next);
@@ -600,7 +615,10 @@ pub fn LocalesMenuButton(
         let previous = i18n.current_untracked();
         set_open.set(false);
         focus_trigger();
-        if chosen == previous && i18n.is_current_persisted() {
+        if chosen == previous
+            && i18n.is_current_persisted()
+            && (!i18n.persists() || persisted_matches_storage(chosen))
+        {
             return;
         }
         let saved = i18n.set_locale(chosen);
@@ -945,7 +963,16 @@ mod tests {
     fn mark_persisted_tracks_external_saves_and_retries() {
         let owner = Owner::new();
         owner.with(|| {
-            let controller = I18nController::with_locale(Locale::EnUs);
+            // An explicit initial locale is not assumed to match storage yet,
+            // so `set_locale(DeDe)` attempts a write instead of skipping it.
+            let explicit = I18nController::with_locale(Locale::DeDe);
+            assert!(!explicit.is_current_persisted());
+            assert!(explicit.set_locale_ephemeral(Locale::EnUs));
+            assert!(!explicit.set_locale(Locale::DeDe));
+            assert!(!explicit.storage_ok().get_untracked());
+
+            // A controller loaded from preferences starts marked persisted.
+            let controller = I18nController::from_preferences();
             assert!(controller.is_current_persisted());
 
             // Ephemeral switch (e.g. SettingsPanel before saving) leaves the
