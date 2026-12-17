@@ -19,7 +19,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct SetupState {
@@ -30,12 +30,6 @@ pub struct SetupState {
     pub switches: Arc<Vec<Arc<dyn ErasedSwitch>>>,
     /// Serializes setup seeding against backend activation.
     pub switch_lock: Arc<Mutex<()>>,
-    /// Router-wide committed profile revision bumped only on full workspace
-    /// reseeds (partial reseeds leave untouched resources' epochs intact).
-    pub profile_revision: Arc<RwLock<String>>,
-    /// Router-scoped invalidation channel observed only by this router's SSE
-    /// endpoint.
-    pub router_events: broadcast::Sender<crate::RouterEvent>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,7 +135,7 @@ async fn seed(
     Json(body): Json<SeedRequest>,
 ) -> Result<Json<SeedResult>, (StatusCode, String)> {
     require_admin(&state, &headers)?;
-    let switch_guard = state.switch_lock.clone().lock_owned().await;
+    let _guard = state.switch_lock.lock().await;
 
     if let Some(active) = state.registry.active().await {
         if active.driver != DatabaseDriver::InMemory {
@@ -178,7 +172,7 @@ async fn seed(
             .collect::<Vec<_>>()
     });
 
-    let mut targets = Vec::new();
+    let mut seeded = Vec::new();
     for switch in state.switches.iter() {
         let stats = switch.stats().await;
         if let Some(only) = only.as_ref() {
@@ -187,82 +181,16 @@ async fn seed(
             }
         }
         let keep = body.keep.min(stats.seed_capacity as usize);
-        targets.push((switch.clone(), stats, keep));
+        let rows = switch
+            .seed_limit(keep)
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        seeded.push(ResourceSeed {
+            name: stats.name,
+            rows,
+            seed_capacity: stats.seed_capacity,
+        });
     }
-
-    if targets.is_empty() {
-        return Ok(Json(SeedResult { seeded: Vec::new() }));
-    }
-
-    let full_reseed = targets.len() == state.switches.len();
-    // Run the swap loop in a `tokio::spawn` task holding `switch_guard` so an
-    // HTTP disconnect mid-reseed cannot leave a partial/uncommitted swap.
-    let seeded = tokio::spawn(async move {
-        let _switch_guard = switch_guard;
-        let mut seeded = Vec::with_capacity(targets.len());
-        if full_reseed {
-            let mut profile_rev = state.profile_revision.write().await;
-            let mut snapshots = Vec::with_capacity(targets.len());
-            for (switch, _, _) in &targets {
-                snapshots.push(switch.snapshot().await);
-            }
-            let mut failure: Option<String> = None;
-            for (switch, stats, keep) in &targets {
-                match switch.seed_limit(*keep).await {
-                    Ok(rows) => seeded.push(ResourceSeed {
-                        name: stats.name.clone(),
-                        rows,
-                        seed_capacity: stats.seed_capacity,
-                    }),
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            if let Some(error) = failure {
-                for ((switch, _, _), snapshot) in targets.iter().zip(snapshots) {
-                    if let Err(restore_error) = switch.restore(snapshot).await {
-                        eprintln!("rollback: could not restore prior backend after seed failure: {restore_error}");
-                    }
-                }
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
-            }
-            *profile_rev = crate::switch::next_generation_token();
-            drop(profile_rev);
-
-            let _ = state
-                .router_events
-                .send(crate::RouterEvent::ProfileActivated);
-        } else {
-            // Partial reseed: leave untouched resources' backend generations,
-            // shared profile revision, and undo history intact, and notify
-            // only this router's SSE subscribers for each reseeded resource.
-            for (switch, stats, keep) in targets {
-                let rows = switch
-                    .seed_limit(keep)
-                    .await
-                    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-                let name = stats.name;
-                let _ = state
-                    .router_events
-                    .send(crate::RouterEvent::ResourceReset(name.clone()));
-                seeded.push(ResourceSeed {
-                    name,
-                    rows,
-                    seed_capacity: stats.seed_capacity,
-                });
-            }
-        }
-        Ok(seeded)
-    })
-    .await
-    .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("seed commit task failed: {error}"),
-        )
-    })??;
 
     Ok(Json(SeedResult { seeded }))
 }

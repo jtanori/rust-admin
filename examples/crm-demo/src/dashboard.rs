@@ -454,7 +454,7 @@ pub fn CrmDashboard(on_jump_resource: Callback<String>) -> impl IntoView {
                 if provider.source_epoch() != start_epoch {
                     // If `live` also flipped, the Effect above re-runs
                     // automatically; otherwise retry once against the new
-                    // backend/profile generation so we never mix snapshots.
+                    // backend generation so we do not mix cached snapshots.
                     if resilient.live().get_untracked() != is_live {
                         finished.store(true, Ordering::SeqCst);
                         return;

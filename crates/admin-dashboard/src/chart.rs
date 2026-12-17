@@ -40,8 +40,11 @@ impl ChartColor {
     }
 }
 
-/// Returns `(line_path, area_path)` in SVG coordinates.
+/// Returns `(line_path, area_path, isolated_points)` in SVG coordinates.
 ///
+/// Non-finite values break the line and area sub-paths; single finite points
+/// surrounded by gaps are returned in `isolated_points` so callers can render
+/// visible markers.
 fn project_series(
     data: &[f64],
     width: f64,
