@@ -92,11 +92,12 @@ fn has_higher_overlay() -> bool {
 pub fn Sheet(
     #[prop(into)] is_open: Signal<bool>,
     on_close: Callback<()>,
-    #[prop(into)] title: String,
-    #[prop(into, optional)] description: Option<String>,
+    #[prop(into)] title: TextProp,
+    #[prop(into, optional)] description: Option<TextProp>,
     #[prop(into, optional)] width_class: Option<String>,
     children: ChildrenFn,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let width = width_class.unwrap_or_else(|| "max-w-xl".to_string());
     let close_on_action = on_close;
 
@@ -161,17 +162,17 @@ pub fn Sheet(
                         <div class="flex items-start justify-between gap-4 border-b border-zinc-100 px-6 py-4 dark:border-zinc-900">
                             <div>
                                 <h3 class="text-base font-bold tracking-tight text-zinc-900 dark:text-zinc-50">
-                                    {title}
+                                    {move || title.get()}
                                 </h3>
                                 {description.map(|description| view! {
-                                    <p class="mt-0.5 text-xs text-zinc-500">{description}</p>
+                                    <p class="mt-0.5 text-xs text-zinc-500">{move || description.get()}</p>
                                 })}
                             </div>
                             <button
                                 type="button"
                                 class="cursor-pointer rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-900 dark:hover:text-zinc-200"
-                                title="Close (Esc)"
-                                aria-label="Close"
+                                title=move || i18n.t("action.close_esc")
+                                aria-label=move || i18n.t("action.close")
                                 on:click=move |_| close_on_action.run(())
                             >
                                 "✕"
@@ -193,10 +194,11 @@ pub fn Sheet(
 pub fn Dialog(
     #[prop(into)] is_open: Signal<bool>,
     on_close: Callback<()>,
-    #[prop(into)] title: String,
-    #[prop(into, optional)] description: Option<String>,
+    #[prop(into)] title: TextProp,
+    #[prop(into, optional)] description: Option<TextProp>,
     children: ChildrenFn,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     view! {
         {move || {
             if !is_open.get() {
@@ -219,14 +221,16 @@ pub fn Dialog(
                     <div class="animate-in zoom-in-95 relative z-50 w-full max-w-lg rounded-xl border border-zinc-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-950">
                         <div class="mb-4 flex items-start justify-between gap-4">
                             <div>
-                                <h3 class="text-base font-bold tracking-tight">{title}</h3>
+                                <h3 class="text-base font-bold tracking-tight">{move || title.get()}</h3>
                                 {description.map(|description| view! {
-                                    <p class="mt-0.5 text-xs text-zinc-500">{description}</p>
+                                    <p class="mt-0.5 text-xs text-zinc-500">{move || description.get()}</p>
                                 })}
                             </div>
                             <button
                                 type="button"
                                 class="cursor-pointer rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-900"
+                                title=move || i18n.t("action.close")
+                                aria-label=move || i18n.t("action.close")
                                 on:click=move |_| on_close.run(())
                             >
                                 "✕"

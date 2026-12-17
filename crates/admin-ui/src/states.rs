@@ -133,6 +133,7 @@ pub fn EmptyResourceState(
     #[prop(default = DEFAULT_IMPORT_EXTENSIONS)] accepted_extensions: &'static [&'static str],
     #[prop(default = MAX_IMPORT_BYTES)] max_file_bytes: usize,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let (dragging, set_dragging) = signal(false);
     let drop_error = RwSignal::new(Option::<String>::None);
     let read_generation = RwSignal::new(0u64);
@@ -220,17 +221,16 @@ pub fn EmptyResourceState(
                 "∅"
             </div>
             <h3 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">
-                {format!("No {label_lower} yet")}
+                {move || i18n.tf("state.empty_title", &[("resource", &label_lower)])}
             </h3>
             <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">{subtitle}</p>
 
             {has_actions.then(|| {
-                let create_label = format!("+ Create first {singular_lower}");
-                let seed_label = format!("Seed {seed_count} sample rows");
+                let singular_for_create = singular_lower.clone();
                 view! {
                     <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
                         {on_create.map(|cb| {
-                            let text = create_label.clone();
+                            let text = singular_for_create.clone();
                             view! {
                                 <Button
                                     variant=ButtonVariant::Primary
@@ -240,12 +240,11 @@ pub fn EmptyResourceState(
                                         cb.run(());
                                     })
                                 >
-                                    {text}
+                                    {move || i18n.tf("state.empty_create_first", &[("resource", &text)])}
                                 </Button>
                             }
                         })}
                         {on_seed.map(|cb| {
-                            let text = seed_label.clone();
                             view! {
                                 <Button
                                     variant=ButtonVariant::Secondary
@@ -255,7 +254,10 @@ pub fn EmptyResourceState(
                                         cb.run(seed_count);
                                     })
                                 >
-                                    {text}
+                                    {move || {
+                                        let count = i18n.format_count(seed_count as u64);
+                                        i18n.tf("state.empty_seed", &[("count", &count)])
+                                    }}
                                 </Button>
                             }
                         })}
@@ -269,7 +271,7 @@ pub fn EmptyResourceState(
                                         cb.run(());
                                     })
                                 >
-                                    "⬆ Import file"
+                                    {move || format!("⬆ {}", i18n.t("action.import_file"))}
                                 </Button>
                             }
                         })}
@@ -280,7 +282,10 @@ pub fn EmptyResourceState(
             {accepts_drops.then(|| {
                 view! {
                     <div class="mt-5 flex flex-wrap items-center justify-center gap-1.5 border-t border-zinc-200/80 pt-4 font-mono text-[11px] text-zinc-500 dark:border-zinc-800">
-                        <span>"Drop"</span>
+                        {move || {
+                            let prefix = i18n.t("state.empty_drop_prefix");
+                            (!prefix.is_empty()).then(|| view! { <span>{prefix}</span> })
+                        }}
                         {accepted_extensions
                             .iter()
                             .map(|ext| {
@@ -292,7 +297,7 @@ pub fn EmptyResourceState(
                                 }
                             })
                             .collect_view()}
-                        <span>"here to open the importer"</span>
+                        <span>{move || i18n.t("state.empty_drop_suffix")}</span>
                     </div>
                 }
             })}
@@ -316,20 +321,21 @@ pub fn FilteredEmptyState(
     #[prop(into)] active_query: Signal<String>,
     #[prop(into)] on_clear_filters: Callback<()>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     view! {
         <div class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50/70 px-8 py-10 text-center dark:border-zinc-800 dark:bg-zinc-900/30">
             <h4 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">
-                "No matching records"
+                {move || i18n.t("grid.empty_matching")}
             </h4>
             <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
                 {move || {
                     let query = active_query.get();
                     if query.trim().is_empty() {
-                        view! { <span>"No records matched your current filters."</span> }.into_any()
+                        view! { <span>{move || i18n.t("state.empty")}</span> }.into_any()
                     } else {
                         view! {
                             <span>
-                                "No records matched "
+                                {move || i18n.t("state.filtered_with_query_prefix")}
                                 <code class="rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-zinc-800 dark:bg-zinc-800 dark:text-zinc-200">
                                     {query}
                                 </code>
@@ -342,7 +348,7 @@ pub fn FilteredEmptyState(
             </p>
             <div class="mt-4">
                 <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=on_clear_filters>
-                    "Reset filters"
+                    {move || i18n.t("action.reset_filters")}
                 </Button>
             </div>
         </div>
@@ -356,20 +362,21 @@ pub fn NotFoundState(
     #[prop(into, optional)] on_go_home: Option<Callback<()>>,
     #[prop(into, optional)] on_open_commands: Option<Callback<()>>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let has_actions = on_go_home.is_some() || on_open_commands.is_some();
 
     view! {
         <div class="flex min-h-[50vh] w-full flex-col items-center justify-center px-6 py-12 text-center">
-            <Badge variant=BadgeVariant::Outline>"404 · Not found"</Badge>
+            <Badge variant=BadgeVariant::Outline>{move || i18n.t("state.not_found_badge")}</Badge>
             <h2 class="mt-3 text-lg font-semibold text-zinc-900 dark:text-zinc-50">
-                "Resource or page not found"
+                {move || i18n.t("state.not_found_title")}
             </h2>
             <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
-                "We couldn't find "
+                {move || i18n.t("state.not_found_prefix")}
                 <code class="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
                     {move || path_or_id.get()}
                 </code>
-                ". It may have been removed or renamed."
+                "."
             </p>
             {has_actions.then(|| {
                 view! {
@@ -377,14 +384,14 @@ pub fn NotFoundState(
                         {on_go_home.map(|cb| {
                             view! {
                                 <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
-                                    "← Back to dashboard"
+                                    {move || format!("← {}", i18n.t("action.back_to_dashboard"))}
                                 </Button>
                             }
                         })}
                         {on_open_commands.map(|cb| {
                             view! {
                                 <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
-                                    "Open ⌘K"
+                                    {move || i18n.t("action.open_commands")}
                                 </Button>
                             }
                         })}
@@ -402,6 +409,7 @@ pub fn UnauthorizedState(
     #[prop(into, optional)] on_sign_in: Option<Callback<()>>,
     #[prop(into, optional)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let has_actions = on_sign_in.is_some() || on_retry.is_some();
 
     view! {
@@ -409,9 +417,9 @@ pub fn UnauthorizedState(
             class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/5 px-8 py-10 text-center"
             role="alert"
         >
-            <Badge variant=BadgeVariant::Warning>"401 · Sign in required"</Badge>
+            <Badge variant=BadgeVariant::Warning>{move || i18n.t("state.unauthorized_badge")}</Badge>
             <h3 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">
-                "Authentication required"
+                {move || i18n.t("state.unauthorized_title")}
             </h3>
             <p class="mt-1 max-w-md text-xs text-zinc-500 dark:text-zinc-400">
                 "Your session is missing or has expired. Sign in to continue."
@@ -429,14 +437,14 @@ pub fn UnauthorizedState(
                         {on_sign_in.map(|cb| {
                             view! {
                                 <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
-                                    "Sign in"
+                                    {move || i18n.t("action.sign_in")}
                                 </Button>
                             }
                         })}
                         {on_retry.map(|cb| {
                             view! {
                                 <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
-                                    "Retry"
+                                    {move || i18n.t("action.retry")}
                                 </Button>
                             }
                         })}
@@ -456,6 +464,7 @@ pub fn AccessDeniedState(
     #[prop(into, optional)] on_go_home: Option<Callback<()>>,
     #[prop(into, optional)] on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
+    let i18n = crate::i18n::use_i18n();
     let has_actions = on_go_home.is_some() || on_retry.is_some();
     let role_hint = match (current_role, required_role) {
         (Some(current), Some(required)) => {
@@ -471,9 +480,9 @@ pub fn AccessDeniedState(
             class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/5 px-8 py-10 text-center"
             role="alert"
         >
-            <Badge variant=BadgeVariant::Error>"403 · Access denied"</Badge>
+            <Badge variant=BadgeVariant::Error>{move || i18n.t("state.forbidden_badge")}</Badge>
             <h3 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">
-                "You don't have permission to view this"
+                {move || i18n.t("state.forbidden_title")}
             </h3>
             {role_hint.map(|hint| {
                 view! {
@@ -493,14 +502,14 @@ pub fn AccessDeniedState(
                         {on_go_home.map(|cb| {
                             view! {
                                 <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=cb>
-                                    "← Back to dashboard"
+                                    {move || format!("← {}", i18n.t("action.back_to_dashboard"))}
                                 </Button>
                             }
                         })}
                         {on_retry.map(|cb| {
                             view! {
                                 <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=cb>
-                                    "Retry"
+                                    {move || i18n.t("action.retry")}
                                 </Button>
                             }
                         })}
@@ -519,9 +528,8 @@ pub fn OfflineBanner(
     #[prop(into, optional)] on_retry: Option<Callback<()>>,
     #[prop(into, optional)] retrying: Option<Signal<bool>>,
 ) -> impl IntoView {
-    let text = StoredValue::new(message.unwrap_or_else(|| {
-        "You appear to be offline. Changes may not sync until connectivity returns.".to_string()
-    }));
+    let i18n = crate::i18n::use_i18n();
+    let text = StoredValue::new(message);
     let is_retrying = Signal::derive(move || retrying.is_some_and(|signal| signal.get()));
 
     view! {
@@ -534,7 +542,7 @@ pub fn OfflineBanner(
                     >
                         <div class="flex items-center gap-2">
                             <span class="h-2 w-2 rounded-full bg-amber-500" aria-hidden="true" />
-                            <span>{text.get_value()}</span>
+                            <span>{move || text.get_value().unwrap_or_else(|| i18n.t("state.error_network"))}</span>
                         </div>
                         {on_retry.map(|cb| {
                             view! {
@@ -544,7 +552,13 @@ pub fn OfflineBanner(
                                     disabled=is_retrying
                                     on_click=cb
                                 >
-                                    {move || if is_retrying.get() { "Retrying…" } else { "Retry" }}
+                                    {move || {
+                                        if is_retrying.get() {
+                                            i18n.t("action.retrying")
+                                        } else {
+                                            i18n.t("action.retry")
+                                        }
+                                    }}
                                 </Button>
                             }
                         })}
@@ -561,10 +575,11 @@ pub fn OfflineBanner(
 pub fn ErrorRetryState(
     #[prop(into)] error_message: Signal<String>,
     #[prop(into)] on_retry: Callback<()>,
-    #[prop(into, optional)] title: Option<String>,
+    #[prop(into, optional)] title: Option<TextProp>,
     #[prop(default = false)] compact: bool,
 ) -> impl IntoView {
-    let heading = title.unwrap_or_else(|| "Could not load records".to_string());
+    let i18n = crate::i18n::use_i18n();
+    let heading = StoredValue::new(title);
 
     if compact {
         return view! {
@@ -573,11 +588,20 @@ pub fn ErrorRetryState(
                 role="alert"
             >
                 <div class="min-w-0">
-                    <strong class="font-semibold">{format!("{heading}: ")}</strong>
+                    <strong class="font-semibold">
+                        {move || {
+                            let label = heading.with_value(|h| {
+                                h.as_ref()
+                                    .map(|prop| prop.get().to_string())
+                                    .unwrap_or_else(|| i18n.t("state.error_load_title"))
+                            });
+                            format!("{label}: ")
+                        }}
+                    </strong>
                     <span class="break-words">{move || error_message.get()}</span>
                 </div>
                 <Button variant=ButtonVariant::Outline size=ButtonSize::Sm on_click=on_retry>
-                    "↻ Retry"
+                    {move || format!("↻ {}", i18n.t("action.retry"))}
                 </Button>
             </div>
         }
@@ -589,14 +613,22 @@ pub fn ErrorRetryState(
             class="my-4 flex w-full flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/5 px-8 py-10 text-center"
             role="alert"
         >
-            <Badge variant=BadgeVariant::Error>"Error"</Badge>
-            <h4 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">{heading}</h4>
+            <Badge variant=BadgeVariant::Error>{move || i18n.t("state.error_badge")}</Badge>
+            <h4 class="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-50">
+                {move || {
+                    heading.with_value(|h| {
+                        h.as_ref()
+                            .map(|prop| prop.get().to_string())
+                            .unwrap_or_else(|| i18n.t("state.error_load_title"))
+                    })
+                }}
+            </h4>
             <p class="mt-1 max-w-lg break-words font-mono text-[11px] text-rose-600 dark:text-rose-400">
                 {move || error_message.get()}
             </p>
             <div class="mt-4">
                 <Button variant=ButtonVariant::Destructive size=ButtonSize::Sm on_click=on_retry>
-                    "↻ Retry request"
+                    {move || format!("↻ {}", i18n.t("action.retry_request"))}
                 </Button>
             </div>
         </div>
@@ -657,16 +689,17 @@ fn trap_confirm_tab(
 #[component]
 pub fn ConfirmDialog(
     #[prop(into)] is_open: Signal<bool>,
-    #[prop(into)] title: String,
+    #[prop(into)] title: TextProp,
     #[prop(into)] description: Signal<String>,
-    #[prop(into, optional)] confirm_label: Option<String>,
-    #[prop(into, optional)] cancel_label: Option<String>,
+    #[prop(into, optional)] confirm_label: Option<TextProp>,
+    #[prop(into, optional)] cancel_label: Option<TextProp>,
     #[prop(default = true)] destructive: bool,
     #[prop(into)] on_cancel: Callback<()>,
     #[prop(into)] on_confirm: Callback<()>,
 ) -> impl IntoView {
-    let confirm_text = StoredValue::new(confirm_label.unwrap_or_else(|| "Confirm".to_string()));
-    let cancel_text = StoredValue::new(cancel_label.unwrap_or_else(|| "Cancel".to_string()));
+    let i18n = crate::i18n::use_i18n();
+    let confirm_text = StoredValue::new(confirm_label);
+    let cancel_text = StoredValue::new(cancel_label);
     let aria_title = StoredValue::new(title.clone());
     let desc_id = StoredValue::new(format!(
         "confirm-dialog-desc-{}",
@@ -747,7 +780,7 @@ pub fn ConfirmDialog(
             <div
                 role="alertdialog"
                 aria-modal="true"
-                aria-label=aria_title.get_value()
+                aria-label=move || aria_title.with_value(|t| t.get().to_string())
                 aria-describedby=desc_id.get_value()
             >
                 <p
@@ -763,7 +796,13 @@ pub fn ConfirmDialog(
                         node_ref=cancel_ref
                         on_click=on_cancel
                     >
-                        {cancel_text.get_value()}
+                        {move || {
+                            cancel_text.with_value(|c| {
+                                c.as_ref()
+                                    .map(|prop| prop.get().to_string())
+                                    .unwrap_or_else(|| i18n.t("action.cancel"))
+                            })
+                        }}
                     </Button>
                     <Button
                         variant=variant
@@ -771,7 +810,13 @@ pub fn ConfirmDialog(
                         node_ref=confirm_ref
                         on_click=on_confirm
                     >
-                        {confirm_text.get_value()}
+                        {move || {
+                            confirm_text.with_value(|c| {
+                                c.as_ref()
+                                    .map(|prop| prop.get().to_string())
+                                    .unwrap_or_else(|| i18n.t("action.confirm"))
+                            })
+                        }}
                     </Button>
                 </div>
             </div>
