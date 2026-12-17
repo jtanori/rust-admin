@@ -32,6 +32,9 @@
   --ra-positive: 5 150 105;
   --ra-warning: 180 83 9;
   --ra-danger: 225 29 72;
+  /* Foreground for filled danger surfaces (destructive buttons): white on
+     the light danger red, near-black on the lighter dark-mode danger. */
+  --ra-danger-fg: #ffffff;
 }
 
 .dark {
@@ -44,6 +47,7 @@
   --ra-positive: 52 211 153;
   --ra-warning: 251 191 36;
   --ra-danger: 251 113 133;
+  --ra-danger-fg: #18181b;
 }
 
 @layer base {

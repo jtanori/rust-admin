@@ -40,7 +40,9 @@ Accepted shade deltas (no token exists for the exact literal, difference is
 control track uses `bg-surface` with `bg-panel` active (dark active/base
 relationship inverted vs the old literals but always visible); dividers use
 `border-line/50`. Status colours (`positive`/`warning`/`danger`) live in the
-stylesheet only — presets do not restyle them.
+stylesheet only — presets do not restyle them. Filled danger surfaces pair
+with `--ra-danger-fg` (white in light, near-black in dark) because the dark
+danger red only reaches 2.69:1 against white.
 
 ## Not migrated (PARTIAL — remaining literal-count by file)
 

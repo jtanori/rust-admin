@@ -24,7 +24,7 @@ use admin_grid::{
 };
 use admin_query::QueryClient;
 use admin_ui::{
-    clear_form_draft, clear_form_draft_if_matches, load_form_draft, load_preferences,
+    clear_form_draft, clear_form_draft_if_matches, commit_base, load_form_draft,
     load_saved_views_versioned, persist_preferences, persist_saved_views, save_form_draft,
     trigger_browser_export, AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant,
     BulkActionToolbar, Button, ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState,
@@ -492,7 +492,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let expanded = RwSignal::new(HashSet::<RecordId>::new());
     // Grid presentation state. Hidden columns and aggregation choices are real
     // state (not CSS tricks): the grid filters and aggregates from these.
-    let preferences = StoredValue::new(load_preferences());
+    let preferences = StoredValue::new(commit_base());
     let hidden_columns = RwSignal::new(
         preferences
             .get_value()
@@ -605,12 +605,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let view_mode = RwSignal::new(initial_view);
 
     // Persist every presentation change so a reload restores it — one
-    // effect per field, each re-reading storage first. Writers outside this
-    // page (the theme toggle, Settings) persist without touching our
-    // signals, so a monolithic write would replay this tab's snapshot of
-    // unrelated fields over their newer values on every layout edit.
+    // effect per field, each re-reading the freshest shared record
+    // (`commit_base`: stored writes from other tabs, plus any session
+    // fields storage has not accepted yet). Writers outside this page (the
+    // theme toggle, Settings) persist without touching our signals, so a
+    // monolithic write would replay this tab's snapshot of unrelated fields
+    // over their newer values on every layout edit.
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
+        let mut preferences = admin_ui::preferences::commit_base();
         preferences.density = density.get();
         if !persist_preferences(&preferences) {
             // Storage can be unavailable (private mode); the UI keeps working,
@@ -618,7 +620,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
+        let mut preferences = admin_ui::preferences::commit_base();
         preferences
             .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
         if !persist_preferences(&preferences) {
@@ -627,7 +629,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
+        let mut preferences = admin_ui::preferences::commit_base();
         preferences.set_column_layout(T::RESOURCE_NAME, column_layout.get());
         if !persist_preferences(&preferences) {
             // Storage can be unavailable (private mode); the UI keeps working,
@@ -635,7 +637,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
+        let mut preferences = admin_ui::preferences::commit_base();
         preferences.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
         if !persist_preferences(&preferences) {
             // Storage can be unavailable (private mode); the UI keeps working,

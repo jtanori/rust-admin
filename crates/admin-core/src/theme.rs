@@ -300,8 +300,10 @@ impl Theme {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeExport {
     pub accent: String,
-    pub radius_px: u8,
-    pub font_scale_pct: u8,
+    /// Signed on the wire so out-of-range JSON (`-1`, `256`) reaches the
+    /// clamp in [`ThemeExport::to_theme`] instead of failing deserialisation.
+    pub radius_px: i64,
+    pub font_scale_pct: i64,
     pub preset: String,
     pub mode: String,
 }
@@ -311,16 +313,17 @@ impl ThemeExport {
         let theme = theme.sanitised();
         Self {
             accent: theme.accent.id().to_string(),
-            radius_px: theme.radius_px,
-            font_scale_pct: theme.font_scale_pct,
+            radius_px: i64::from(theme.radius_px),
+            font_scale_pct: i64::from(theme.font_scale_pct),
             preset: theme.preset.id().to_string(),
             mode: mode.id().to_string(),
         }
     }
 
-    /// Validates an imported snapshot. Unknown ids and out-of-range numbers
-    /// are rejected with a human error instead of silently half-applying;
-    /// radius and font scale are clamped the same way the live theme is.
+    /// Validates an imported snapshot. Unknown ids are rejected with a human
+    /// error instead of silently half-applying; radius and font scale are
+    /// clamped to the wire type first (so any integer reaches the clamp)
+    /// and then to the live theme's range.
     pub fn to_theme(&self) -> Result<(Theme, ThemeMode), String> {
         let accent = Accent::from_id(&self.accent)
             .ok_or_else(|| format!("unknown accent '{}'", self.accent))?;
@@ -330,8 +333,8 @@ impl ThemeExport {
             .ok_or_else(|| format!("unknown color mode '{}'", self.mode))?;
         let theme = Theme {
             accent,
-            radius_px: self.radius_px,
-            font_scale_pct: self.font_scale_pct,
+            radius_px: self.radius_px.clamp(0, i64::from(u8::MAX)) as u8,
+            font_scale_pct: self.font_scale_pct.clamp(0, i64::from(u8::MAX)) as u8,
             preset,
         }
         .sanitised();
@@ -484,6 +487,26 @@ mod tests {
         let mut bad = snapshot;
         bad.mode = "sepia".to_string();
         assert!(bad.to_theme().unwrap_err().contains("mode"));
+    }
+
+    #[test]
+    fn export_json_with_out_of_range_integers_parses_and_clamps() {
+        // `-1` and `256` do not fit u8: they must reach the clamp as signed
+        // values instead of failing deserialisation with a type error.
+        let json = r#"{"accent":"rose","radius_px":-1,"font_scale_pct":256,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport = serde_json::from_str(json).unwrap();
+        let (theme, mode) = snapshot.to_theme().unwrap();
+        assert_eq!(theme.radius_px, 0);
+        assert_eq!(theme.font_scale_pct, Theme::MAX_FONT_SCALE);
+        assert_eq!(mode, ThemeMode::Light);
+
+        let huge = r#"{"accent":"rose","radius_px":999999999999,"font_scale_pct":-999999999999,"preset":"shadcn","mode":"dark"}"#;
+        let (theme, _) = serde_json::from_str::<ThemeExport>(huge)
+            .unwrap()
+            .to_theme()
+            .unwrap();
+        assert_eq!(theme.radius_px, Theme::MAX_RADIUS);
+        assert_eq!(theme.font_scale_pct, Theme::MIN_FONT_SCALE);
     }
 
     #[test]
