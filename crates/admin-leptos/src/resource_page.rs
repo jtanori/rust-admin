@@ -9,10 +9,11 @@
 
 use admin_core::aggregation::AggregationKind;
 use admin_core::config::{ColumnLayout, GridDensity};
+use admin_core::trash::{is_soft_deleted, iso_timestamp_now, soft_delete_in_place, TrashFilter};
 use admin_core::{
     compute_record_diff, AdminResource, AuditAction, AuditStatus, BatchDeleteRequest,
-    BatchUpdateRequest, DataProviderExt, ExportFormat, ParsedSmartQuery, RecordId, RecordRevision,
-    SavedViewPreset, SharedProvider,
+    BatchUpdateRequest, DataError, DataProviderExt, ExportFormat, GetListParams, ParsedSmartQuery,
+    RecordId, RecordRevision, SavedViewPreset, SharedProvider,
 };
 use admin_forms::{
     decide_autosave, form_draft_key, use_form, AutoSaveConfig, AutoSaveDecision, AutoSaveMode,
@@ -29,8 +30,8 @@ use admin_ui::{
     trigger_browser_export, AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant,
     BulkActionToolbar, Button, ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState,
     ErrorRetryState, FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState,
-    SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
-    VisualFilterBuilder,
+    RecycleBinDrawer, SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar,
+    UnauthorizedState, VisualFilterBuilder,
 };
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
@@ -41,9 +42,51 @@ use std::sync::Arc;
 
 use crate::auth_context::{AuditController, AuthController};
 use crate::calendar_view::calendar_view;
-use crate::undo_stack::{UndoApplyOutcome, UndoCommand, UndoRedoController};
+use crate::undo_stack::{
+    UndoApplyCallbacks, UndoApplyOutcome, UndoCommand, UndoRedoController, UndoTransition,
+};
 use crate::unsaved_guard::{UnsavedChangesDialog, UnsavedChangesGuard};
 use crate::use_list::{use_list, ListGeneration};
+
+const RECYCLE_BIN_PAGE_SIZE: u64 = 1_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingDelete {
+    Bulk(ListGeneration, Vec<RecordId>),
+    Single {
+        session_id: u64,
+        generation: ListGeneration,
+        id: RecordId,
+    },
+}
+
+impl PendingDelete {
+    fn generation(&self) -> ListGeneration {
+        match self {
+            Self::Bulk(generation, _) | Self::Single { generation, .. } => *generation,
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            Self::Bulk(_, ids) => ids.len(),
+            Self::Single { .. } => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingPurge {
+    Single {
+        generation: ListGeneration,
+        id: RecordId,
+    },
+    Many {
+        generation: ListGeneration,
+        ids: Vec<RecordId>,
+        truncated: bool,
+    },
+}
 
 pub trait AdminResourceView: AdminResource + PartialEq + Serialize + DeserializeOwned {
     fn validate(record: &Self) -> Result<(), FieldErrors>;
@@ -506,7 +549,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let import_open = RwSignal::new(false);
     let import_session = RwSignal::new(0u64);
     let dropped_import = RwSignal::new(Option::<(String, String)>::None);
-    let pending_delete = RwSignal::new(Option::<(ListGeneration, Vec<RecordId>)>::None);
+    let pending_delete = RwSignal::new(Option::<PendingDelete>::None);
+    let trash_open = RwSignal::new(false);
+    let trash_rows = RwSignal::new(Vec::<T>::new());
+    let trash_total = RwSignal::new(0u64);
+    let trash_loading = RwSignal::new(false);
+    let trash_error = RwSignal::new(Option::<String>::None);
+    let trash_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let trash_busy_ids = RwSignal::new(HashSet::<RecordId>::new());
+    let trash_fetch_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
+    let trash_refresh_tick = RwSignal::new(0u64);
+    let pending_purge = RwSignal::new(Option::<PendingPurge>::None);
     let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
     // Full display order for a layout: pinned prefix, persisted order,
@@ -701,14 +754,27 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if let Some(payload) = delta.payload {
                         if let Ok(record) = serde_json::from_value::<T>(payload) {
                             let id = record.record_id();
-                            set_data.update(|rows| {
-                                match rows.iter().position(|row| row.record_id() == id) {
-                                    Some(position) => rows[position] = record.clone(),
-                                    None => rows.insert(0, record.clone()),
-                                }
-                            });
+                            if T::supports_soft_delete() && is_soft_deleted(&record) {
+                                set_data.update(|rows| {
+                                    rows.retain(|row| row.record_id() != id);
+                                });
+                            } else {
+                                set_data.update(|rows| {
+                                    match rows.iter().position(|row| row.record_id() == id) {
+                                        Some(position) => rows[position] = record.clone(),
+                                        None => rows.insert(0, record.clone()),
+                                    }
+                                });
+                            }
                         }
                     }
+                }
+            }
+            if T::supports_soft_delete() {
+                if trash_open.get_untracked() && auth.role.get_untracked().can_delete() {
+                    trash_refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
+                } else {
+                    trash_generation.set(None);
                 }
             }
             // Note: bumps for live deltas are app-level (see the LiveFeed
@@ -736,6 +802,73 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         source_epoch: provider.with_value(|client| client.source_epoch()),
         revision: invalidation_revision.get_untracked(),
     };
+    let fetch_trash = Callback::new(move |()| {
+        if !T::supports_soft_delete() || !can_delete.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let target_gen = current_source_generation();
+        let token =
+            trash_fetch_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1));
+        trash_loading.set(true);
+        trash_error.set(None);
+        if trash_generation.get_untracked() != Some(target_gen) {
+            trash_rows.set(Vec::new());
+            trash_total.set(0);
+        }
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+        let seq_counter = trash_fetch_seq.get_value();
+        leptos::task::spawn_local(async move {
+            let params =
+                GetListParams::new(1, RECYCLE_BIN_PAGE_SIZE).with_trash(TrashFilter::DeletedOnly);
+            let result = provider.get_list::<T>(T::RESOURCE_NAME, params).await;
+            if seq_counter.load(Ordering::SeqCst) != token {
+                return;
+            }
+            let Some(still_open) = trash_open.try_get_untracked() else {
+                return;
+            };
+            if !still_open || !can_delete.try_get_untracked().unwrap_or(false) {
+                let _ = trash_loading.try_set(false);
+                return;
+            }
+            let Some(live_rev) = invalidation_revision.try_get_untracked() else {
+                return;
+            };
+            let live_epoch = provider.source_epoch();
+            if live_rev != target_gen.revision || live_epoch != target_gen.source_epoch {
+                let _ = trash_generation.try_set(None);
+                let _ = trash_loading.try_set(false);
+                if live_rev == target_gen.revision {
+                    query_client.invalidate_all();
+                }
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    let _ = trash_rows.try_set(page.data);
+                    let _ = trash_total.try_set(page.total);
+                    let _ = trash_generation.try_set(Some(target_gen));
+                }
+                Err(error) => {
+                    let _ = trash_error.try_set(Some(error.to_string()));
+                }
+            }
+            let _ = trash_loading.try_set(false);
+        });
+    });
+    if T::supports_soft_delete() {
+        Effect::new(move |prev: Option<u64>| {
+            let tick = trash_refresh_tick.get();
+            if prev.is_some_and(|prior| prior != tick)
+                && trash_open.get_untracked()
+                && can_delete.get_untracked()
+            {
+                fetch_trash.run(());
+            }
+            tick
+        });
+    }
     let clear_undo_history = move || {
         undo.with_value(UndoRedoController::clear);
         undo_generation.set(None);
@@ -812,6 +945,25 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return None;
         }
         let controller = undo.get_value();
+        if let Some((UndoTransition::SoftDelete | UndoTransition::Restore, label)) =
+            controller.peek_next_transition(redo)
+        {
+            if !can_delete.get_untracked() {
+                audit.log(
+                    &auth.current_or_viewer(),
+                    AuditAction::Revert,
+                    T::RESOURCE_NAME,
+                    if redo { "redo" } else { "undo" },
+                    format!("Denied: {label}"),
+                    AuditStatus::Denied,
+                );
+                toaster.warning(
+                    "Permission required",
+                    "Only administrators can undo or redo soft-delete actions.",
+                );
+                return None;
+            }
+        }
         // Bump after each compensating write commits: the local rows change
         // immediately, but revision-keyed caches read the provider and must
         // not settle on pre-write rows fetched during the window. Snapshot
@@ -819,7 +971,118 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         // writes that may outlive this page, and a disposed page-owned
         // `StoredValue` would panic inside `with_value`.
         let client = query_client.get_value();
-        let on_committed = move || client.bump_resource(T::RESOURCE_NAME);
+        let actor = auth.current_or_viewer();
+        let actor_for_fail = actor.clone();
+        let verb = if redo { "Redo" } else { "Undo" };
+        let refetch_for_commit = refetch;
+        let refetch_for_fail = refetch;
+        let on_committed = move |transition: UndoTransition,
+                                 applied: usize,
+                                 requested: usize,
+                                 label: &str| {
+            client.bump_resource(T::RESOURCE_NAME);
+            match transition {
+                UndoTransition::Update => {}
+                UndoTransition::SoftDelete | UndoTransition::Restore => {
+                    client.invalidate_resource(T::RESOURCE_NAME);
+                    if applied > 0 {
+                        let action = match (transition, requested == 1) {
+                            (UndoTransition::SoftDelete, true) => AuditAction::SoftDelete,
+                            (UndoTransition::SoftDelete, false) => AuditAction::BulkSoftDelete,
+                            (UndoTransition::Restore, true) => AuditAction::Restore,
+                            (UndoTransition::Restore, false) => AuditAction::BulkRestore,
+                            (UndoTransition::Update, _) => unreachable!(),
+                        };
+                        audit.log(
+                            &actor,
+                            action,
+                            T::RESOURCE_NAME,
+                            format!("{applied} rows"),
+                            format!("{verb}: {label}"),
+                            AuditStatus::Committed,
+                        );
+                        if applied < requested {
+                            toaster.info(
+                                verb,
+                                format!(
+                                    "Updated {applied} of {requested} records (remaining rows had already changed or been purged)."
+                                ),
+                            );
+                        }
+                    } else {
+                        toaster.info(
+                            verb,
+                            "No records were updated (they may have already changed or been purged).",
+                        );
+                    }
+                    if data_generation.try_get_untracked().is_some() {
+                        refetch_for_commit.dispatch(());
+                    }
+                    if trash_open.try_get_untracked() == Some(true)
+                        && can_delete.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = fetch_trash.try_run(());
+                    } else {
+                        let _ = trash_generation.try_set(None);
+                    }
+                }
+            }
+        };
+        let client_for_fail = query_client.get_value();
+        let controller_for_fail = controller.clone();
+        let provider_for_fail_inner = provider.get_value();
+        let on_failed =
+            move |transition: UndoTransition, ids: Vec<RecordId>, error: DataError, label: &str| {
+                let action = match (transition, ids.len() == 1) {
+                    (UndoTransition::SoftDelete, true) => AuditAction::SoftDelete,
+                    (UndoTransition::SoftDelete, false) => AuditAction::BulkSoftDelete,
+                    (UndoTransition::Restore, true) => AuditAction::Restore,
+                    (UndoTransition::Restore, false) => AuditAction::BulkRestore,
+                    (UndoTransition::Update, _) => AuditAction::Revert,
+                };
+                let status = if error.is_unauthorized() {
+                    AuditStatus::Denied
+                } else {
+                    AuditStatus::RolledBack
+                };
+                audit.log(
+                    &actor_for_fail,
+                    action,
+                    T::RESOURCE_NAME,
+                    if ids.len() == 1 {
+                        ids[0].to_string()
+                    } else {
+                        format!("{} rows", ids.len())
+                    },
+                    format!("{verb} failed ({label}): {error}"),
+                    status,
+                );
+                if matches!(error, DataError::NotFound(_))
+                    && undo_generation.try_get_untracked() == Some(Some(current))
+                {
+                    let id_set: HashSet<RecordId> = ids.into_iter().collect();
+                    controller_for_fail.drop_entries_touching(&id_set);
+                }
+                let provider_for_fail = provider_for_fail_inner.clone();
+                if invalidation_revision.try_get_untracked() == Some(current.revision)
+                    && provider_for_fail.source_epoch() != current.source_epoch
+                {
+                    client_for_fail.invalidate_all();
+                } else {
+                    client_for_fail.invalidate_resource(T::RESOURCE_NAME);
+                }
+                if data_generation.try_get_untracked().is_some() {
+                    refetch_for_fail.dispatch(());
+                }
+                if trash_open.try_get_untracked() == Some(true)
+                    && can_delete.try_get_untracked().unwrap_or(false)
+                {
+                    let _ = fetch_trash.try_run(());
+                } else {
+                    let _ = trash_generation.try_set(None);
+                }
+                toaster.error(format!("{verb} failed"), error.to_string());
+            };
         let epoch = current.source_epoch;
         let on_settled = move |id: RecordId| {
             let _ = in_flight_edits.try_update_value(|edits| edits.remove(&id, epoch));
@@ -829,13 +1092,25 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 .try_update_value(|edits| edits.try_reserve_all(ids, epoch).is_some())
                 .unwrap_or(false)
         };
+        let provider_for_apply = provider.get_value();
+        let provider_for_gen = provider_for_apply.clone();
+        let is_same_generation = move || {
+            invalidation_revision.try_get_untracked() == Some(current.revision)
+                && provider_for_gen.source_epoch() == current.source_epoch
+                && undo_generation.try_get_untracked() == Some(Some(current))
+        };
         match controller.try_apply_if_unblocked(
             redo,
             set_data,
-            provider.get_value(),
+            provider_for_apply,
+            epoch,
             try_reserve,
-            on_committed,
-            on_settled,
+            UndoApplyCallbacks {
+                is_same_generation,
+                on_committed,
+                on_failed,
+                on_settled,
+            },
         ) {
             UndoApplyOutcome::Applied(label) => {
                 next_mutation_seq();
@@ -1446,7 +1721,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
             let deleted = captured.get_untracked();
             let count = deleted.len();
-            next_mutation_seq();
+            let soft_delete = T::supports_soft_delete();
+            let my_seq = next_mutation_seq();
+            if soft_delete && !deleted.is_empty() {
+                reserve_undo(expected_gen, my_seq);
+            }
+            let deleted_after: Vec<T> = if soft_delete {
+                let timestamp = iso_timestamp_now();
+                deleted
+                    .iter()
+                    .cloned()
+                    .map(|mut row| {
+                        let _ = soft_delete_in_place(&mut row, &timestamp);
+                        row
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             query_client
                 .with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
             let remaining: HashSet<RecordId> = selection
@@ -1456,18 +1748,27 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 .collect();
             selection.restore(remaining);
 
-            // Bulk delete is explicitly permanent ("cannot be undone"), so do
-            // not push an UndoCommand: `UndoRedoController` issues compensating
-            // `update` calls and would either fail to recreate deleted rows or
-            // overwrite matching records in another store after a failed delete.
-            toaster.info(
-                format!("Optimistic delete ({count} rows)"),
-                "Removed from the grid in 0ms. Committing…",
-            );
+            if soft_delete {
+                toaster.info(
+                    format!(
+                        "Moving {count} {} to recycle bin",
+                        if count == 1 { "row" } else { "rows" }
+                    ),
+                    "Removed from the grid in 0ms. Committing…",
+                );
+            } else {
+                // Hard delete is permanent ("cannot be undone"), so no
+                // UndoCommand is reserved.
+                toaster.info(
+                    format!("Optimistic delete ({count} rows)"),
+                    "Removed from the grid in 0ms. Committing…",
+                );
+            }
 
             let provider = provider.get_value();
             let query_client = query_client.get_value();
             let actor = auth.current_or_viewer();
+            let requested_ids = ids.clone();
             let request = BatchDeleteRequest::new(ids);
             let refetch_list = refetch;
 
@@ -1479,23 +1780,89 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     edits.release_all(&reserved_ids, epoch);
                 });
                 match result {
-                    Ok(_) => {
+                    Ok(removed) => {
                         let same_source = invalidation_revision.try_get_untracked()
                             == Some(expected_gen.revision)
                             && provider.source_epoch() == expected_gen.source_epoch;
+                        let audit_action = if soft_delete {
+                            if requested_ids.len() == 1 {
+                                AuditAction::SoftDelete
+                            } else {
+                                AuditAction::BulkSoftDelete
+                            }
+                        } else {
+                            AuditAction::BulkDelete
+                        };
+                        let audit_target = if requested_ids.len() == 1 {
+                            requested_ids[0].to_string()
+                        } else {
+                            format!("{removed} rows")
+                        };
                         audit.log(
                             &actor,
-                            AuditAction::BulkDelete,
+                            audit_action,
                             T::RESOURCE_NAME,
-                            format!("{count} rows"),
-                            "Bulk delete committed",
+                            audit_target,
+                            if soft_delete {
+                                "Moved to recycle bin"
+                            } else {
+                                "Bulk delete committed"
+                            },
                             AuditStatus::Committed,
                         );
-                        // Authoritative commit: bump so reference caches that
-                        // revalidated during the optimistic window refetch —
-                        // rows the provider no longer holds.
-                        query_client.bump_resource(T::RESOURCE_NAME);
-                        if !same_source {
+                        let unique_requested = id_set.len();
+                        let captured_ids: HashSet<RecordId> =
+                            deleted.iter().map(AdminResource::record_id).collect();
+                        let all_requested_captured_and_moved =
+                            removed > 0 && removed == unique_requested && captured_ids == id_set;
+                        if soft_delete && !deleted.is_empty() {
+                            // Batch delete responses are count-only: only push
+                            // an undo entry when we captured the exact full
+                            // requested ID set (e.g. nothing selected off-page
+                            // or filtered out) and every distinct requested ID
+                            // was moved, so undoing cannot restore the wrong
+                            // row when counts accidentally match.
+                            let command = all_requested_captured_and_moved.then(|| {
+                                let noun = if removed == 1 { "row" } else { "rows" };
+                                UndoCommand {
+                                    label: format!("Move {removed} {noun} to recycle bin"),
+                                    affected_ids: deleted
+                                        .iter()
+                                        .map(AdminResource::record_id)
+                                        .collect(),
+                                    before_rows: deleted.clone(),
+                                    after_rows: deleted_after,
+                                }
+                            });
+                            settle_undo(expected_gen, my_seq, same_source, command);
+                        }
+                        if soft_delete {
+                            query_client.invalidate_resource(T::RESOURCE_NAME);
+                        } else {
+                            // Authoritative commit: bump so reference caches that
+                            // revalidated during the optimistic window refetch —
+                            // rows the provider no longer holds.
+                            query_client.bump_resource(T::RESOURCE_NAME);
+                        }
+                        if same_source {
+                            if soft_delete {
+                                if trash_generation.try_get_untracked() == Some(Some(expected_gen))
+                                {
+                                    let _ = trash_total
+                                        .try_update(|n| *n = n.saturating_add(removed as u64));
+                                }
+                                if trash_open.try_get_untracked() == Some(true)
+                                    && can_delete.try_get_untracked().unwrap_or(false)
+                                {
+                                    let _ = fetch_trash.try_run(());
+                                }
+                                if !all_requested_captured_and_moved
+                                    && data_generation.try_get_untracked().is_some()
+                                {
+                                    refetch_list.dispatch(());
+                                }
+                            }
+                        } else {
                             // A reconnect refresh may have read the same
                             // physical store under a new epoch before this
                             // already-dispatched delete committed; drop cached
@@ -1505,21 +1872,91 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 refetch_list.dispatch(());
                             }
                         }
-                        let detail = if same_source {
-                            "Committed to the data provider."
+                        if soft_delete {
+                            let noun = if removed == 1 { "row" } else { "rows" };
+                            let detail = if !same_source {
+                                "Committed to the previous data source — refreshing view."
+                            } else if all_requested_captured_and_moved {
+                                "Restore from the Recycle Bin or press ⌘Z to undo."
+                            } else if removed == unique_requested && removed > 0 {
+                                "Some selected rows were outside the loaded view — restore from the Recycle Bin if needed."
+                            } else {
+                                "Some rows were already moved or removed."
+                            };
+                            toaster
+                                .success(format!("Moved {removed} {noun} to recycle bin"), detail);
                         } else {
-                            "Committed to the previous data source — refreshing view."
-                        };
-                        toaster.success(format!("Deleted {count} rows"), detail);
+                            let detail = if same_source {
+                                "Committed to the data provider."
+                            } else {
+                                "Committed to the previous data source — refreshing view."
+                            };
+                            toaster.success(format!("Deleted {count} rows"), detail);
+                        }
                     }
                     Err(error) => {
-                        let Some(live_rev) = invalidation_revision.try_get_untracked() else {
+                        let status = if error.is_unauthorized() {
+                            AuditStatus::Denied
+                        } else {
+                            AuditStatus::RolledBack
+                        };
+                        let audit_action = if soft_delete {
+                            if requested_ids.len() == 1 {
+                                AuditAction::SoftDelete
+                            } else {
+                                AuditAction::BulkSoftDelete
+                            }
+                        } else {
+                            AuditAction::BulkDelete
+                        };
+                        audit.log(
+                            &actor,
+                            audit_action,
+                            T::RESOURCE_NAME,
+                            if requested_ids.len() == 1 {
+                                requested_ids[0].to_string()
+                            } else {
+                                format!("{count} rows")
+                            },
+                            format!("Delete failed: {error}"),
+                            status,
+                        );
+                        let live_rev_opt = invalidation_revision.try_get_untracked();
+                        let live_epoch = provider.source_epoch();
+                        let same_source = live_rev_opt == Some(expected_gen.revision)
+                            && live_epoch == expected_gen.source_epoch;
+                        if soft_delete && !deleted.is_empty() {
+                            settle_undo(expected_gen, my_seq, same_source, None);
+                        }
+                        let Some(live_rev) = live_rev_opt else {
                             return;
                         };
-                        let live_epoch = provider.source_epoch();
-                        if live_rev == expected_gen.revision
-                            && live_epoch == expected_gen.source_epoch
-                        {
+                        if same_source && matches!(error, DataError::Network(_)) {
+                            // A dropped connection or timeout leaves the remote
+                            // commit outcome uncertain; invalidate and refetch
+                            // instead of asserting that the batch rolled back.
+                            query_client.invalidate_resource(T::RESOURCE_NAME);
+                            if data_generation.try_get_untracked().is_some() {
+                                refetch_list.dispatch(());
+                            }
+                            if soft_delete {
+                                if trash_open.try_get_untracked() == Some(true)
+                                    && can_delete.try_get_untracked().unwrap_or(false)
+                                {
+                                    let _ = fetch_trash.try_run(());
+                                } else {
+                                    let _ = trash_generation.try_set(None);
+                                }
+                            }
+                            toaster.error(
+                                if soft_delete {
+                                    "Move to recycle bin failed"
+                                } else {
+                                    "Bulk delete failed"
+                                },
+                                format!("{error} — refreshing view to confirm server state."),
+                            );
+                        } else if same_source {
                             let _ = set_data.try_update(|rows| {
                                 let existing: HashSet<RecordId> =
                                     rows.iter().map(AdminResource::record_id).collect();
@@ -1531,7 +1968,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             });
                             query_client.rollback(cache_snapshot);
                             toaster.error(
-                                format!("Bulk delete rolled back ({count} rows restored)"),
+                                if soft_delete {
+                                    format!(
+                                        "Move to recycle bin rolled back ({count} rows restored)"
+                                    )
+                                } else {
+                                    format!("Bulk delete rolled back ({count} rows restored)")
+                                },
                                 error.to_string(),
                             );
                         } else {
@@ -1545,7 +1988,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 refetch_list.dispatch(());
                             }
                             toaster.error(
-                                "Bulk delete failed",
+                                if soft_delete {
+                                    "Move to recycle bin failed"
+                                } else {
+                                    "Bulk delete failed"
+                                },
                                 format!("{error} — view synced with the current data source."),
                             );
                         }
@@ -1554,6 +2001,508 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             });
         },
     );
+
+    // ---- Single-record soft-delete (from the edit drawer) ----------------
+    let on_single_soft_delete =
+        Callback::new(move |(expected_gen, id): (ListGeneration, RecordId)| {
+            if !T::supports_soft_delete() || !can_delete.get_untracked() {
+                return;
+            }
+            let current = current_source_generation();
+            if expected_gen != current {
+                toaster.warning(
+                    "Delete cancelled",
+                    "The data source changed — reopen the record before moving it to the bin.",
+                );
+                return;
+            }
+            let epoch = expected_gen.source_epoch;
+            let Some(reserved_ids) = in_flight_edits
+                .try_update_value(|edits| edits.try_reserve_all(std::slice::from_ref(&id), epoch))
+                .flatten()
+            else {
+                toaster.info(
+                    "Update pending on record",
+                    "Wait for the current change to finish before moving to the recycle bin.",
+                );
+                return;
+            };
+            let id_set: HashSet<RecordId> = std::iter::once(id.clone()).collect();
+            let cache_snapshot =
+                query_client.with_value(|client| client.snapshot(T::RESOURCE_NAME));
+            let captured = RwSignal::new(Option::<T>::None);
+            set_data.update(|rows| {
+                if let Some(pos) = rows.iter().position(|row| row.record_id() == id) {
+                    captured.set(Some(rows.remove(pos)));
+                }
+            });
+            let before = captured.get_untracked();
+            let my_seq = next_mutation_seq();
+            if before.is_some() {
+                reserve_undo(expected_gen, my_seq);
+            }
+            let after = before.clone().map(|mut row| {
+                let ts = iso_timestamp_now();
+                let _ = soft_delete_in_place(&mut row, &ts);
+                row
+            });
+            query_client
+                .with_value(|client| client.optimistic_delete::<T>(T::RESOURCE_NAME, &id_set));
+            let remaining: HashSet<RecordId> = selection
+                .snapshot()
+                .into_iter()
+                .filter(|selected| selected != &id)
+                .collect();
+            selection.restore(remaining);
+
+            let provider = provider.get_value();
+            let query_client = query_client.get_value();
+            let actor = auth.current_or_viewer();
+            let refetch_list = refetch;
+            leptos::task::spawn_local(async move {
+                let result = provider.delete_in_epoch(T::RESOURCE_NAME, &id, epoch).await;
+                let _ = in_flight_edits.try_update_value(|edits| {
+                    edits.release_all(&reserved_ids, epoch);
+                });
+                let live_rev_opt = invalidation_revision.try_get_untracked();
+                let live_epoch = provider.source_epoch();
+                let same_source = live_rev_opt == Some(expected_gen.revision)
+                    && live_epoch == expected_gen.source_epoch;
+                match result {
+                    Ok(()) => {
+                        audit.log(
+                            &actor,
+                            AuditAction::SoftDelete,
+                            T::RESOURCE_NAME,
+                            id.to_string(),
+                            format!("Moved {} #{id} to recycle bin", T::RESOURCE_LABEL),
+                            AuditStatus::Committed,
+                        );
+                        if let (Some(before_row), Some(after_row)) = (before, after) {
+                            settle_undo(
+                                expected_gen,
+                                my_seq,
+                                same_source,
+                                Some(UndoCommand {
+                                    label: format!("Move #{id} to recycle bin"),
+                                    affected_ids: vec![id.clone()],
+                                    before_rows: vec![before_row],
+                                    after_rows: vec![after_row],
+                                }),
+                            );
+                        }
+                        query_client.invalidate_resource(T::RESOURCE_NAME);
+                        if same_source {
+                            if trash_generation.try_get_untracked() == Some(Some(expected_gen)) {
+                                let _ = trash_total.try_update(|n| *n = n.saturating_add(1));
+                            }
+                            if trash_open.try_get_untracked() == Some(true)
+                                && can_delete.try_get_untracked().unwrap_or(false)
+                            {
+                                let _ = fetch_trash.try_run(());
+                            }
+                        }
+                        if data_generation.try_get_untracked().is_some() {
+                            refetch_list.dispatch(());
+                        }
+                        toaster.success(
+                            format!("Moved #{id} to recycle bin"),
+                            "Restore from the Recycle Bin or press ⌘Z to undo.",
+                        );
+                    }
+                    Err(error) => {
+                        audit.log(
+                            &actor,
+                            AuditAction::SoftDelete,
+                            T::RESOURCE_NAME,
+                            id.to_string(),
+                            format!("Move to recycle bin failed: {error}"),
+                            if error.is_unauthorized() {
+                                AuditStatus::Denied
+                            } else {
+                                AuditStatus::RolledBack
+                            },
+                        );
+                        if before.is_some() {
+                            settle_undo(expected_gen, my_seq, same_source, None);
+                        }
+                        let Some(live_rev) = live_rev_opt else {
+                            return;
+                        };
+                        if same_source {
+                            if let Some(before_row) = before {
+                                let _ = set_data.try_update(|rows| {
+                                    if !rows.iter().any(|row| row.record_id() == id) {
+                                        rows.push(before_row);
+                                    }
+                                });
+                            }
+                            query_client.rollback(cache_snapshot);
+                        } else if live_rev == expected_gen.revision {
+                            query_client.invalidate_all();
+                        }
+                        toaster.error("Move to recycle bin failed", error.to_string());
+                    }
+                }
+            });
+        });
+
+    // ---- Recycle bin: restore & permanent purge --------------------------
+    let on_restore_record = Callback::new(move |id: RecordId| {
+        if !T::supports_soft_delete() || !can_delete.get_untracked() {
+            toaster.warning(
+                "Permission required",
+                "Only administrators can restore soft-deleted records.",
+            );
+            return;
+        }
+        let current = current_source_generation();
+        if trash_generation.get_untracked() != Some(current) {
+            toaster.info(
+                "Refreshing recycle bin",
+                "Wait for the recycle bin to finish refreshing before restoring.",
+            );
+            fetch_trash.run(());
+            return;
+        }
+        if trash_busy_ids.with_untracked(|ids| ids.contains(&id)) {
+            return;
+        }
+        let epoch = current.source_epoch;
+        let Some(reserved_ids) = in_flight_edits
+            .try_update_value(|edits| edits.try_reserve_all(std::slice::from_ref(&id), epoch))
+            .flatten()
+        else {
+            toaster.info(
+                "Operation pending",
+                "Wait for the current change on this record to finish.",
+            );
+            return;
+        };
+        let before_row = trash_rows
+            .with_untracked(|rows| rows.iter().find(|row| row.record_id() == id).cloned());
+        let my_seq = next_mutation_seq();
+        if before_row.is_some() {
+            reserve_undo(current, my_seq);
+        }
+        trash_busy_ids.update(|ids| {
+            ids.insert(id.clone());
+        });
+
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+        let actor = auth.current_or_viewer();
+        let refetch_list = refetch;
+        leptos::task::spawn_local(async move {
+            let result = provider
+                .restore_in_epoch::<T>(T::RESOURCE_NAME, &id, epoch)
+                .await;
+            let _ = trash_busy_ids.try_update(|ids| {
+                ids.remove(&id);
+            });
+            let _ = in_flight_edits.try_update_value(|edits| {
+                edits.release_all(&reserved_ids, epoch);
+            });
+            let live_rev_opt = invalidation_revision.try_get_untracked();
+            let live_epoch = provider.source_epoch();
+            let same_source =
+                live_rev_opt == Some(current.revision) && live_epoch == current.source_epoch;
+            match result {
+                Ok(restored) => {
+                    audit.log(
+                        &actor,
+                        AuditAction::Restore,
+                        T::RESOURCE_NAME,
+                        id.to_string(),
+                        format!("Restored {} #{id} from recycle bin", T::RESOURCE_LABEL),
+                        AuditStatus::Committed,
+                    );
+                    if let Some(before) = before_row {
+                        settle_undo(
+                            current,
+                            my_seq,
+                            same_source,
+                            Some(UndoCommand {
+                                label: format!("Restore #{id}"),
+                                affected_ids: vec![id.clone()],
+                                before_rows: vec![before],
+                                after_rows: vec![restored],
+                            }),
+                        );
+                    }
+                    query_client.invalidate_resource(T::RESOURCE_NAME);
+                    if same_source {
+                        let _ = trash_rows.try_update(|rows| {
+                            rows.retain(|row| row.record_id() != id);
+                        });
+                        let _ = trash_total.try_update(|n| *n = n.saturating_sub(1));
+                    } else if trash_open.try_get_untracked() == Some(true)
+                        && can_delete.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = fetch_trash.try_run(());
+                    }
+                    if data_generation.try_get_untracked().is_some() {
+                        refetch_list.dispatch(());
+                    }
+                    toaster.success(
+                        format!("Restored #{id}"),
+                        "Returned to the active list. Press ⌘Z to undo.",
+                    );
+                }
+                Err(error) => {
+                    if before_row.is_some() {
+                        settle_undo(current, my_seq, same_source, None);
+                    }
+                    audit.log(
+                        &actor,
+                        AuditAction::Restore,
+                        T::RESOURCE_NAME,
+                        id.to_string(),
+                        format!("Restore failed: {error}"),
+                        if error.is_unauthorized() {
+                            AuditStatus::Denied
+                        } else {
+                            AuditStatus::RolledBack
+                        },
+                    );
+                    if !same_source
+                        && invalidation_revision.try_get_untracked() == Some(current.revision)
+                        && provider.source_epoch() != current.source_epoch
+                    {
+                        query_client.invalidate_all();
+                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                        && trash_open.try_get_untracked() == Some(true)
+                        && can_delete.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = fetch_trash.try_run(());
+                        if matches!(error, DataError::Conflict(_))
+                            && data_generation.try_get_untracked().is_some()
+                        {
+                            refetch_list.dispatch(());
+                        }
+                    }
+                    toaster.error("Restore failed", error.to_string());
+                }
+            }
+        });
+    });
+
+    let on_request_purge = Callback::new(move |id: RecordId| {
+        if !T::supports_soft_delete() || !can_delete.get_untracked() {
+            return;
+        }
+        let current = current_source_generation();
+        if trash_generation.get_untracked() != Some(current) {
+            fetch_trash.run(());
+            return;
+        }
+        pending_purge.set(Some(PendingPurge::Single {
+            generation: current,
+            id,
+        }));
+    });
+
+    let on_request_purge_all = Callback::new(move |()| {
+        if !T::supports_soft_delete() || !can_delete.get_untracked() {
+            return;
+        }
+        let current = current_source_generation();
+        if trash_generation.get_untracked() != Some(current) {
+            fetch_trash.run(());
+            return;
+        }
+        let ids: Vec<RecordId> =
+            trash_rows.with_untracked(|rows| rows.iter().map(AdminResource::record_id).collect());
+        if ids.is_empty() {
+            return;
+        }
+        let truncated = trash_total.get_untracked() > ids.len() as u64;
+        pending_purge.set(Some(PendingPurge::Many {
+            generation: current,
+            ids,
+            truncated,
+        }));
+    });
+
+    let on_cancel_purge = Callback::new(move |_| pending_purge.set(None));
+    let on_confirm_purge = Callback::new(move |_| {
+        let Some(request) = pending_purge.get_untracked() else {
+            return;
+        };
+        pending_purge.set(None);
+        if !T::supports_soft_delete() || !can_delete.get_untracked() {
+            return;
+        }
+        let current = current_source_generation();
+        let (expected_gen, ids, is_single, truncated) = match request {
+            PendingPurge::Single { generation, id } => (generation, vec![id], true, false),
+            PendingPurge::Many {
+                generation,
+                ids,
+                truncated,
+            } => (generation, ids, false, truncated),
+        };
+        if expected_gen != current {
+            toaster.warning(
+                "Purge cancelled",
+                "The data source changed — please review the recycle bin and try again.",
+            );
+            return;
+        }
+        let epoch = expected_gen.source_epoch;
+        let Some(reserved_ids) = in_flight_edits
+            .try_update_value(|edits| edits.try_reserve_all(&ids, epoch))
+            .flatten()
+        else {
+            toaster.info(
+                "Operation pending",
+                "Wait for current changes on these records to finish before purging.",
+            );
+            return;
+        };
+        trash_busy_ids.update(|busy| {
+            for id in &ids {
+                busy.insert(id.clone());
+            }
+        });
+        let provider = provider.get_value();
+        let query_client = query_client.get_value();
+        let actor = auth.current_or_viewer();
+        let undo_controller = undo.get_value();
+        leptos::task::spawn_local(async move {
+            let result = if is_single {
+                provider
+                    .purge_in_epoch(T::RESOURCE_NAME, &ids[0], epoch)
+                    .await
+                    .map(|()| 1usize)
+            } else {
+                provider
+                    .purge_many_in_epoch(T::RESOURCE_NAME, &ids, epoch)
+                    .await
+            };
+            let _ = trash_busy_ids.try_update(|busy| {
+                for id in &ids {
+                    busy.remove(id);
+                }
+            });
+            let _ = in_flight_edits.try_update_value(|edits| {
+                edits.release_all(&reserved_ids, epoch);
+            });
+            let same_source = invalidation_revision.try_get_untracked()
+                == Some(expected_gen.revision)
+                && provider.source_epoch() == expected_gen.source_epoch;
+            let action = if is_single {
+                AuditAction::Purge
+            } else {
+                AuditAction::BulkPurge
+            };
+            match result {
+                Ok(purged_count) => {
+                    let purged_set: HashSet<RecordId> = ids.iter().cloned().collect();
+                    audit.log(
+                        &actor,
+                        action,
+                        T::RESOURCE_NAME,
+                        if is_single {
+                            ids[0].to_string()
+                        } else {
+                            format!("{purged_count} rows")
+                        },
+                        "Permanently purged from recycle bin",
+                        AuditStatus::Committed,
+                    );
+                    let all_purged = is_single || purged_count == purged_set.len();
+                    if all_purged {
+                        if undo_generation.try_get_untracked() == Some(Some(expected_gen)) {
+                            undo_controller.drop_entries_touching(&purged_set);
+                        }
+                        let _ = revisions.try_update(|entries| {
+                            entries.retain(|(rev_epoch, rev)| {
+                                !(*rev_epoch == epoch && purged_set.contains(&rev.record_id))
+                            });
+                        });
+                    }
+                    query_client.invalidate_resource(T::RESOURCE_NAME);
+                    if same_source {
+                        if !truncated && all_purged {
+                            let _ = trash_rows.try_update(|rows| {
+                                rows.retain(|row| !purged_set.contains(&row.record_id()));
+                            });
+                            let _ = trash_total
+                                .try_update(|n| *n = n.saturating_sub(purged_count as u64));
+                        } else if trash_open.try_get_untracked() == Some(true)
+                            && can_delete.try_get_untracked().unwrap_or(false)
+                        {
+                            let _ = fetch_trash.try_run(());
+                        } else {
+                            let _ = trash_generation.try_set(None);
+                        }
+                    } else if trash_open.try_get_untracked() == Some(true)
+                        && can_delete.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = fetch_trash.try_run(());
+                    }
+                    if is_single {
+                        toaster.success(
+                            format!("Permanently purged #{}", ids[0]),
+                            "This record can no longer be restored.",
+                        );
+                    } else if purged_count < purged_set.len() {
+                        toaster.success(
+                            format!("Purged {purged_count} of {} records", purged_set.len()),
+                            "Remaining records were already restored or removed.",
+                        );
+                    } else {
+                        let noun = if purged_count == 1 {
+                            "record"
+                        } else {
+                            "records"
+                        };
+                        toaster.success(
+                            format!("Permanently purged {purged_count} {noun}"),
+                            "These records can no longer be restored.",
+                        );
+                    }
+                }
+                Err(error) => {
+                    audit.log(
+                        &actor,
+                        action,
+                        T::RESOURCE_NAME,
+                        if is_single {
+                            ids[0].to_string()
+                        } else {
+                            format!("{} rows", ids.len())
+                        },
+                        format!("Purge failed: {error}"),
+                        if error.is_unauthorized() {
+                            AuditStatus::Denied
+                        } else {
+                            AuditStatus::RolledBack
+                        },
+                    );
+                    if matches!(error, DataError::NotFound(_))
+                        && undo_generation.try_get_untracked() == Some(Some(expected_gen))
+                    {
+                        let missing: HashSet<RecordId> = ids.into_iter().collect();
+                        undo_controller.drop_entries_touching(&missing);
+                    }
+                    if !same_source
+                        && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
+                        && provider.source_epoch() != expected_gen.source_epoch
+                    {
+                        query_client.invalidate_all();
+                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                        && trash_open.try_get_untracked() == Some(true)
+                        && can_delete.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = fetch_trash.try_run(());
+                    }
+                    toaster.error("Purge failed", error.to_string());
+                }
+            }
+        });
+    });
 
     // ---- Streaming export ------------------------------------------------
     let on_export = Callback::new(move |format: ExportFormat| {
@@ -1852,7 +2801,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         });
     });
     let drawer_is_open = Memo::new(move |_| editing.with(Option::is_some));
-    let session_for_sheet = StoredValue::new(active_drawer_session);
+    let session_for_sheet = StoredValue::new(active_drawer_session.clone());
     let has_active_query = bool_signal(move || query_text.with(|q| !q.trim().is_empty()));
     let on_retry_list = Callback::new(move |_| {
         refetch.dispatch(());
@@ -1951,16 +2900,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             );
             return;
         }
-        pending_delete.set(Some((loaded, ids)));
+        pending_delete.set(Some(PendingDelete::Bulk(loaded, ids)));
     });
+    let session_for_confirm_delete = active_drawer_session.clone();
     let on_confirm_bulk_delete = Callback::new(move |_| {
-        if let Some((expected_gen, ids)) = pending_delete.get_untracked() {
+        if let Some(request) = pending_delete.get_untracked() {
             pending_delete.set(None);
             let current_rev = invalidation_revision.get_untracked();
             let current_epoch = provider.with_value(|client| client.source_epoch());
-            if expected_gen.revision == current_rev && expected_gen.source_epoch == current_epoch {
-                on_bulk_delete.run((expected_gen, ids));
-            } else {
+            let expected_gen = request.generation();
+            if expected_gen.revision != current_rev || expected_gen.source_epoch != current_epoch {
                 if expected_gen.source_epoch != current_epoch
                     && expected_gen.revision == current_rev
                 {
@@ -1970,6 +2919,38 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     "Delete cancelled",
                     "The data source changed — please review your selection and try again.",
                 );
+                return;
+            }
+            match request {
+                PendingDelete::Bulk(_, ids) => on_bulk_delete.run((expected_gen, ids)),
+                PendingDelete::Single {
+                    session_id,
+                    generation,
+                    id,
+                } => {
+                    let matches_open = editing.with_untracked(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|(open_session, _, _)| *open_session == session_id)
+                    });
+                    if matches_open {
+                        let draft_scope = auth
+                            .user
+                            .with_untracked(|u| u.as_ref().map(|identity| identity.id.clone()));
+                        let key = form_draft_key(T::RESOURCE_NAME, &id, draft_scope.as_deref());
+                        if let Some(drafts) = active_drawer_drafts
+                            .try_update_value(|slot| slot.take())
+                            .flatten()
+                        {
+                            clear_matching_drafts(
+                                &key,
+                                &[drafts.written.as_ref(), drafts.restored.as_ref()],
+                            );
+                        }
+                        session_for_confirm_delete.fetch_add(1, Ordering::SeqCst);
+                        editing.set(None);
+                    }
+                    on_single_soft_delete.run((generation, id));
+                }
             }
         }
     });
@@ -1995,11 +2976,23 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     || sel_gen.source_epoch != current_epoch
                     || loaded_gen.is_some_and(|loaded| loaded != sel_gen)
             });
-        if let Some((pending_gen, pending_ids)) = pending_delete.get_untracked() {
-            let pending_set: HashSet<RecordId> = pending_ids.into_iter().collect();
+        if let Some(pending) = pending_delete.get_untracked() {
+            let pending_gen = pending.generation();
             let stale_source =
                 current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch;
-            if stale_source || current_ids != pending_set {
+            let invalidated_target = match &pending {
+                PendingDelete::Bulk(_, pending_ids) => {
+                    let pending_set: HashSet<&RecordId> = pending_ids.iter().collect();
+                    let current_refs: HashSet<&RecordId> = current_ids.iter().collect();
+                    current_refs != pending_set
+                }
+                PendingDelete::Single { session_id, .. } => editing.with_untracked(|slot| {
+                    !slot
+                        .as_ref()
+                        .is_some_and(|(open_session, _, _)| open_session == session_id)
+                }),
+            };
+            if stale_source || invalidated_target {
                 pending_delete.set(None);
                 if stale_source {
                     toaster.warning(
@@ -2007,6 +3000,20 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         "The data source changed — please review your selection and try again.",
                     );
                 }
+            }
+        }
+        if let Some(pending) = pending_purge.get_untracked() {
+            let pending_gen = match &pending {
+                PendingPurge::Single { generation, .. } | PendingPurge::Many { generation, .. } => {
+                    *generation
+                }
+            };
+            if current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch {
+                pending_purge.set(None);
+                toaster.warning(
+                    "Purge cancelled",
+                    "The data source changed — please review the recycle bin and try again.",
+                );
             }
         }
         if let Some(pending_gen) = pending_drawer_action
@@ -2033,6 +3040,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         if source_changed {
             clear_undo_history();
+            if T::supports_soft_delete() {
+                trash_fetch_seq.with_value(|seq| {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                });
+                trash_generation.set(None);
+                trash_rows.set(Vec::new());
+                trash_total.set(0);
+                trash_error.set(None);
+                trash_loading.set(false);
+                if trash_open.get_untracked() && can_delete.get_untracked() {
+                    fetch_trash.run(());
+                }
+            }
             if !current_ids.is_empty() {
                 selection.clear();
             }
@@ -2048,6 +3068,26 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         (current_rev, current_epoch, loaded_gen.or(last_loaded))
     });
+
+    if T::supports_soft_delete() {
+        Effect::new(move |_| {
+            if !can_delete.get() {
+                trash_fetch_seq.with_value(|seq| {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                });
+                trash_open.set(false);
+                pending_purge.set(None);
+                trash_rows.set(Vec::new());
+                trash_total.set(0);
+                trash_generation.set(None);
+                trash_error.set(None);
+                trash_loading.set(false);
+                if pending_delete.with_untracked(Option::is_some) {
+                    pending_delete.set(None);
+                }
+            }
+        });
+    }
 
     // Memoise the body view decision so row updates (SSE, inline edits, filters
     // that still match) keep `virtual_data_grid` mounted with its editor state.
@@ -2433,6 +3473,31 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     >
                         "↷ Redo"
                     </Button>
+                    {T::supports_soft_delete().then(|| {
+                        view! {
+                            <Show when=move || can_delete.get()>
+                                <Button
+                                    variant=ButtonVariant::Outline
+                                    size=ButtonSize::Sm
+                                    title="Open soft-deleted recycle bin".to_string()
+                                    on_click=Callback::new(move |_| {
+                                        trash_open.set(true);
+                                        fetch_trash.run(());
+                                    })
+                                >
+                                    {move || {
+                                        let loaded = trash_generation.with(Option::is_some);
+                                        let count = trash_total.get();
+                                        if loaded && count > 0 {
+                                            format!("🗑 Recycle Bin ({count})")
+                                        } else {
+                                            "🗑 Recycle Bin".to_string()
+                                        }
+                                    }}
+                                </Button>
+                            </Show>
+                        }
+                    })}
                     <Button
                         variant=ButtonVariant::Outline
                         size=ButtonSize::Sm
@@ -2598,30 +3663,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         Some("Reload required")
                     }
                 })
+                delete_label=if T::supports_soft_delete() {
+                    "🗑 Move to Bin"
+                } else {
+                    "🗑 Delete Selected"
+                }
                 on_select_all_filtered=on_select_all
                 on_clear_selection=on_clear_selection
                 on_bulk_update_field=on_bulk_update
                 on_export=on_export
                 on_bulk_delete=on_request_bulk_delete
-            />
-
-            <ConfirmDialog
-                is_open=Signal::derive(move || pending_delete.with(Option::is_some))
-                title=format!("Delete selected {}?", T::RESOURCE_LABEL.to_ascii_lowercase())
-                description=Signal::derive(move || {
-                    let count = pending_delete
-                        .with(|entry| entry.as_ref().map_or(0, |(_, ids)| ids.len()));
-                    let noun = if count == 1 { "record" } else { "records" };
-                    let label = T::RESOURCE_LABEL.to_ascii_lowercase();
-                    format!(
-                        "This permanently removes {count} selected {noun} from {label} and cannot be undone."
-                    )
-                })
-                confirm_label="Delete"
-                cancel_label="Cancel"
-                destructive=true
-                on_cancel=on_cancel_bulk_delete
-                on_confirm=on_confirm_bulk_delete
             />
 
             {admin_ui::import_modal::import_dialog_with_file::<T>(
@@ -2645,6 +3696,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let is_submitting = form.is_submitting;
                     let submit = engine.handle_submit;
                     let record_for_history = record_id.clone();
+                    let record_for_delete = StoredValue::new(record_id.clone());
 
                     let draft_scope = auth
                         .user
@@ -2725,10 +3777,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
                     let any_prompt_open = move || {
                         drawer_prompt_open.try_get().unwrap_or(false)
+                            || pending_delete.try_with(Option::is_some).unwrap_or(false)
                             || app_prompt_open.is_some_and(|sig| sig.try_get().unwrap_or(false))
                     };
                     let any_prompt_open_untracked = move || {
                         drawer_prompt_open.try_get_untracked().unwrap_or(false)
+                            || pending_delete
+                                .try_with_untracked(Option::is_some)
+                                .unwrap_or(false)
                             || app_prompt_open
                                 .is_some_and(|sig| sig.try_get_untracked().unwrap_or(false))
                     };
@@ -3444,30 +4500,73 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 
                                             {T::render_form(form.clone())}
 
-                                            <div class="flex items-center justify-end gap-2 border-t border-zinc-100 pt-5 dark:border-zinc-900">
-                                                <Button
-                                                    variant=ButtonVariant::Outline
-                                                    size=ButtonSize::Sm
-                                                    on_click=close_drawer
-                                                >
-                                                    "Cancel"
-                                                </Button>
-                                                <Button
-                                                    variant=ButtonVariant::Primary
-                                                    size=ButtonSize::Sm
-                                                    kind="submit"
-                                                    disabled=bool_signal(move || {
-                                                        is_submitting.get() || auto_saving.get()
-                                                    })
-                                                >
-                                                    {move || {
-                                                        if is_submitting.get() || auto_saving.get() {
-                                                            "Saving…"
-                                                        } else {
-                                                            "Save changes"
+                                            <div class="flex items-center justify-between gap-2 border-t border-zinc-100 pt-5 dark:border-zinc-900">
+                                                <div>
+                                                    {T::supports_soft_delete().then(|| {
+                                                        view! {
+                                                            <Show when=move || can_delete.get()>
+                                                                <Button
+                                                                    variant=ButtonVariant::Destructive
+                                                                    size=ButtonSize::Sm
+                                                                    title="Move this record to the recycle bin (save or discard unsaved edits first)".to_string()
+                                                                    disabled=bool_signal(move || {
+                                                                        is_dirty.get()
+                                                                            || is_submitting.get()
+                                                                            || auto_saving.get()
+                                                                            || !rows_match_current_source.get()
+                                                                    })
+                                                                    on_click=Callback::new(move |_| {
+                                                                        if is_dirty.get_untracked()
+                                                                            || is_submitting.get_untracked()
+                                                                            || auto_saving.get_untracked()
+                                                                        {
+                                                                            return;
+                                                                        }
+                                                                        if open_gen != current_source_generation() {
+                                                                            toaster.warning(
+                                                                                "Delete cancelled",
+                                                                                "The data source changed — reopen this record first.",
+                                                                            );
+                                                                            return;
+                                                                        }
+                                                                        pending_delete.set(Some(PendingDelete::Single {
+                                                                            session_id,
+                                                                            generation: open_gen,
+                                                                            id: record_for_delete.get_value(),
+                                                                        }));
+                                                                    })
+                                                                >
+                                                                    "🗑 Move to Bin"
+                                                                </Button>
+                                                            </Show>
                                                         }
-                                                    }}
-                                                </Button>
+                                                    })}
+                                                </div>
+                                                <div class="flex items-center gap-2">
+                                                    <Button
+                                                        variant=ButtonVariant::Outline
+                                                        size=ButtonSize::Sm
+                                                        on_click=close_drawer
+                                                    >
+                                                        "Cancel"
+                                                    </Button>
+                                                    <Button
+                                                        variant=ButtonVariant::Primary
+                                                        size=ButtonSize::Sm
+                                                        kind="submit"
+                                                        disabled=bool_signal(move || {
+                                                            is_submitting.get() || auto_saving.get()
+                                                        })
+                                                    >
+                                                        {move || {
+                                                            if is_submitting.get() || auto_saving.get() {
+                                                                "Saving…"
+                                                            } else {
+                                                                "Save changes"
+                                                            }
+                                                        }}
+                                                    </Button>
+                                                </div>
                                             </div>
                                         </form>
                                     }
@@ -3504,6 +4603,105 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     }
                 })}
             </Sheet>
+
+            {T::supports_soft_delete().then(|| {
+                view! {
+                    <RecycleBinDrawer<T>
+                        is_open=Signal::derive(move || trash_open.get())
+                        on_close=Callback::new(move |_| trash_open.set(false))
+                        rows=Signal::derive(move || trash_rows.get())
+                        total=Signal::derive(move || trash_total.get())
+                        loading=Signal::derive(move || trash_loading.get())
+                        error=Signal::derive(move || trash_error.get())
+                        busy_ids=Signal::derive(move || trash_busy_ids.get())
+                        can_manage=can_delete
+                        actions_blocked=Signal::derive(move || {
+                            let _ = invalidation_revision.get();
+                            let _ = data_generation.get();
+                            if trash_generation.get() == Some(current_source_generation()) {
+                                None
+                            } else if trash_loading.get() {
+                                Some("Refreshing recycle bin…")
+                            } else {
+                                Some("Recycle bin is out of date — refresh before modifying.")
+                            }
+                        })
+                        on_refresh=fetch_trash
+                        on_restore=on_restore_record
+                        on_purge=on_request_purge
+                        on_purge_all=on_request_purge_all
+                    />
+                }
+            })}
+
+            <ConfirmDialog
+                is_open=Signal::derive(move || pending_delete.with(Option::is_some))
+                title=if T::supports_soft_delete() {
+                    format!("Move {} to recycle bin?", T::RESOURCE_LABEL.to_ascii_lowercase())
+                } else {
+                    format!("Delete selected {}?", T::RESOURCE_LABEL.to_ascii_lowercase())
+                }
+                description=Signal::derive(move || {
+                    let count = pending_delete
+                        .with(|entry| entry.as_ref().map_or(0, PendingDelete::count));
+                    let noun = if count == 1 { "record" } else { "records" };
+                    let label = T::RESOURCE_LABEL.to_ascii_lowercase();
+                    if T::supports_soft_delete() {
+                        format!(
+                            "Moves {count} {noun} from {label} to the recycle bin. You can restore them later or press ⌘Z to undo."
+                        )
+                    } else {
+                        format!(
+                            "This permanently removes {count} selected {noun} from {label} and cannot be undone."
+                        )
+                    }
+                })
+                confirm_label=if T::supports_soft_delete() {
+                    "Move to Bin"
+                } else {
+                    "Delete"
+                }
+                cancel_label="Cancel"
+                destructive=true
+                on_cancel=on_cancel_bulk_delete
+                on_confirm=on_confirm_bulk_delete
+            />
+
+            {T::supports_soft_delete().then(|| {
+                view! {
+                    <ConfirmDialog
+                        is_open=Signal::derive(move || pending_purge.with(Option::is_some))
+                        title="Permanently delete from recycle bin?"
+                        description=Signal::derive(move || {
+                            pending_purge.with(|entry| match entry {
+                                Some(PendingPurge::Single { id, .. }) => format!(
+                                    "This permanently deletes record #{id} from {} and cannot be undone.",
+                                    T::RESOURCE_LABEL.to_ascii_lowercase()
+                                ),
+                                Some(PendingPurge::Many { ids, truncated, .. }) => {
+                                    let count = ids.len();
+                                    let noun = if count == 1 { "record" } else { "records" };
+                                    if *truncated {
+                                        format!(
+                                            "This permanently deletes only the {count} currently loaded {noun} from the recycle bin and cannot be undone."
+                                        )
+                                    } else {
+                                        format!(
+                                            "This permanently deletes {count} {noun} from the recycle bin and cannot be undone."
+                                        )
+                                    }
+                                }
+                                None => String::new(),
+                            })
+                        })
+                        confirm_label="Permanently delete"
+                        cancel_label="Cancel"
+                        destructive=true
+                        on_cancel=on_cancel_purge
+                        on_confirm=on_confirm_purge
+                    />
+                }
+            })}
 
             <UnsavedChangesDialog
                 guard=drawer_guard

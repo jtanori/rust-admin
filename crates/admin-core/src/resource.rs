@@ -125,6 +125,15 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
     fn visible_columns() -> Vec<ColumnDef> {
         Self::columns()
     }
+
+    /// Whether this resource models deletion as soft-delete via a hidden
+    /// `deleted_at` field (for example via `#[admin(soft_delete)]`).
+    ///
+    /// When `false` (the default), deletes remove records permanently and the
+    /// recycle bin UI is hidden.
+    fn supports_soft_delete() -> bool {
+        false
+    }
 }
 
 /// Helper used by generic code that only needs a record's identity.

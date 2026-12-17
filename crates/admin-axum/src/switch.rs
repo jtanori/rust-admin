@@ -9,8 +9,27 @@ use admin_db::{InMemoryBackend, SqlBackend, StorageBackend};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, RwLockReadGuard};
+
+/// Monotonic counter shared across every backend swap and static state in this
+/// process so two distinct active backends never share the same generation.
+pub(crate) fn next_generation_token() -> String {
+    static BOOT_NONCE: OnceLock<u128> = OnceLock::new();
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nonce = *BOOT_NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        nanos ^ (pid << 64)
+    });
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    format!("{nonce:x}-{seq}")
+}
 
 /// Holds whichever [`StorageBackend`] is currently active for one resource.
 ///
@@ -21,6 +40,9 @@ pub struct SwitchableBackend<T: AdminResource> {
     /// Mirrors the inner backend's driver so the synchronous `driver_kind`
     /// never lies about what is actually serving requests.
     driver: StdRwLock<DatabaseDriver>,
+    /// Opaque `<boot_nonce>-<seq>` generation token updated atomically inside
+    /// [`Self::swap`] while holding the write lock on `current`.
+    generation: StdRwLock<String>,
 }
 
 impl<T: AdminResource> SwitchableBackend<T> {
@@ -29,7 +51,19 @@ impl<T: AdminResource> SwitchableBackend<T> {
         Self {
             current: RwLock::new(backend),
             driver: StdRwLock::new(driver),
+            generation: StdRwLock::new(next_generation_token()),
         }
+    }
+
+    /// Returns the opaque generation token of the currently active backend.
+    ///
+    /// Callers that also need the token to stay fixed across a read or write
+    /// should hold [`Self::read`] while reading the token and executing.
+    pub fn generation(&self) -> String {
+        self.generation
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Clones the currently active backend handle.
@@ -50,9 +84,15 @@ impl<T: AdminResource> SwitchableBackend<T> {
     pub async fn swap(&self, backend: Arc<dyn StorageBackend<T>>) {
         let driver = backend.driver_kind();
         let mut current = self.current.write().await;
+        // Allocate the sequence token while holding the write lock so
+        // concurrent swaps can never publish generations out of order.
+        let next_gen = next_generation_token();
         *current = backend;
         if let Ok(mut current_driver) = self.driver.write() {
             *current_driver = driver;
+        }
+        if let Ok(mut current_gen) = self.generation.write() {
+            *current_gen = next_gen;
         }
     }
 }
@@ -93,6 +133,10 @@ where
         self.current.read().await.update(id, record).await
     }
 
+    async fn update_if_active(&self, id: &RecordId, record: T) -> Result<T, DataError> {
+        self.current.read().await.update_if_active(id, record).await
+    }
+
     async fn delete(&self, id: &RecordId) -> Result<(), DataError> {
         self.current.read().await.delete(id).await
     }
@@ -103,6 +147,26 @@ where
 
     async fn batch_update(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
         self.current.read().await.batch_update(req).await
+    }
+
+    async fn batch_update_active(&self, req: &BatchUpdateRequest) -> Result<usize, DataError> {
+        self.current.read().await.batch_update_active(req).await
+    }
+
+    async fn restore(&self, id: &RecordId) -> Result<T, DataError> {
+        self.current.read().await.restore(id).await
+    }
+
+    async fn restore_many(&self, ids: &[RecordId]) -> Result<Vec<T>, DataError> {
+        self.current.read().await.restore_many(ids).await
+    }
+
+    async fn purge(&self, id: &RecordId) -> Result<(), DataError> {
+        self.current.read().await.purge(id).await
+    }
+
+    async fn purge_many(&self, ids: &[RecordId]) -> Result<Vec<RecordId>, DataError> {
+        self.current.read().await.purge_many(ids).await
     }
 }
 

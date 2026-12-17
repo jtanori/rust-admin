@@ -43,6 +43,8 @@ pub enum DataError {
     Network(String),
     #[error("Serialization error: {0}")]
     Serialization(String),
+    #[error("Conflict: {0}")]
+    Conflict(String),
     #[error("Custom provider error: {0}")]
     Custom(String),
 }
@@ -177,6 +179,140 @@ pub trait DataProvider: 'static {
         self.delete_many(resource, req).await
     }
 
+    /// Like [`Self::delete`], but rejects the request if the active backing
+    /// store no longer matches `expected_epoch`. Multi-store providers must
+    /// not silently fail over to a different store on transport failure.
+    async fn delete_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        if self.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("delete"));
+        }
+        self.delete(resource, id).await
+    }
+
+    /// Restores a soft-deleted record from the recycle bin, returning the
+    /// restored record payload.
+    ///
+    /// Providers that do not support soft delete return [`DataError::Custom`].
+    async fn restore_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<serde_json::Value, DataError> {
+        let _ = (resource, id);
+        Err(DataError::Custom(
+            "restore is not supported by this provider".to_string(),
+        ))
+    }
+
+    /// Like [`Self::restore_raw`], but rejects the request if the active
+    /// backing store no longer matches `expected_epoch`. Multi-store providers
+    /// must not silently fail over to a different store on transport failure.
+    async fn restore_in_epoch_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<serde_json::Value, DataError> {
+        if self.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("restore"));
+        }
+        self.restore_raw(resource, id).await
+    }
+
+    /// Restores multiple soft-deleted records, returning the count restored.
+    /// The default implementation deduplicates `ids` and calls
+    /// [`Self::restore_raw`] sequentially.
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let mut restored = 0usize;
+        for id in ids {
+            if seen.insert(id.clone()) {
+                self.restore_raw(resource, id).await?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Like [`Self::restore_many`], guarded by `expected_epoch` without silent
+    /// failover across stores.
+    async fn restore_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        if self.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("restore"));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.restore_many(resource, ids).await
+    }
+
+    /// Permanently removes a soft-deleted record from the recycle bin.
+    ///
+    /// Providers that support soft delete should refuse to purge an active
+    /// record (returning [`DataError::Conflict`]).
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        let _ = (resource, id);
+        Err(DataError::Custom(
+            "purge is not supported by this provider".to_string(),
+        ))
+    }
+
+    /// Like [`Self::purge`], guarded by `expected_epoch` without silent
+    /// failover across stores.
+    async fn purge_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        if self.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("purge"));
+        }
+        self.purge(resource, id).await
+    }
+
+    /// Permanently removes multiple soft-deleted records, returning the count
+    /// purged. The default implementation deduplicates `ids` and calls
+    /// [`Self::purge`] sequentially.
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let mut purged = 0usize;
+        for id in ids {
+            if seen.insert(id.clone()) {
+                self.purge(resource, id).await?;
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Like [`Self::purge_many`], guarded by `expected_epoch` without silent
+    /// failover across stores.
+    async fn purge_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        if self.source_epoch() != expected_epoch {
+            return Err(source_epoch_mismatch_for("purge"));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.purge_many(resource, ids).await
+    }
+
     /// Atomic bulk field update. Overridden by REST/HTTP providers.
     async fn update_many(
         &self,
@@ -223,7 +359,15 @@ pub trait DataProvider: 'static {
 }
 
 pub(crate) fn source_epoch_mismatch_error() -> DataError {
-    DataError::Custom("The active data source changed before the bulk delete ran.".to_string())
+    source_epoch_mismatch_for("bulk delete")
+}
+
+/// Canonical error returned when an epoch-guarded mutation observes a different
+/// [`DataProvider::source_epoch`] than expected.
+pub fn source_epoch_mismatch_for(operation: &str) -> DataError {
+    DataError::Custom(format!(
+        "The active data source changed before the {operation} ran."
+    ))
 }
 
 /// Strongly typed sugar over the erased [`DataProvider`] contract.
@@ -306,6 +450,29 @@ pub trait DataProviderExt: DataProvider {
             data,
             total: raw.total,
         })
+    }
+
+    /// Typed sugar for [`DataProvider::restore_raw`].
+    async fn restore<T: DeserializeOwned + 'static>(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<T, DataError> {
+        let raw = self.restore_raw(resource, id).await?;
+        serde_json::from_value(raw).map_err(|e| DataError::Serialization(e.to_string()))
+    }
+
+    /// Typed sugar for [`DataProvider::restore_in_epoch_raw`].
+    async fn restore_in_epoch<T: DeserializeOwned + 'static>(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<T, DataError> {
+        let raw = self
+            .restore_in_epoch_raw(resource, id, expected_epoch)
+            .await?;
+        serde_json::from_value(raw).map_err(|e| DataError::Serialization(e.to_string()))
     }
 
     /// Strongly typed sugar over [`DataProvider::invoke_rpc_raw`].
@@ -402,6 +569,77 @@ impl<P: DataProvider + ?Sized> DataProvider for std::rc::Rc<P> {
     ) -> Result<usize, DataError> {
         (**self)
             .delete_many_in_epoch(resource, req, expected_epoch)
+            .await
+    }
+
+    async fn delete_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        (**self).delete_in_epoch(resource, id, expected_epoch).await
+    }
+
+    async fn restore_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self).restore_raw(resource, id).await
+    }
+
+    async fn restore_in_epoch_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self)
+            .restore_in_epoch_raw(resource, id, expected_epoch)
+            .await
+    }
+
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        (**self).restore_many(resource, ids).await
+    }
+
+    async fn restore_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        (**self)
+            .restore_many_in_epoch(resource, ids, expected_epoch)
+            .await
+    }
+
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        (**self).purge(resource, id).await
+    }
+
+    async fn purge_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        (**self).purge_in_epoch(resource, id, expected_epoch).await
+    }
+
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        (**self).purge_many(resource, ids).await
+    }
+
+    async fn purge_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        (**self)
+            .purge_many_in_epoch(resource, ids, expected_epoch)
             .await
     }
 
@@ -510,6 +748,77 @@ impl<P: DataProvider + ?Sized> DataProvider for std::sync::Arc<P> {
     ) -> Result<usize, DataError> {
         (**self)
             .delete_many_in_epoch(resource, req, expected_epoch)
+            .await
+    }
+
+    async fn delete_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        (**self).delete_in_epoch(resource, id, expected_epoch).await
+    }
+
+    async fn restore_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self).restore_raw(resource, id).await
+    }
+
+    async fn restore_in_epoch_raw(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<serde_json::Value, DataError> {
+        (**self)
+            .restore_in_epoch_raw(resource, id, expected_epoch)
+            .await
+    }
+
+    async fn restore_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        (**self).restore_many(resource, ids).await
+    }
+
+    async fn restore_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        (**self)
+            .restore_many_in_epoch(resource, ids, expected_epoch)
+            .await
+    }
+
+    async fn purge(&self, resource: &str, id: &RecordId) -> Result<(), DataError> {
+        (**self).purge(resource, id).await
+    }
+
+    async fn purge_in_epoch(
+        &self,
+        resource: &str,
+        id: &RecordId,
+        expected_epoch: u64,
+    ) -> Result<(), DataError> {
+        (**self).purge_in_epoch(resource, id, expected_epoch).await
+    }
+
+    async fn purge_many(&self, resource: &str, ids: &[RecordId]) -> Result<usize, DataError> {
+        (**self).purge_many(resource, ids).await
+    }
+
+    async fn purge_many_in_epoch(
+        &self,
+        resource: &str,
+        ids: &[RecordId],
+        expected_epoch: u64,
+    ) -> Result<usize, DataError> {
+        (**self)
+            .purge_many_in_epoch(resource, ids, expected_epoch)
             .await
     }
 
