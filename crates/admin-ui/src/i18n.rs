@@ -102,9 +102,32 @@ pub fn persist_locale(locale: Locale) -> bool {
     }
 }
 
+/// Reads `WorkspacePreferences.locale` directly from `localStorage`, returning
+/// `None` when storage is unavailable, unreadable, corrupt, or holds an
+/// unrecognized locale tag (so a read failure is never mistaken for confirmed
+/// [`Locale::EnUs`]). Returns `Some(Locale::default())` when storage is readable
+/// and the preferences key has not been written yet.
+#[cfg(target_arch = "wasm32")]
+fn read_persisted_locale_if_readable() -> Option<Locale> {
+    let storage = web_sys::window()?.local_storage().ok().flatten()?;
+    match storage.get_item(crate::preferences::PREFERENCES_KEY) {
+        Ok(Some(raw)) => {
+            let prefs: admin_core::WorkspacePreferences = serde_json::from_str(&raw).ok()?;
+            Locale::from_id_or_language(&prefs.locale)
+        }
+        Ok(None) => Some(Locale::default()),
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_persisted_locale_if_readable() -> Option<Locale> {
+    None
+}
+
 #[cfg(target_arch = "wasm32")]
 fn persisted_matches_storage(locale: Locale) -> bool {
-    load_persisted_locale() == locale
+    read_persisted_locale_if_readable() == Some(locale)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,11 +281,16 @@ impl I18nController {
 
     /// Creates a controller initialized from `WorkspacePreferences.locale` (or
     /// [`Locale::EnUs`] when unset/unknown) and applies `<html lang>`.
+    ///
+    /// Marks the initial locale as persisted only when browser storage was
+    /// readable and confirmed the value (so a transient read error is never
+    /// mistaken for a persisted [`Locale::EnUs`]).
     pub fn from_preferences() -> Self {
-        let initial = load_persisted_locale();
+        let confirmed = read_persisted_locale_if_readable();
+        let initial = confirmed.unwrap_or_default();
         apply_document_lang(initial);
         let controller = Self::with_locale(initial);
-        controller.persisted_locale.set_value(Some(initial));
+        controller.persisted_locale.set_value(confirmed);
         controller
     }
 
@@ -971,8 +999,13 @@ mod tests {
             assert!(!explicit.set_locale(Locale::DeDe));
             assert!(!explicit.storage_ok().get_untracked());
 
-            // A controller loaded from preferences starts marked persisted.
+            // On native (and on wasm32 when storage is unreadable),
+            // `from_preferences()` falls back to `EnUs` without assuming it is
+            // already persisted until a save is confirmed.
             let controller = I18nController::from_preferences();
+            assert_eq!(controller.current_untracked(), Locale::EnUs);
+            assert!(!controller.is_current_persisted());
+            controller.mark_persisted(Locale::EnUs, true);
             assert!(controller.is_current_persisted());
 
             // Ephemeral switch (e.g. SettingsPanel before saving) leaves the

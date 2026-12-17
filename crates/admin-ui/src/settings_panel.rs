@@ -135,11 +135,22 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         let locale_changed = next.locale != previous.locale;
         let preview_only_locale = i18n.is_some_and(|controller| !controller.persists());
         let mut parsed_locale = None;
+        let mut reset_locale_clamped = false;
         if let Some(controller) = i18n {
             if locale_changed || is_reset {
                 if let Some(parsed) = Locale::from_id_or_language(&next.locale) {
                     if controller.set_locale_ephemeral(parsed) {
                         parsed_locale = Some(parsed);
+                    } else if is_reset {
+                        if let Some(supported) = controller.available().into_iter().next() {
+                            if controller.set_locale_ephemeral(supported) {
+                                parsed_locale = Some(supported);
+                            }
+                            next.locale = controller.current_untracked().id().to_string();
+                            reset_locale_clamped = next.locale != parsed.id();
+                        } else {
+                            next.locale = controller.current_untracked().id().to_string();
+                        }
                     } else {
                         next.locale = controller.current_untracked().id().to_string();
                     }
@@ -192,6 +203,8 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         if saved {
             let note = if is_reset && preview_only_locale {
                 "Preferences reset; language stays session-only while persistence is disabled."
+            } else if is_reset && reset_locale_clamped {
+                "Preferences reset; language set to the default supported locale."
             } else if preview_only_locale && locale_changed {
                 "Preferences saved; language stays session-only while persistence is disabled."
             } else {
