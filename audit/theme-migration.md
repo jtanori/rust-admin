@@ -47,7 +47,11 @@ danger red only reaches 2.69:1 against white; status *text* uses
 600-level fills fail 4.5:1 as small text on their own 10% tints.
 `badge.rs` keeps literal `emerald-*`/`amber-*`/`sky-*` for its
 Success/Warning/Info variants — those literals are the contrast-passing
-originals and are listed here rather than silently migrated.
+originals and are listed here rather than silently migrated. The core
+controls (Button, Input/Textarea and friends) now round via
+`rounded-[var(--ra-radius)]` instead of a fixed `rounded-md`, so the
+Settings radius slider actually shapes them; intentionally circular
+controls stay `rounded-full`.
 
 ## Not migrated (PARTIAL — remaining literal-count by file)
 

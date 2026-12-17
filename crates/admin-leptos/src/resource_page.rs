@@ -664,37 +664,76 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     // theme toggle, Settings) persist without touching our signals, so a
     // monolithic write would replay this tab's snapshot of unrelated fields
     // over their newer values on every layout edit.
+    let previous_layout =
+        StoredValue::new(preferences.get_value().column_layout_for(T::RESOURCE_NAME));
     Effect::new(move |_| {
-        let mut preferences = admin_ui::preferences::commit_base();
-        preferences.density = density.get();
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let base = admin_ui::preferences::commit_base();
+        let mut next = base.clone();
+        next.density = density.get();
+        if next != base {
+            admin_ui::preferences::mark_pending(&base, &next);
+            if !persist_preferences(&next) {
+                // Storage can be unavailable (private mode); the UI keeps
+                // working, it just will not survive a reload.
+            }
         }
     });
     Effect::new(move |_| {
-        let mut preferences = admin_ui::preferences::commit_base();
-        preferences
-            .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let base = admin_ui::preferences::commit_base();
+        let mut next = base.clone();
+        next.set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
+        if next != base {
+            admin_ui::preferences::mark_pending(&base, &next);
+            if !persist_preferences(&next) {
+                // Storage can be unavailable (private mode); the UI keeps
+                // working, it just will not survive a reload.
+            }
         }
     });
     Effect::new(move |_| {
-        let mut preferences = admin_ui::preferences::commit_base();
-        preferences.set_column_layout(T::RESOURCE_NAME, column_layout.get());
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let layout = column_layout.get();
+        let previous = previous_layout.get_value();
+        let base = admin_ui::preferences::commit_base();
+        let mut next = base.clone();
+        // Patch what this tab changed onto the freshest record: the signal
+        // holds a mounted snapshot for columns this tab never touched, and
+        // writing those back would clobber widths other tabs saved.
+        let mut merged_layout = next.column_layout_for(T::RESOURCE_NAME);
+        if layout.widths != previous.widths {
+            for (column, width) in &layout.widths {
+                if previous.widths.get(column) != Some(width) {
+                    merged_layout.widths.insert(column.clone(), *width);
+                }
+            }
+        }
+        if layout.order != previous.order {
+            merged_layout.order = layout.order.clone();
+        }
+        if layout.pinned != previous.pinned {
+            merged_layout.pinned = layout.pinned.clone();
+        }
+        if let Some(mut slot) = previous_layout.try_write_value() {
+            *slot = layout;
+        }
+        next.set_column_layout(T::RESOURCE_NAME, merged_layout);
+        if next != base {
+            admin_ui::preferences::mark_pending(&base, &next);
+            if !persist_preferences(&next) {
+                // Storage can be unavailable (private mode); the UI keeps
+                // working, it just will not survive a reload.
+            }
         }
     });
     Effect::new(move |_| {
-        let mut preferences = admin_ui::preferences::commit_base();
-        preferences.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let base = admin_ui::preferences::commit_base();
+        let mut next = base.clone();
+        next.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
+        if next != base {
+            admin_ui::preferences::mark_pending(&base, &next);
+            if !persist_preferences(&next) {
+                // Storage can be unavailable (private mode); the UI keeps
+                // working, it just will not survive a reload.
+            }
         }
     });
     let revisions = RwSignal::new(Vec::<(u64, RecordRevision<T>)>::new());

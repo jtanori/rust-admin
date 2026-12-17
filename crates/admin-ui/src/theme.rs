@@ -99,9 +99,11 @@ pub fn toggle_dark_mode() -> bool {
     // applied record would republish this tab's older theme over a newer
     // one another tab just saved. The applied record stays display-only
     // (watcher, export, set_dark_mode).
-    let mut preferences = crate::preferences::commit_base();
+    let base = crate::preferences::commit_base();
+    let mut preferences = base.clone();
     preferences.dark_mode = enabled;
     preferences.theme_mode = if enabled { "dark" } else { "light" }.to_string();
+    crate::preferences::mark_pending(&base, &preferences);
     let theme = preferences.theme();
     apply_theme(&theme, enabled);
     crate::preferences::note_applied(preferences.theme_mode().id(), &theme);

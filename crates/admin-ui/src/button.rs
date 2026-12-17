@@ -35,7 +35,7 @@ pub fn Button(
     children: Children,
 ) -> impl IntoView {
     let base = format!(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors select-none cursor-pointer disabled:pointer-events-none disabled:opacity-50 {FOCUS_RING}"
+        "inline-flex items-center justify-center gap-1.5 rounded-[var(--ra-radius)] font-medium transition-colors select-none cursor-pointer disabled:pointer-events-none disabled:opacity-50 {FOCUS_RING}"
     );
 
     let variant_classes = match variant {

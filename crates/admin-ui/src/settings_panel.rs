@@ -145,6 +145,39 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     apply_preferences(&initial_preferences);
     let preferences = RwSignal::new(initial_preferences);
 
+    // Keep the mode selector in sync with mode changes made outside this
+    // panel (the shell theme button): watch the root class and re-read the
+    // *applied* mode — not the DOM class — so `system` stays selected when
+    // the OS flips the class underneath it.
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::JsCast;
+        if let Some(root) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.document_element())
+        {
+            let preferences_signal = preferences;
+            let listener: Closure<dyn Fn(js_sys::Array)> =
+                Closure::new(move |_records: js_sys::Array| {
+                    let mode = crate::preferences::applied_theme()
+                        .map(|(mode, _)| mode)
+                        .unwrap_or_else(|| crate::preferences::current_preferences().theme_mode);
+                    preferences_signal.update(|prefs| prefs.theme_mode = mode);
+                });
+            if let Ok(observer) = web_sys::MutationObserver::new(listener.as_ref().unchecked_ref())
+            {
+                let options = web_sys::MutationObserverInit::new();
+                let filter = js_sys::Array::new();
+                filter.push(&"class".into());
+                options.set_attributes(true);
+                options.set_attribute_filter(&filter);
+                let _ = observer.observe_with_options(&root, &options);
+            }
+            listener.forget();
+        }
+    }
+
     let persist = move |mut next: WorkspacePreferences| {
         // The stored mode is the truth: explicit light/dark modes resolve to
         // themselves, `system` reads the live OS preference, and a command-
@@ -585,8 +618,10 @@ fn preferences_section(
         // being overwritten by this panel's older snapshot. Mode selection,
         // JSON import and reset go through the same base with their fields
         // set explicitly.
-        let mut next = crate::preferences::commit_base();
+        let base = crate::preferences::commit_base();
+        let mut next = base.clone();
         mutate(&mut next);
+        crate::preferences::mark_pending(&base, &next);
         on_change.run(next);
     }
 
@@ -616,9 +651,9 @@ fn preferences_section(
                                         },
                                     )
                                     on:click=move |_| {
-                                        if let Some(next) =
-                                                with_accent(&crate::preferences::commit_base(), id)
-                                            {
+                                        let base = crate::preferences::commit_base();
+                                        if let Some(next) = with_accent(&base, id) {
+                                            crate::preferences::mark_pending(&base, &next);
                                             on_change.run(next);
                                         }
                                     }
@@ -695,9 +730,11 @@ fn preferences_section(
                                                 },
                                             )
                                             on:click=move |_| {
+                                                let base = crate::preferences::commit_base();
                                                 if let Some(next) =
-                                                    with_preset(&crate::preferences::commit_base(), preset.id())
+                                                    with_preset(&base, preset.id())
                                                 {
+                                                    crate::preferences::mark_pending(&base, &next);
                                                     on_change.run(next);
                                                 }
                                             }
@@ -967,7 +1004,9 @@ fn preferences_section(
                     type="button"
                     class=format!("{BTN} {BTN_OUTLINE}")
                     on:click=move |_| {
-                        on_change.run(WorkspacePreferences::default());
+                        update(on_change, |next| {
+                            *next = WorkspacePreferences::default();
+                        });
                     }
                 >
                     "Reset to defaults"

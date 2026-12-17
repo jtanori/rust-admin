@@ -30,7 +30,7 @@ pub fn Input(
     #[prop(optional)] readonly: bool,
 ) -> impl IntoView {
     let base = format!(
-        "flex h-9 w-full rounded-md border bg-panel px-3 py-1 text-sm shadow-xs transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
+        "flex h-9 w-full rounded-[var(--ra-radius)] border bg-panel px-3 py-1 text-sm shadow-xs transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
     );
 
     let has_error_for_class = has_error;
@@ -97,7 +97,7 @@ pub fn Textarea(
         <textarea
             rows=rows.unwrap_or(3)
             class=format!(
-                "flex w-full rounded-md border border-line bg-panel px-3 py-2 text-sm shadow-xs text-ink placeholder:text-subtle {FOCUS_RING} {class}"
+                "flex w-full rounded-[var(--ra-radius)] border border-line bg-panel px-3 py-2 text-sm shadow-xs text-ink placeholder:text-subtle {FOCUS_RING} {class}"
             )
             placeholder=placeholder.unwrap_or_default()
             prop:value=move || value.map(|signal| signal.get()).unwrap_or_default()
@@ -279,7 +279,7 @@ pub fn NullableBooleanInput(
                     "border-line"
                 };
                 format!(
-                    "inline-flex h-9 w-full overflow-hidden rounded-md border bg-surface p-0.5 text-xs {border} {class}"
+                    "inline-flex h-9 w-full overflow-hidden rounded-[var(--ra-radius)] border bg-surface p-0.5 text-xs {border} {class}"
                 )
             }
         >
@@ -389,7 +389,7 @@ fn temporal_input(
                         "border-line text-ink"
                     };
                     format!(
-                        "flex h-9 w-full rounded-md border bg-panel px-3 py-1 text-sm shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
+                        "flex h-9 w-full rounded-[var(--ra-radius)] border bg-panel px-3 py-1 text-sm shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
                     )
                 }
                 on:input=move |event| {
@@ -410,7 +410,7 @@ fn temporal_input(
                         aria-label=clear_aria_label
                         title="Clear"
                         class=format!(
-                            "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-line text-xs text-subtle hover:text-ink {FOCUS_RING}"
+                            "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--ra-radius)] border border-line text-xs text-subtle hover:text-ink {FOCUS_RING}"
                         )
                         on:click=move |_| {
                             if let Some(handler) = on_change {
@@ -601,7 +601,7 @@ pub fn ColorPicker(
                     disabled=is_disabled
                     prop:value=swatch_value
                     class=format!(
-                        "h-9 w-10 shrink-0 cursor-pointer rounded-md border border-line bg-panel p-0.5 disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
+                        "h-9 w-10 shrink-0 cursor-pointer rounded-[var(--ra-radius)] border border-line bg-panel p-0.5 disabled:cursor-not-allowed disabled:opacity-50 {FOCUS_RING}"
                     )
                     on:input=move |event| {
                         let picked = event_target_value(&event);
@@ -646,7 +646,7 @@ pub fn ColorPicker(
                             "border-line text-ink"
                         };
                         format!(
-                            "flex h-9 w-full rounded-md border bg-panel px-3 py-1 font-mono text-sm shadow-sm transition-colors placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
+                            "flex h-9 w-full rounded-[var(--ra-radius)] border bg-panel px-3 py-1 font-mono text-sm shadow-sm transition-colors placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50 {border} {FOCUS_RING}"
                         )
                     }
                     on:input=move |event| {
@@ -687,7 +687,7 @@ pub fn ColorPicker(
                             aria-label="Clear color"
                             title="Clear"
                             class=format!(
-                                "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-line text-xs text-subtle hover:text-ink {FOCUS_RING}"
+                                "flex h-9 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--ra-radius)] border border-line text-xs text-subtle hover:text-ink {FOCUS_RING}"
                             )
                             on:click=move |_| {
                                 draft.set(String::new());

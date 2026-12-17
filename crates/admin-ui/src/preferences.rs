@@ -10,7 +10,7 @@ use std::sync::{OnceLock, RwLock};
 use admin_core::config::ResourceUiConfig;
 use admin_core::theme::Theme;
 use admin_core::WorkspacePreferences;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const PREFERENCES_KEY: &str = "rust-admin:preferences:v1";
 
@@ -65,9 +65,32 @@ fn read_stored() -> StoredState {
 /// user's live choices, and the `prefers-color-scheme` listener must see
 /// the choice the page accepted), while `last_persisted` marks which fields
 /// storage has actually caught up on.
+/// A field this session has explicitly edited and storage has not
+/// accepted yet. Pending fields stay owned by the session until a write
+/// succeeds — value comparison cannot tell a rejected edit back to the
+/// old value from no edit at all.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PendingField {
+    DarkMode,
+    AccentColor,
+    Density,
+    MutationMode,
+    RealtimeSse,
+    SoundEffects,
+    Locale,
+    ThemeMode,
+    ThemeRadius,
+    ThemeFontScale,
+    ThemePreset,
+    /// A single column's width inside `resource_configs` — pending at
+    /// column granularity so unrelated saves retry only the edited column.
+    ColumnWidth(String, String),
+}
+
 struct SessionState {
     current: WorkspacePreferences,
     last_persisted: WorkspacePreferences,
+    pending: HashSet<PendingField>,
     /// The theme record the DOM actually shows. Only the apply paths touch
     /// it: a grid save may adopt a newer stored theme into `current`
     /// without painting it, and the `prefers-color-scheme` watcher must
@@ -87,6 +110,7 @@ fn session() -> &'static RwLock<SessionState> {
         RwLock::new(SessionState {
             current: stored.clone(),
             last_persisted: stored,
+            pending: HashSet::new(),
             applied: None,
         })
     })
@@ -144,43 +168,97 @@ pub fn remember_preferences(preferences: &WorkspacePreferences) {
     with_session(|state| state.current = preferences.clone());
 }
 
-/// Fields changed locally since the last record storage accepted keep the
-/// session's value (locally unsaved work); untouched fields take the stored
-/// record (fresh writes from other tabs). Pure so the merge rule is testable
-/// without a browser.
+/// Marks the fields a local edit actually changed as pending. Every edit
+/// path (settings, grid effects, toggle, import, reset) diffs its next
+/// record against the `commit_base()` it was built from, so marking is
+/// structural rather than remembered per call site; a pending field stays
+/// owned by this session until a write is accepted.
+pub fn mark_pending(base: &WorkspacePreferences, next: &WorkspacePreferences) {
+    with_session(|state| {
+        macro_rules! mark {
+            ($(($field:ident, $variant:ident)),+ $(,)?) => {
+                $(if next.$field != base.$field {
+                    state.pending.insert(PendingField::$variant);
+                })+
+            };
+        }
+        mark!(
+            (dark_mode, DarkMode),
+            (accent_color, AccentColor),
+            (density, Density),
+            (mutation_mode, MutationMode),
+            (enable_realtime_sse, RealtimeSse),
+            (enable_sound_effects, SoundEffects),
+            (locale, Locale),
+            (theme_mode, ThemeMode),
+            (theme_radius_px, ThemeRadius),
+            (theme_font_scale_pct, ThemeFontScale),
+            (theme_preset, ThemePreset),
+        );
+        if next.theme_mode != base.theme_mode {
+            // `dark_mode` is derived from the mode at persist time, so a
+            // mode edit owns it too.
+            state.pending.insert(PendingField::DarkMode);
+        }
+        for (resource, next_config) in &next.resource_configs {
+            let base_config = base.resource_configs.get(resource);
+            for (column, width) in &next_config.column_widths {
+                if base_config.map(|c| c.column_widths.get(column)) != Some(Some(width)) {
+                    state
+                        .pending
+                        .insert(PendingField::ColumnWidth(resource.clone(), column.clone()));
+                }
+            }
+        }
+    });
+}
+
+/// Fields with a locally edited, storage-rejected value (the `pending`
+/// set) keep the session's value; every other field takes the stored
+/// record (fresh writes from other tabs, adopted values). Pure so the
+/// merge rule is testable without a browser.
 fn merge_unsaved(
     session: &WorkspacePreferences,
     last_persisted: &WorkspacePreferences,
     mut stored: WorkspacePreferences,
+    pending: &HashSet<PendingField>,
 ) -> WorkspacePreferences {
-    macro_rules! keep_local {
-        ($($field:ident),+ $(,)?) => {
-            $(if session.$field != last_persisted.$field {
+    macro_rules! keep_pending {
+        ($(($field:ident, $variant:ident)),+ $(,)?) => {
+            $(if pending.contains(&PendingField::$variant) {
                 stored.$field = session.$field.clone();
             })+
         };
     }
-    keep_local!(
-        dark_mode,
-        accent_color,
-        density,
-        mutation_mode,
-        enable_realtime_sse,
-        enable_sound_effects,
-        locale,
-        theme_mode,
-        theme_radius_px,
-        theme_font_scale_pct,
-        theme_preset,
+    keep_pending!(
+        (dark_mode, DarkMode),
+        (accent_color, AccentColor),
+        (density, Density),
+        (mutation_mode, MutationMode),
+        (enable_realtime_sse, RealtimeSse),
+        (enable_sound_effects, SoundEffects),
+        (locale, Locale),
+        (theme_mode, ThemeMode),
+        (theme_radius_px, ThemeRadius),
+        (theme_font_scale_pct, ThemeFontScale),
+        (theme_preset, ThemePreset),
     );
+    if pending.contains(&PendingField::ThemeMode) {
+        // `dark_mode` follows the mode the session just chose.
+        stored.dark_mode = session.dark_mode;
+    }
     // The config map merges per resource and per field: a locally unsaved
     // edit to one resource must not claim entries (or fields) another tab
     // saved since.
-    if session.resource_configs != last_persisted.resource_configs {
+    let widths_pending = pending
+        .iter()
+        .any(|field| matches!(field, PendingField::ColumnWidth(..)));
+    if session.resource_configs != last_persisted.resource_configs || widths_pending {
         stored.resource_configs = merge_resource_configs(
             &session.resource_configs,
             &last_persisted.resource_configs,
             &stored.resource_configs,
+            pending,
         );
     }
     stored
@@ -194,6 +272,7 @@ fn merge_resource_configs(
     session: &HashMap<String, ResourceUiConfig>,
     last_persisted: &HashMap<String, ResourceUiConfig>,
     stored: &HashMap<String, ResourceUiConfig>,
+    pending: &HashSet<PendingField>,
 ) -> HashMap<String, ResourceUiConfig> {
     let mut merged = stored.clone();
     for (resource, session_config) in session {
@@ -203,7 +282,13 @@ fn merge_resource_configs(
         }
         match merged.get_mut(resource) {
             Some(stored_config) => {
-                *stored_config = merge_resource_config(session_config, last_config, stored_config);
+                *stored_config = merge_resource_config(
+                    session_config,
+                    last_config,
+                    stored_config,
+                    pending,
+                    resource,
+                );
             }
             None if last_persisted.contains_key(resource) => {
                 // Storage had this entry and no longer does (a Reset in
@@ -217,7 +302,7 @@ fn merge_resource_configs(
                 };
                 merged.insert(
                     resource.clone(),
-                    merge_resource_config(session_config, last_config, &base),
+                    merge_resource_config(session_config, last_config, &base, pending, resource),
                 );
             }
             None => {
@@ -229,9 +314,14 @@ fn merge_resource_configs(
     }
     // Entries the baseline had and the session no longer does were deleted
     // locally (a Reset whose write failed): the deletion is unsaved and
-    // must survive the next commit. Entries that only storage added stay.
-    for resource in last_persisted.keys() {
-        if !session.contains_key(resource) {
+    // must survive the next commit — but only while storage still holds
+    // exactly the entry the deletion targeted. An entry that changed since
+    // is a successor layout created after the Reset; it stays.
+    for (resource, last_config) in last_persisted {
+        if session.contains_key(resource) {
+            continue;
+        }
+        if stored.get(resource) == Some(last_config) {
             merged.remove(resource);
         }
     }
@@ -245,6 +335,8 @@ fn merge_resource_config(
     session: &ResourceUiConfig,
     last_persisted: Option<&ResourceUiConfig>,
     stored: &ResourceUiConfig,
+    pending: &HashSet<PendingField>,
+    resource: &str,
 ) -> ResourceUiConfig {
     let last = last_persisted.cloned().unwrap_or_default();
     let mut merged = stored.clone();
@@ -260,9 +352,19 @@ fn merge_resource_config(
     if session.default_view != last.default_view {
         merged.default_view = session.default_view.clone();
     }
-    if session.column_widths != last.column_widths {
-        merged.column_widths = session.column_widths.clone();
+    // Column widths merge per column: only columns this tab edited (still
+    // pending) keep the session value; every other column follows storage,
+    // so a stale mounted snapshot never clobbers a width another tab saved.
+    let mut widths = stored.column_widths.clone();
+    for (column, width) in &session.column_widths {
+        let owned = pending.iter().any(|field| {
+            matches!(field, PendingField::ColumnWidth(r, c) if r == resource && c == column)
+        });
+        if owned {
+            widths.insert(column.clone(), *width);
+        }
     }
+    merged.column_widths = widths;
     if session.pinned_columns != last.pinned_columns {
         merged.pinned_columns = session.pinned_columns.clone();
     }
@@ -287,13 +389,23 @@ pub fn commit_base() -> WorkspacePreferences {
         StoredState::Absent => WorkspacePreferences::default(),
         StoredState::Record(record) => record,
     };
-    let merged = merge_unsaved(&state.current, &state.last_persisted, stored.clone());
+    let merged = merge_unsaved(
+        &state.current,
+        &state.last_persisted,
+        stored.clone(),
+        &state.pending,
+    );
     // Rebase the baseline onto what storage actually holds for every field
     // that was not locally edited: an adopted value is clean, not a local
     // edit, and must not later block a newer write from another tab. The
     // working copy becomes the merged record so the next commit builds on
     // it rather than on pre-merge values.
-    state.last_persisted = rebase_persisted(&state.current, &state.last_persisted, &stored);
+    state.last_persisted = rebase_persisted(
+        &state.current,
+        &state.last_persisted,
+        &stored,
+        &state.pending,
+    );
     state.current = merged.clone();
     merged
 }
@@ -305,33 +417,41 @@ fn rebase_persisted(
     current: &WorkspacePreferences,
     last_persisted: &WorkspacePreferences,
     stored: &WorkspacePreferences,
+    pending: &HashSet<PendingField>,
 ) -> WorkspacePreferences {
     let mut rebased = stored.clone();
-    macro_rules! keep_unsaved_baseline {
-        ($($field:ident),+ $(,)?) => {
-            $(if current.$field != last_persisted.$field {
+    macro_rules! keep_pending_baseline {
+        ($(($field:ident, $variant:ident)),+ $(,)?) => {
+            $(if pending.contains(&PendingField::$variant) {
                 rebased.$field = last_persisted.$field.clone();
             })+
         };
     }
-    keep_unsaved_baseline!(
-        dark_mode,
-        accent_color,
-        density,
-        mutation_mode,
-        enable_realtime_sse,
-        enable_sound_effects,
-        locale,
-        theme_mode,
-        theme_radius_px,
-        theme_font_scale_pct,
-        theme_preset,
+    keep_pending_baseline!(
+        (dark_mode, DarkMode),
+        (accent_color, AccentColor),
+        (density, Density),
+        (mutation_mode, MutationMode),
+        (enable_realtime_sse, RealtimeSse),
+        (enable_sound_effects, SoundEffects),
+        (locale, Locale),
+        (theme_mode, ThemeMode),
+        (theme_radius_px, ThemeRadius),
+        (theme_font_scale_pct, ThemeFontScale),
+        (theme_preset, ThemePreset),
     );
-    if current.resource_configs != last_persisted.resource_configs {
+    if pending.contains(&PendingField::ThemeMode) {
+        rebased.dark_mode = last_persisted.dark_mode;
+    }
+    let widths_pending = pending
+        .iter()
+        .any(|field| matches!(field, PendingField::ColumnWidth(..)));
+    if current.resource_configs != last_persisted.resource_configs || widths_pending {
         rebased.resource_configs = rebase_resource_configs(
             &current.resource_configs,
             &last_persisted.resource_configs,
             &stored.resource_configs,
+            pending,
         );
     }
     rebased
@@ -341,6 +461,7 @@ fn rebase_resource_configs(
     current: &HashMap<String, ResourceUiConfig>,
     last_persisted: &HashMap<String, ResourceUiConfig>,
     stored: &HashMap<String, ResourceUiConfig>,
+    pending: &HashSet<PendingField>,
 ) -> HashMap<String, ResourceUiConfig> {
     let mut rebased = stored.clone();
     for (resource, last_config) in last_persisted {
@@ -353,7 +474,13 @@ fn rebase_resource_configs(
                 let stored_config = stored.get(resource);
                 rebased.insert(
                     resource.clone(),
-                    rebase_resource_config(current_config, last_config, stored_config),
+                    rebase_resource_config(
+                        current_config,
+                        last_config,
+                        stored_config,
+                        pending,
+                        resource,
+                    ),
                 );
             }
             None => {
@@ -372,8 +499,16 @@ fn rebase_resource_config(
     current: &ResourceUiConfig,
     last_persisted: &ResourceUiConfig,
     stored: Option<&ResourceUiConfig>,
+    pending: &HashSet<PendingField>,
+    resource: &str,
 ) -> ResourceUiConfig {
-    let mut rebased = stored.cloned().unwrap_or_else(|| last_persisted.clone());
+    // When storage no longer has the entry (a Reset elsewhere), the clean
+    // part of the baseline rebuilds from the same defaults the merge
+    // adopts — only fields with pending edits retain the old baseline.
+    let mut rebased = stored.cloned().unwrap_or_else(|| ResourceUiConfig {
+        resource_name: current.resource_name.clone(),
+        ..ResourceUiConfig::default()
+    });
     macro_rules! keep_unsaved_baseline {
         ($($field:ident),+ $(,)?) => {
             $(if current.$field != last_persisted.$field {
@@ -386,9 +521,20 @@ fn rebase_resource_config(
         hidden_columns,
         column_order,
         default_view,
-        column_widths,
         pinned_columns,
     );
+    // Pending widths keep their old baseline (still unsaved); every other
+    // column follows storage — or the defaults adopted after a Reset.
+    let mut widths = rebased.column_widths.clone();
+    for (column, width) in &last_persisted.column_widths {
+        let owned = pending.iter().any(|field| {
+            matches!(field, PendingField::ColumnWidth(r, c) if r == resource && c == column)
+        });
+        if owned {
+            widths.insert(column.clone(), *width);
+        }
+    }
+    rebased.column_widths = widths;
     rebased
 }
 
@@ -420,7 +566,11 @@ pub fn persist_preferences(preferences: &WorkspacePreferences) -> bool {
     };
     let saved = storage.set_item(PREFERENCES_KEY, &json).is_ok();
     if saved {
-        with_session(|state| state.last_persisted = preferences.clone());
+        with_session(|state| {
+            state.last_persisted = preferences.clone();
+            // The write carried every pending edit — storage accepted them.
+            state.pending.clear();
+        });
     }
     saved
 }
@@ -429,6 +579,7 @@ pub fn clear_preferences() {
     with_session(|state| {
         state.current = WorkspacePreferences::default();
         state.last_persisted = WorkspacePreferences::default();
+        state.pending.clear();
     });
     if let Some(storage) = local_storage() {
         let _ = storage.remove_item(PREFERENCES_KEY);
@@ -534,7 +685,8 @@ mod tests {
             ..WorkspacePreferences::default()
         };
 
-        let rebased = rebase_persisted(&current, &last, &stored);
+        let pending = HashSet::from([PendingField::Density]);
+        let rebased = rebase_persisted(&current, &last, &stored, &pending);
         // Adopted fields are clean: the baseline follows storage, so they
         // will never block a newer external write.
         assert_eq!(rebased.locale, "de-DE");
@@ -571,7 +723,7 @@ mod tests {
             .resource_configs
             .insert("invoices".to_string(), entry("invoices"));
 
-        let merged = merge_unsaved(&session, &last, stored);
+        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
         assert!(!merged.resource_configs.contains_key("orders"));
         assert!(merged.resource_configs.contains_key("invoices"));
         assert!(merged.resource_configs.contains_key("customers"));
@@ -603,7 +755,12 @@ mod tests {
             ..WorkspacePreferences::default()
         };
 
-        let merged = merge_unsaved(&session, &last, stored);
+        let pending = HashSet::from([
+            PendingField::ThemeMode,
+            PendingField::ThemePreset,
+            PendingField::ThemeRadius,
+        ]);
+        let merged = merge_unsaved(&session, &last, stored, &pending);
         assert_eq!(merged.theme_mode(), ThemeMode::System);
         assert_eq!(merged.theme_preset, "material");
         assert_eq!(merged.theme_radius_px, 14);
@@ -617,7 +774,7 @@ mod tests {
             locale: "ja-JP".to_string(),
             ..WorkspacePreferences::default()
         };
-        let merged = merge_unsaved(&clean_session, &clean_session, external);
+        let merged = merge_unsaved(&clean_session, &clean_session, external, &HashSet::new());
         assert_eq!(merged.locale, "ja-JP");
     }
 
@@ -661,7 +818,7 @@ mod tests {
             .resource_configs
             .insert("customers".to_string(), config(&["note"], 300));
 
-        let merged = merge_unsaved(&session, &last, stored);
+        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
         let customers = &merged.resource_configs["customers"];
         // Locally unsaved field wins…
         assert_eq!(customers.hidden_columns, vec!["note", "secret"]);
@@ -714,7 +871,7 @@ mod tests {
         // storage entirely.
         let stored = WorkspacePreferences::default();
 
-        let merged = merge_unsaved(&session, &last, stored);
+        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
         let customers = &merged.resource_configs["customers"];
         // The field the failed edit actually owns survives…
         assert_eq!(customers.hidden_columns, vec!["note", "secret"]);
@@ -723,6 +880,97 @@ mod tests {
         assert!(customers.column_widths.is_empty());
         assert!(customers.pinned_columns.is_empty());
         assert_eq!(customers.resource_name, "customers");
+    }
+
+    #[test]
+    fn a_rejected_revert_stays_pending_over_a_newer_external_value() {
+        // Radius 8 → 14 failed, another tab saved 16, the user picks 8
+        // again and that write fails too: `current == last_persisted`, so
+        // value comparison sees nothing to protect — only the pending set
+        // keeps the rejected edit owning the field.
+        let current = WorkspacePreferences {
+            theme_radius_px: 8,
+            ..WorkspacePreferences::default()
+        };
+        let last = WorkspacePreferences {
+            theme_radius_px: 8,
+            ..WorkspacePreferences::default()
+        };
+        let stored = WorkspacePreferences {
+            theme_radius_px: 16,
+            ..WorkspacePreferences::default()
+        };
+
+        let pending = HashSet::from([PendingField::ThemeRadius]);
+        let merged = merge_unsaved(&current, &last, stored.clone(), &pending);
+        assert_eq!(merged.theme_radius_px, 8);
+
+        // A tab that never edited the radius adopts the external value.
+        let merged = merge_unsaved(&current, &last, stored, &HashSet::new());
+        assert_eq!(merged.theme_radius_px, 16);
+    }
+
+    #[test]
+    fn width_edits_are_pending_per_column() {
+        // Tab A resized Name (pending) while its mounted snapshot still
+        // holds the old Status width: Status must follow storage, Name must
+        // keep the pending edit.
+        let pending = HashSet::from([PendingField::ColumnWidth(
+            "customers".to_string(),
+            "name".to_string(),
+        )]);
+        let config = |name: u32, status: u32| ResourceUiConfig {
+            resource_name: "customers".to_string(),
+            column_widths: HashMap::from([
+                ("name".to_string(), name),
+                ("status".to_string(), status),
+            ]),
+            ..ResourceUiConfig::default()
+        };
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(140, 100))]),
+            ..WorkspacePreferences::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(100, 160))]),
+            ..WorkspacePreferences::default()
+        };
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(100, 200))]),
+            ..WorkspacePreferences::default()
+        };
+
+        let merged = merge_unsaved(&session, &last, stored, &pending);
+        let customers = &merged.resource_configs["customers"];
+        assert_eq!(customers.column_widths["name"], 140);
+        assert_eq!(customers.column_widths["status"], 200);
+    }
+
+    #[test]
+    fn a_pending_deletion_does_not_remove_a_successor_layout() {
+        // Reset failed in this tab; another tab reset and then saved a
+        // fresh layout under the same resource name. The pending deletion
+        // targets the old entry — the successor stays.
+        let entry = |width: u32| ResourceUiConfig {
+            resource_name: "orders".to_string(),
+            column_widths: HashMap::from([("id".to_string(), width)]),
+            ..ResourceUiConfig::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([("orders".to_string(), entry(80))]),
+            ..WorkspacePreferences::default()
+        };
+        let session = WorkspacePreferences::default(); // Reset cleared it here
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("orders".to_string(), entry(300))]),
+            ..WorkspacePreferences::default()
+        };
+
+        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
+        assert_eq!(
+            merged.resource_configs["orders"].column_widths["id"], 300,
+            "a layout saved after the Reset is a successor, not the deletion target"
+        );
     }
 
     #[test]
