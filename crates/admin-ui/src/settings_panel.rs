@@ -160,21 +160,40 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
             let preferences_signal = preferences;
             let listener: Closure<dyn Fn(js_sys::Array)> =
                 Closure::new(move |_records: js_sys::Array| {
-                    let mode = crate::preferences::applied_theme()
-                        .map(|(mode, _)| mode)
-                        .unwrap_or_else(|| crate::preferences::current_preferences().theme_mode);
-                    preferences_signal.update(|prefs| prefs.theme_mode = mode);
+                    // Refresh only the appearance fields, from the applied
+                    // record: a shell toggle repaints preset/radius here too,
+                    // while unrelated fields stay as the panel has them and
+                    // the mode comes from the applied record (so `system`
+                    // stays selected across an OS flip).
+                    if let Some((mode, theme)) = crate::preferences::applied_theme() {
+                        preferences_signal.update(|prefs| {
+                            prefs.theme_mode = mode;
+                            prefs.accent_color = theme.accent.id().to_string();
+                            prefs.theme_radius_px = theme.radius_px;
+                            prefs.theme_font_scale_pct = theme.font_scale_pct;
+                            prefs.theme_preset = theme.preset.id().to_string();
+                        });
+                    }
                 });
-            if let Ok(observer) = web_sys::MutationObserver::new(listener.as_ref().unchecked_ref())
-            {
-                let options = web_sys::MutationObserverInit::new();
-                let filter = js_sys::Array::new();
-                filter.push(&"class".into());
-                options.set_attributes(true);
-                options.set_attribute_filter(&filter);
-                let _ = observer.observe_with_options(&root, &options);
+            match web_sys::MutationObserver::new(listener.as_ref().unchecked_ref()) {
+                Ok(observer) => {
+                    let options = web_sys::MutationObserverInit::new();
+                    let filter = js_sys::Array::new();
+                    filter.push(&"class".into());
+                    options.set_attributes(true);
+                    options.set_attribute_filter(&filter);
+                    let _ = observer.observe_with_options(&root, &options);
+                    // The observer and its callback live exactly as long as
+                    // this panel: cleanup disconnects and drops both, so
+                    // repeated visits do not accumulate callbacks.
+                    on_cleanup(move || {
+                        let _ = observer.disconnect();
+                        drop(listener);
+                    });
+                }
+                // Setup failed: drop the callback now so nothing leaks.
+                Err(_) => drop(listener),
             }
-            listener.forget();
         }
     }
 
@@ -901,12 +920,11 @@ fn preferences_section(
                             // Base on the freshest record so a theme-only
                             // import cannot discard non-theme fields other
                             // tabs saved while Settings was open.
-                            match import_theme_json(
-                                &crate::preferences::commit_base(),
-                                &theme_json.get_untracked(),
-                            ) {
+                            let base = crate::preferences::commit_base();
+                            match import_theme_json(&base, &theme_json.get_untracked()) {
                                 Ok(next) => {
                                     json_error.set(None);
+                                    crate::preferences::mark_pending(&base, &next);
                                     on_change.run(next);
                                 }
                                 Err(error) => json_error.set(Some(error)),

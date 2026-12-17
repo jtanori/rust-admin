@@ -85,6 +85,9 @@ enum PendingField {
     /// A single column's width inside `resource_configs` — pending at
     /// column granularity so unrelated saves retry only the edited column.
     ColumnWidth(String, String),
+    /// A single column's membership in a resource's hidden list: hide and
+    /// show operations replay per column instead of replacing the list.
+    HiddenColumn(String, String),
 }
 
 struct SessionState {
@@ -209,6 +212,24 @@ pub fn mark_pending(base: &WorkspacePreferences, next: &WorkspacePreferences) {
                         .insert(PendingField::ColumnWidth(resource.clone(), column.clone()));
                 }
             }
+            // Hide/show operations: every column whose membership the edit
+            // changed is owned by this session until a write is accepted.
+            let base_hidden = base_config
+                .map(|config| config.hidden_columns.as_slice())
+                .unwrap_or_default();
+            if base_hidden != next_config.hidden_columns {
+                let changed = base_hidden
+                    .iter()
+                    .chain(next_config.hidden_columns.iter())
+                    .collect::<std::collections::HashSet<_>>();
+                for column in changed {
+                    if base_hidden.contains(column) != next_config.hidden_columns.contains(column) {
+                        state
+                            .pending
+                            .insert(PendingField::HiddenColumn(resource.clone(), column.clone()));
+                    }
+                }
+            }
         }
     });
 }
@@ -277,7 +298,13 @@ fn merge_resource_configs(
     let mut merged = stored.clone();
     for (resource, session_config) in session {
         let last_config = last_persisted.get(resource);
-        if Some(session_config) == last_config {
+        let resource_pending = pending.iter().any(|field| {
+            matches!(
+                field,
+                PendingField::ColumnWidth(r, _) | PendingField::HiddenColumn(r, _) if r == resource
+            )
+        });
+        if Some(session_config) == last_config && !resource_pending {
             continue; // not edited locally — the stored entry stands
         }
         match merged.get_mut(resource) {
@@ -343,9 +370,29 @@ fn merge_resource_config(
     if session.resource_name != last.resource_name {
         merged.resource_name = session.resource_name.clone();
     }
-    if session.hidden_columns != last.hidden_columns {
-        merged.hidden_columns = session.hidden_columns.clone();
+    // Hidden membership merges per column: only columns this session
+    // explicitly hid or showed (still pending) take the session's
+    // membership; every other column follows storage.
+    let mut hidden = stored.hidden_columns.clone();
+    for column in session
+        .hidden_columns
+        .iter()
+        .chain(last.hidden_columns.iter())
+    {
+        let owned = pending.iter().any(|field| {
+            matches!(field, PendingField::HiddenColumn(r, c) if r == resource && c == column)
+        });
+        if !owned {
+            continue;
+        }
+        let should_be_hidden = session.hidden_columns.contains(column);
+        if should_be_hidden && !hidden.contains(column) {
+            hidden.push(column.clone());
+        } else if !should_be_hidden {
+            hidden.retain(|existing| existing != column);
+        }
     }
+    merged.hidden_columns = hidden;
     if session.column_order != last.column_order {
         merged.column_order = session.column_order.clone();
     }
@@ -465,8 +512,14 @@ fn rebase_resource_configs(
 ) -> HashMap<String, ResourceUiConfig> {
     let mut rebased = stored.clone();
     for (resource, last_config) in last_persisted {
+        let resource_pending = pending.iter().any(|field| {
+            matches!(
+                field,
+                PendingField::ColumnWidth(r, _) | PendingField::HiddenColumn(r, _) if r == resource
+            )
+        });
         let dirty = current.get(resource) != Some(last_config);
-        if !dirty {
+        if !dirty && !resource_pending {
             continue; // clean entry: storage's version is the baseline
         }
         match current.get(resource) {
@@ -484,9 +537,15 @@ fn rebase_resource_configs(
                 );
             }
             None => {
-                // Locally deleted but unsaved: the baseline keeps the entry
-                // so the deletion still reads as unsaved next time.
-                rebased.insert(resource.clone(), last_config.clone());
+                // Locally deleted but unsaved: keep the old entry as the
+                // baseline only while storage still holds exactly the
+                // targeted layout. A successor (the entry changed since)
+                // supersedes the deletion and stays the clean baseline —
+                // it is already in `rebased` from the stored clone — and an
+                // entry storage no longer has needs no baseline.
+                if stored.get(resource) == Some(last_config) {
+                    rebased.insert(resource.clone(), last_config.clone());
+                }
             }
         }
     }
@@ -516,13 +575,30 @@ fn rebase_resource_config(
             })+
         };
     }
-    keep_unsaved_baseline!(
-        resource_name,
-        hidden_columns,
-        column_order,
-        default_view,
-        pinned_columns,
-    );
+    keep_unsaved_baseline!(resource_name, column_order, default_view, pinned_columns,);
+    // Pending hides keep their old baseline membership (still unsaved);
+    // every other column follows storage — or the defaults adopted after
+    // a Reset.
+    let mut hidden = rebased.hidden_columns.clone();
+    for column in current
+        .hidden_columns
+        .iter()
+        .chain(last_persisted.hidden_columns.iter())
+    {
+        let owned = pending.iter().any(|field| {
+            matches!(field, PendingField::HiddenColumn(r, c) if r == resource && c == column)
+        });
+        if !owned {
+            continue;
+        }
+        let should_be_hidden = last_persisted.hidden_columns.contains(column);
+        if should_be_hidden && !hidden.contains(column) {
+            hidden.push(column.clone());
+        } else if !should_be_hidden {
+            hidden.retain(|existing| existing != column);
+        }
+    }
+    rebased.hidden_columns = hidden;
     // Pending widths keep their old baseline (still unsaved); every other
     // column follows storage — or the defaults adopted after a Reset.
     let mut widths = rebased.column_widths.clone();
@@ -818,7 +894,11 @@ mod tests {
             .resource_configs
             .insert("customers".to_string(), config(&["note"], 300));
 
-        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
+        let pending = HashSet::from([PendingField::HiddenColumn(
+            "customers".to_string(),
+            "secret".to_string(),
+        )]);
+        let merged = merge_unsaved(&session, &last, stored, &pending);
         let customers = &merged.resource_configs["customers"];
         // Locally unsaved field wins…
         assert_eq!(customers.hidden_columns, vec!["note", "secret"]);
@@ -871,10 +951,16 @@ mod tests {
         // storage entirely.
         let stored = WorkspacePreferences::default();
 
-        let merged = merge_unsaved(&session, &last, stored, &HashSet::new());
+        let pending = HashSet::from([PendingField::HiddenColumn(
+            "customers".to_string(),
+            "secret".to_string(),
+        )]);
+        let merged = merge_unsaved(&session, &last, stored, &pending);
         let customers = &merged.resource_configs["customers"];
-        // The field the failed edit actually owns survives…
-        assert_eq!(customers.hidden_columns, vec!["note", "secret"]);
+        // The column the failed edit actually owns survives — the other,
+        // untouched one is clean and rebuilds from defaults with widths
+        // and pins.
+        assert_eq!(customers.hidden_columns, vec!["secret"]);
         // …but its untouched widths and pins are not replayed over the
         // reset — they rebuild from defaults.
         assert!(customers.column_widths.is_empty());
@@ -971,6 +1057,71 @@ mod tests {
             merged.resource_configs["orders"].column_widths["id"], 300,
             "a layout saved after the Reset is a successor, not the deletion target"
         );
+    }
+
+    #[test]
+    fn pending_widths_survive_an_entry_that_equals_the_baseline() {
+        // Resize 100 → 140 → back to 100, both writes rejected: the entry
+        // now equals `last_persisted`, but the column marker is still set —
+        // the resource-level equality check must not skip the per-column
+        // merge that keeps the explicit revert over an external width.
+        let config = |name: u32| ResourceUiConfig {
+            resource_name: "customers".to_string(),
+            column_widths: HashMap::from([("name".to_string(), name)]),
+            ..ResourceUiConfig::default()
+        };
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(100))]),
+            ..WorkspacePreferences::default()
+        };
+        let last = session.clone();
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(200))]),
+            ..WorkspacePreferences::default()
+        };
+        let pending = HashSet::from([PendingField::ColumnWidth(
+            "customers".to_string(),
+            "name".to_string(),
+        )]);
+
+        let merged = merge_unsaved(&session, &last, stored, &pending);
+        assert_eq!(
+            merged.resource_configs["customers"].column_widths["name"], 100,
+            "the pending revert keeps ownership even though the entry matches the baseline"
+        );
+    }
+
+    #[test]
+    fn hidden_columns_replay_per_pending_column() {
+        // Tab A hid Name (rejected); tab B hid Status. A's next save must
+        // apply its own hide on top of B's list, not replace it with the
+        // mounted snapshot.
+        let config = |hidden: &[&str]| ResourceUiConfig {
+            resource_name: "customers".to_string(),
+            hidden_columns: hidden.iter().map(|s| s.to_string()).collect(),
+            ..ResourceUiConfig::default()
+        };
+        let session = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&["name"]))]),
+            ..WorkspacePreferences::default()
+        };
+        let last = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&[]))]),
+            ..WorkspacePreferences::default()
+        };
+        let stored = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(&["status"]))]),
+            ..WorkspacePreferences::default()
+        };
+        let pending = HashSet::from([PendingField::HiddenColumn(
+            "customers".to_string(),
+            "name".to_string(),
+        )]);
+
+        let merged = merge_unsaved(&session, &last, stored, &pending);
+        let mut hidden = merged.resource_configs["customers"].hidden_columns.clone();
+        hidden.sort();
+        assert_eq!(hidden, vec!["name", "status"]);
     }
 
     #[test]

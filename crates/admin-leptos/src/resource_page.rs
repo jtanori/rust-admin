@@ -636,10 +636,22 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             layout.pinned.push(key.clone());
             // An explicit width keeps the sticky offsets of every later pin
             // exact (auto widths are unknowable to pure layout math).
-            layout
+            // Resolve it against the freshest stored layout first, so the
+            // mounted grid and the saved layout agree on one value (a width
+            // another tab saved wins; a Reset's fallback is adopted).
+            let fresh_width = admin_ui::preferences::commit_base()
+                .column_layout_for(T::RESOURCE_NAME)
                 .widths
-                .entry(key.clone())
-                .or_insert(PINNED_DEFAULT_WIDTH_PX);
+                .get(&key)
+                .copied();
+            let width = fresh_width.unwrap_or_else(|| {
+                layout
+                    .widths
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(PINNED_DEFAULT_WIDTH_PX)
+            });
+            layout.widths.insert(key.clone(), width);
             layout.order = display;
         });
     };
@@ -711,6 +723,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         if layout.pinned != previous.pinned {
             merged_layout.pinned = layout.pinned.clone();
+            // A newly pinned column must carry an explicit width into the
+            // saved layout too: a fresh layout that lost it (a Reset in
+            // another tab) would reload onto the fallback while the mounted
+            // grid keeps showing the width the user sees.
+            for pin in layout
+                .pinned
+                .iter()
+                .filter(|pin| !previous.pinned.contains(pin))
+            {
+                if !merged_layout.widths.contains_key(pin) {
+                    let width = layout
+                        .widths
+                        .get(pin)
+                        .copied()
+                        .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
+                    merged_layout.widths.insert(pin.clone(), width);
+                }
+            }
         }
         if let Some(mut slot) = previous_layout.try_write_value() {
             *slot = layout;
