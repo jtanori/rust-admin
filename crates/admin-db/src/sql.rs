@@ -443,28 +443,19 @@ macro_rules! sql_driver_ops {
                 resource: &str,
                 rows: &[(String, String, Option<String>)],
             ) -> Result<u64, DataError> {
+                if rows.is_empty() {
+                    return Ok(0);
+                }
                 let mut transaction = pool.begin().await.map_err(map_err)?;
-                let mut purged_query = QueryBuilder::<$db>::new(
-                    "SELECT id FROM admin_purged_ids WHERE resource = ",
-                );
-                purged_query.push_bind(resource.to_string());
-                let purged: HashSet<String> = purged_query
-                    .build_query_scalar::<String>()
-                    .fetch_all(&mut *transaction)
-                    .await
-                    .map_err(map_err)?
-                    .into_iter()
-                    .collect();
-
-                let mut submitted = 0u64;
+                let mut inserted = 0u64;
                 for (id, payload, deleted_at) in rows {
-                    if purged.contains(id) {
-                        continue;
-                    }
+                    // Check `admin_purged_ids` inside the INSERT statement so a
+                    // concurrent purge committing before this statement is seen
+                    // immediately instead of reading a stale batch snapshot.
                     let mut builder = QueryBuilder::<$db>::new(
                         "INSERT INTO admin_records (resource, id, payload, deleted_at, updated_at) ",
                     );
-                    builder.push("VALUES (");
+                    builder.push("SELECT ");
                     builder.push_bind(resource.to_string());
                     builder.push(", ");
                     builder.push_bind(id.clone());
@@ -474,12 +465,47 @@ macro_rules! sql_driver_ops {
                     builder.push_bind(deleted_at.clone());
                     builder.push(", ");
                     builder.push_bind(0_i64);
+                    builder.push(
+                        " WHERE NOT EXISTS (SELECT 1 FROM admin_purged_ids WHERE resource = ",
+                    );
+                    builder.push_bind(resource.to_string());
+                    builder.push(" AND id = ");
+                    builder.push_bind(id.clone());
                     builder.push(") ON CONFLICT (resource, id) DO NOTHING");
-                    builder.build().execute(&mut *transaction).await.map_err(map_err)?;
-                    submitted += 1;
+                    let result = builder
+                        .build()
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(map_err)?;
+                    if result.rows_affected() > 0 {
+                        // On PostgreSQL READ COMMITTED, if this INSERT blocked
+                        // behind a concurrent DELETE from `purge` that then
+                        // committed (with its tombstone), `ON CONFLICT` retries
+                        // without re-evaluating `WHERE NOT EXISTS`. Remove the
+                        // row we just inserted if a tombstone is now visible.
+                        let mut cleanup = QueryBuilder::<$db>::new(
+                            "DELETE FROM admin_records WHERE resource = ",
+                        );
+                        cleanup.push_bind(resource.to_string());
+                        cleanup.push(" AND id = ");
+                        cleanup.push_bind(id.clone());
+                        cleanup.push(
+                            " AND EXISTS (SELECT 1 FROM admin_purged_ids WHERE resource = ",
+                        );
+                        cleanup.push_bind(resource.to_string());
+                        cleanup.push(" AND id = ");
+                        cleanup.push_bind(id.clone());
+                        cleanup.push(")");
+                        let removed = cleanup
+                            .build()
+                            .execute(&mut *transaction)
+                            .await
+                            .map_err(map_err)?;
+                        inserted += result.rows_affected().saturating_sub(removed.rows_affected());
+                    }
                 }
                 transaction.commit().await.map_err(map_err)?;
-                Ok(submitted)
+                Ok(inserted)
             }
 
             async fn fetch_payloads_by_ids_tx(

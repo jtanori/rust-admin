@@ -362,11 +362,15 @@ where
                             on_committed(transition, applied, requested, &label_for_task);
                         }
                         Err(error) => {
-                            // Preserve the command on the source stack when the
-                            // server rejected the call without committing (e.g.
-                            // transient 500 / chaos simulation / 403) and the
-                            // history timeline is still intact.
+                            // Preserve a single-record command on the source
+                            // stack when the server rejected it without writing
+                            // (e.g. chaos 500 / 403) and the history timeline
+                            // is still intact. Batch commands are not requeued
+                            // because custom providers using the default
+                            // sequential `DataProvider` loops may have applied
+                            // a prefix before failing; `on_failed` refetches.
                             if same_history
+                                && requested == 1
                                 && matches!(
                                     error,
                                     DataError::Unauthorized(_)

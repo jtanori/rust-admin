@@ -634,6 +634,9 @@ impl DataProvider for RestDataProvider {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("restore"));
         }
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let generation = self.generation_for_guarded(resource, expected_epoch, "restore")?;
         self.restore_many_with_generation(resource, ids, generation.as_deref())
             .await
@@ -669,6 +672,9 @@ impl DataProvider for RestDataProvider {
     ) -> Result<usize, DataError> {
         if self.source_epoch() != expected_epoch {
             return Err(admin_core::source_epoch_mismatch_for("purge"));
+        }
+        if ids.is_empty() {
+            return Ok(0);
         }
         let generation = self.generation_for_guarded(resource, expected_epoch, "purge")?;
         self.purge_many_with_generation(resource, ids, generation.as_deref())
