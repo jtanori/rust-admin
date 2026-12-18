@@ -1,0 +1,534 @@
+//! Predictive text input component consuming `AiProvider`.
+//!
+//! Provides inline text completion and improvement with debounce,
+//! stale-response protection, and clear loading/error states.
+
+use admin_core::{
+    AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult,
+    SharedAiProvider,
+};
+use leptos::prelude::*;
+
+/// Context for providing an AI provider to nested components.
+#[derive(Clone)]
+pub struct AiProviderContext {
+    provider: SharedAiProvider,
+}
+
+impl AiProviderContext {
+    /// Creates a new provider context.
+    pub fn new(provider: SharedAiProvider) -> Self {
+        Self { provider }
+    }
+
+    /// Returns the contained provider.
+    pub fn provider(&self) -> SharedAiProvider {
+        self.provider.clone()
+    }
+}
+
+/// Provides an AI provider to child components via Leptos context.
+///
+/// ```rust
+/// use admin_ui::{provide_ai_provider, PredictiveTextInput};
+/// use admin_core::LocalDeterministicProvider;
+/// use std::sync::Arc;
+///
+/// let provider = Arc::new(LocalDeterministicProvider::new());
+/// provide_ai_provider(provider);
+/// ```
+pub fn provide_ai_provider(provider: SharedAiProvider) {
+    provide_context(AiProviderContext::new(provider));
+}
+
+/// Tries to use an AI provider from context.
+///
+/// Returns `None` if no provider was provided.
+pub fn try_use_ai_provider() -> Option<SharedAiProvider> {
+    use_context::<AiProviderContext>().map(|ctx| ctx.provider())
+}
+
+/// Props for [`PredictiveTextInput`].
+#[derive(Clone)]
+pub struct PredictiveTextInputPropsInternal {
+    /// Current input value (controlled).
+    pub value: RwSignal<String>,
+    /// Callback fired when the input value changes.
+    pub on_input: Callback<String>,
+    /// Optional callback fired when the input loses focus.
+    pub on_blur: Option<Callback<()>>,
+    /// Placeholder text.
+    pub placeholder: Option<String>,
+    /// Whether to use a textarea (multiline) instead of a single-line input.
+    pub multiline: bool,
+    /// Input type (e.g. "text", "email", "url").
+    pub input_type: String,
+    /// Number of rows for textarea.
+    pub rows: u32,
+    /// Debounce delay in milliseconds before sending completion requests.
+    pub debounce_ms: u32,
+    /// Maximum completion size in tokens.
+    pub max_size: Option<u32>,
+    /// Optional context signal (e.g. current form snapshot) passed to the provider.
+    pub context: Option<RwSignal<serde_json::Value>>,
+    /// Optional custom prompt generator.
+    pub prompt_generator: Option<Callback<String, String>>,
+    /// Whether the input is disabled.
+    pub disabled: bool,
+    /// Whether the input is readonly.
+    pub readonly: bool,
+    /// Whether the input has an error (for styling).
+    pub has_error: Option<RwSignal<bool>>,
+    /// Label text (for accessibility).
+    pub label: Option<String>,
+    /// Element ID.
+    pub id: Option<String>,
+    /// ARIA describedby ID (for error messages).
+    pub described_by: Option<String>,
+    /// CSS class.
+    pub class: String,
+    /// Optional explicit provider (overrides context).
+    pub provider: Option<SharedAiProvider>,
+}
+
+impl PredictiveTextInputPropsInternal {
+    /// Creates a new props builder with required fields.
+    pub fn new(value: RwSignal<String>, on_input: Callback<String>) -> Self {
+        Self {
+            value,
+            on_input,
+            on_blur: None,
+            placeholder: None,
+            multiline: false,
+            input_type: "text".to_string(),
+            rows: 4,
+            debounce_ms: 1000,
+            max_size: None,
+            context: None,
+            prompt_generator: None,
+            disabled: false,
+            readonly: false,
+            has_error: None,
+            label: None,
+            id: None,
+            described_by: None,
+            class: String::new(),
+            provider: None,
+        }
+    }
+}
+
+/// Internal state for the predictive text input.
+#[derive(Clone)]
+struct PredictiveTextInputState {
+    suggestion: RwSignal<String>,
+    suggestion_generation: RwSignal<u64>,
+    is_completing: RwSignal<bool>,
+    is_improving: RwSignal<bool>,
+    completion_error: RwSignal<Option<String>>,
+}
+
+/// Predictive text input with AI-powered completion and improvement.
+///
+/// Features:
+/// - Debounced completion requests with stale-response protection
+/// - Tab to accept suggestion, Escape to dismiss
+/// - Explicit "Improve" action for text improvement
+/// - Loading, error, and not-configured states
+/// - Works with or without context provider (explicit `provider` prop)
+#[component]
+pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl IntoView {
+    let PredictiveTextInputPropsInternal {
+        value,
+        on_input,
+        on_blur,
+        placeholder,
+        multiline,
+        input_type,
+        rows,
+        debounce_ms,
+        max_size,
+        context,
+        prompt_generator,
+        disabled,
+        readonly,
+        has_error,
+        label,
+        id,
+        described_by,
+        class,
+        provider,
+    } = props;
+
+    // Resolve provider: explicit prop > context > none
+    let provider = provider.or_else(try_use_ai_provider);
+
+    // Internal state
+    let state = PredictiveTextInputState {
+        suggestion: RwSignal::new(String::new()),
+        suggestion_generation: RwSignal::new(0),
+        is_completing: RwSignal::new(false),
+        is_improving: RwSignal::new(false),
+        completion_error: RwSignal::new(None),
+    };
+
+    // Generate a unique ID for the input if not provided
+    let input_id = id.unwrap_or_else(|| {
+        use crate::input::next_control_id;
+        next_control_id("ra-predictive-input")
+    });
+
+    // Error ID for ARIA
+    let error_id = format!("{}-error", input_id);
+    let error_id_for_aria = error_id.clone();
+
+    // Handle input changes
+    let on_input_handler = {
+        let value = value.clone();
+        let on_input = on_input.clone();
+        let state = state.clone();
+        let provider = provider.clone();
+        let max_size = max_size;
+        let context = context.clone();
+        let prompt_generator = prompt_generator.clone();
+        let debounce_ms = debounce_ms;
+
+        Callback::new(move |new_value: String| {
+            value.set(new_value.clone());
+            on_input.run(new_value.clone());
+            state.suggestion.set(String::new());
+            state.completion_error.set(None);
+
+            // Don't request completion if disabled, readonly, or no provider
+            if disabled || readonly || provider.is_none() {
+                return;
+            }
+
+            // Don't request completion for empty input
+            if new_value.trim().is_empty() {
+                return;
+            }
+
+            let provider = provider.clone();
+            let generation = state.suggestion_generation.get_untracked() + 1;
+            state.suggestion_generation.set(generation);
+
+            // Spawn debounced task
+            leptos::task::spawn_local({
+                let value = value.clone();
+                let state = state.clone();
+                let provider = provider.clone();
+                let max_size = max_size;
+                let context = context.clone();
+                let prompt_generator = prompt_generator.clone();
+                let debounce_ms = debounce_ms;
+
+                async move {
+                    // Debounce
+                    gloo_timers::future::TimeoutFuture::new(debounce_ms).await;
+
+                    // Check if this is still the latest generation
+                    if state.suggestion_generation.get_untracked() != generation {
+                        return;
+                    }
+
+                    let current_value = value.get_untracked();
+                    state.is_completing.set(true);
+                    let result = request_completion(
+                        provider,
+                        current_value,
+                        max_size,
+                        context,
+                        prompt_generator,
+                    )
+                    .await;
+
+                    // Only apply if this is still the latest generation
+                    if state.suggestion_generation.get_untracked() == generation {
+                        match result {
+                            Ok(completion) => {
+                                if !completion.text.is_empty() {
+                                    state.suggestion.set(completion.text);
+                                }
+                            }
+                            Err(error) => {
+                                state.completion_error.set(Some(error.to_string()));
+                            }
+                        }
+                        state.is_completing.set(false);
+                    }
+                }
+            });
+        })
+    };
+
+    // Handle blur
+    let on_blur_handler = {
+        let on_blur = on_blur.clone();
+        move |_| {
+            if let Some(cb) = &on_blur {
+                cb.run(());
+            }
+        }
+    };
+
+    // Handle keydown for Tab (accept suggestion) and Escape (dismiss)
+    let on_keydown = {
+        let suggestion = state.suggestion.clone();
+        let value = value.clone();
+        let on_input = on_input.clone();
+        move |ev: web_sys::KeyboardEvent| {
+            if ev.key() == "Tab" && !suggestion.get_untracked().is_empty() {
+                ev.prevent_default();
+                let current = value.get_untracked();
+                let sugg = suggestion.get_untracked();
+                let new_value = format!("{}{}", current, sugg);
+                value.set(new_value.clone());
+                on_input.run(new_value);
+                suggestion.set(String::new());
+            } else if ev.key() == "Escape" {
+                suggestion.set(String::new());
+            }
+        }
+    };
+
+    // Handle explicit "Improve" action
+    let provider_for_improve = provider.clone();
+    let value_for_improve = value.clone();
+    let on_input_for_improve = on_input.clone();
+    let state_for_improve = state.clone();
+    let max_size_for_improve = max_size;
+    let context_for_improve = context.clone();
+    let prompt_generator_for_improve = prompt_generator.clone();
+
+    let improve_action = leptos::prelude::Action::new(move |_: &()| {
+        let provider = provider_for_improve.clone();
+        let value = value_for_improve.clone();
+        let on_input = on_input_for_improve.clone();
+        let state = state_for_improve.clone();
+        let max_size = max_size_for_improve;
+        let context = context_for_improve.clone();
+        let prompt_generator = prompt_generator_for_improve.clone();
+
+        async move {
+            let current_value = value.get_untracked();
+            state.is_improving.set(true);
+            state.completion_error.set(None);
+            let result =
+                request_improvement(provider, current_value, max_size, context, prompt_generator)
+                    .await;
+            match result {
+                Ok(improved) => {
+                    value.set(improved.text.clone());
+                    on_input.run(improved.text);
+                }
+                Err(error) => {
+                    state.completion_error.set(Some(error.to_string()));
+                }
+            }
+            state.is_improving.set(false);
+        }
+    });
+
+    let provider_for_button = provider.clone();
+    let show_improve_button = move || {
+        provider_for_button.is_some() && !readonly && !disabled && !state.is_improving.get()
+    };
+
+    // Build described_by for ARIA
+    let aria_described_by = move || {
+        let mut ids = Vec::new();
+        if let Some(described_by) = &described_by {
+            ids.push(described_by.clone());
+        }
+        if state.completion_error.get().is_some() {
+            ids.push(error_id_for_aria.clone());
+        }
+        if ids.is_empty() {
+            None
+        } else {
+            Some(ids.join(" "))
+        }
+    };
+
+    view! {
+        <div class=format!("relative {}", class)>
+            {label.map(|label_text| view! {
+                <label for=input_id.clone() class="block text-sm font-medium text-zinc-900 dark:text-zinc-50 mb-1">
+                    {label_text}
+                </label>
+            })}
+
+            {if multiline {
+                view! {
+                    <textarea
+                        id=input_id.clone()
+                        rows=rows
+                        class=format!(
+                            "w-full rounded-[var(--ra-radius)] border bg-panel px-3 py-2 text-sm shadow-xs placeholder:text-subtle {} {}",
+                            if has_error.map(|s| s.get()).unwrap_or(false) {
+                                "border-danger text-danger-text placeholder:text-danger/60 focus-visible:ring-danger"
+                            } else {
+                                "border-line text-ink"
+                            },
+                            crate::utils::FOCUS_RING
+                        )
+                        placeholder=placeholder.unwrap_or_default()
+                        prop:value=move || value.get()
+                        disabled=disabled || readonly
+                        readonly=readonly
+                        aria-invalid=move || has_error.map(|s| s.get()).unwrap_or(false).then_some("true")
+                        aria-describedby=aria_described_by
+                        on:input=move |ev| on_input_handler.run(event_target_value(&ev))
+                        on:blur=on_blur_handler
+                        on:keydown=on_keydown
+                    ></textarea>
+                }.into_any()
+            } else {
+                view! {
+                    <input
+                        id=input_id.clone()
+                        type=input_type.clone()
+                        class=format!(
+                            "flex h-9 w-full rounded-[var(--ra-radius)] border bg-panel px-3 py-1 text-sm shadow-xs transition-colors {} {}",
+                            if has_error.map(|s| s.get()).unwrap_or(false) {
+                                "border-danger text-danger-text placeholder:text-danger/60 focus-visible:ring-danger"
+                            } else {
+                                "border-line text-ink"
+                            },
+                            crate::utils::FOCUS_RING
+                        )
+                        placeholder=placeholder.unwrap_or_default()
+                        prop:value=move || value.get()
+                        disabled=disabled || readonly
+                        readonly=readonly
+                        aria-invalid=move || has_error.map(|s| s.get()).unwrap_or(false).then_some("true")
+                        aria-describedby=aria_described_by
+                        on:input=move |ev| on_input_handler.run(event_target_value(&ev))
+                        on:blur=on_blur_handler
+                        on:keydown=on_keydown
+                    />
+                }.into_any()
+            }}
+
+            {move || {
+                let sugg = state.suggestion.get();
+                if !sugg.is_empty() {
+                    Some(view! {
+                        <div class="absolute bottom-full left-0 right-0 mb-1 px-3 py-1.5 text-xs bg-zinc-900 text-zinc-100 rounded-[var(--ra-radius)] shadow-lg dark:bg-zinc-800 dark:text-zinc-200 animate-in fade-in">
+                            <span class="opacity-60">"→ "</span>
+                            <span class="font-medium">{sugg}</span>
+                            <span class="ml-2 opacity-50">"(Tab to accept, Esc to dismiss)"</span>
+                        </div>
+                    })
+                } else {
+                    None
+                }
+            }}
+
+            {move || {
+                state.completion_error.get().map(|err| view! {
+                    <p id=error_id.clone() class="mt-1.5 text-[11px] font-medium text-rose-500 dark:text-rose-400 animate-in fade-in" role="alert">
+                        {err}
+                    </p>
+                })
+            }}
+
+            <div class="mt-2 flex items-center gap-2">
+                {move || {
+                    state.is_completing.get().then(|| view! {
+                        <span class="text-xs text-zinc-500 dark:text-zinc-400 flex items-center gap-1">
+                            <span class="animate-spin">"⋯"</span>
+                            "Completing…"
+                        </span>
+                    })
+                }}
+
+                {move || {
+                    show_improve_button().then(|| view! {
+                        <button
+                            type="button"
+                            class="text-xs px-2 py-1 rounded border border-line hover:bg-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            on:click=move |_| { improve_action.dispatch(()); }
+                            disabled=move || state.is_improving.get()
+                        >
+                            {move || if state.is_improving.get() { "Improving…" } else { "Improve" }}
+                        </button>
+                    })
+                }}
+
+                {move || {
+                    (!provider.is_some() && !readonly && !disabled).then(|| view! {
+                        <span class="text-xs text-zinc-400 dark:text-zinc-500">"No AI provider configured"</span>
+                    })
+                }}
+            </div>
+        </div>
+    }
+}
+
+/// Requests a completion from the AI provider.
+async fn request_completion(
+    provider: Option<SharedAiProvider>,
+    value: String,
+    max_size: Option<u32>,
+    context: Option<RwSignal<serde_json::Value>>,
+    prompt_generator: Option<Callback<String, String>>,
+) -> Result<AiCompletionResult, AiError> {
+    let Some(provider) = provider else {
+        return Err(AiError::NotConfigured);
+    };
+
+    let context_value = context.as_ref().map(|s| s.get_untracked());
+
+    let mut params = AiCompletionParams {
+        value,
+        context: context_value,
+        max_size,
+        temperature: None,
+        stop: vec![],
+        locale: None,
+        metadata: None,
+    };
+
+    if let Some(generator) = &prompt_generator {
+        let prompt_str = generator.run(params.value.clone());
+        params.context = Some(serde_json::json!({ "prompt": prompt_str }));
+    }
+
+    provider.complete(params).await
+}
+
+/// Requests an improvement from the AI provider.
+async fn request_improvement(
+    provider: Option<SharedAiProvider>,
+    value: String,
+    max_size: Option<u32>,
+    context: Option<RwSignal<serde_json::Value>>,
+    prompt_generator: Option<Callback<String, String>>,
+) -> Result<AiImproveResult, AiError> {
+    let Some(provider) = provider else {
+        return Err(AiError::NotConfigured);
+    };
+
+    let context_value = context.as_ref().map(|s| s.get_untracked());
+
+    let mut params = AiImproveParams {
+        text: value,
+        instruction: None,
+        locale: None,
+        max_size,
+        metadata: None,
+    };
+
+    if let Some(generator) = &prompt_generator {
+        let instruction_str = generator.run(params.text.clone());
+        params.instruction = Some(instruction_str);
+    }
+
+    if let Some(ctx) = context_value {
+        params.metadata = Some(ctx);
+    }
+
+    provider.improve(params).await
+}

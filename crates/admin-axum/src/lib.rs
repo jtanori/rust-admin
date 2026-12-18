@@ -31,6 +31,7 @@
 //! store, SQLite or PostgreSQL, and the connection registry can swap the live
 //! backend without a restart.
 
+pub mod ai;
 pub mod auth;
 pub mod connections;
 pub mod setup;
@@ -1295,6 +1296,8 @@ pub struct AdminAxumRouter {
     /// Explicit opt-in for dispatching RPC in development-header mode
     /// (see [`Self::allow_rpc_in_development`]).
     rpc_allow_dev: bool,
+    /// AI provider for `/api/_admin/ai/*` endpoints (see [`Self::with_ai_provider`]).
+    ai_provider: Option<admin_core::SharedAiProvider>,
 }
 
 impl Default for AdminAxumRouter {
@@ -1317,6 +1320,7 @@ impl AdminAxumRouter {
             cors: None,
             rpc_provider: None,
             rpc_allow_dev: false,
+            ai_provider: None,
         }
     }
 
@@ -1431,6 +1435,21 @@ impl AdminAxumRouter {
         self
     }
 
+    /// Configures an AI provider for `/api/_admin/ai/complete` and
+    /// `/api/_admin/ai/improve` endpoints.
+    ///
+    /// The provider is server-owned: API keys and configuration stay in this
+    /// process. The browser only sees sanitized request/response DTOs. In
+    /// session mode the endpoints require a valid signed session (401
+    /// otherwise); development-header mode follows the router's existing
+    /// development policy.
+    ///
+    /// Without a provider the routes remain unclaimed (404).
+    pub fn with_ai_provider(mut self, provider: admin_core::SharedAiProvider) -> Self {
+        self.ai_provider = Some(provider);
+        self
+    }
+
     /// Access the connection registry before mounting (e.g. to pre-register a
     /// profile supplied by the host application).
     pub fn connection_registry(&self) -> ConnectionRegistry {
@@ -1464,6 +1483,19 @@ impl AdminAxumRouter {
                     semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC)),
                 });
             router = router.merge(rpc_router);
+        }
+
+        // AI proxy routes (complete/improve) — mounted only when provider
+        // is configured. Auth follows the router's session/development policy.
+        if let Some(ai_provider) = self.ai_provider {
+            let ai_router = Router::new()
+                .route("/complete", post(crate::ai::complete))
+                .route("/improve", post(crate::ai::improve))
+                .with_state(crate::ai::AiState {
+                    auth: self.auth.clone(),
+                    provider: ai_provider,
+                });
+            router = router.nest("/api/_admin/ai", ai_router);
         }
 
         let switches = Arc::new(self.switches);

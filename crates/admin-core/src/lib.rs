@@ -18,6 +18,7 @@
 //! ```
 
 pub mod aggregation;
+pub mod ai;
 pub mod auth;
 pub mod calendar;
 pub mod config;
@@ -41,6 +42,7 @@ pub mod tree;
 pub mod types;
 
 pub use aggregation::*;
+pub use ai::*;
 pub use auth::*;
 pub use calendar::*;
 pub use config::*;
@@ -65,6 +67,10 @@ pub use types::*;
 
 /// Convenience re-exports used by generated code and application code.
 pub mod prelude {
+    pub use crate::ai::{
+        AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult,
+        AiProvider, AiProviderInfo, LocalDeterministicProvider, SharedAiProvider,
+    };
     pub use crate::auth::{AuditAction, AuditEvent, AuditStatus, Role, UserIdentity};
     pub use crate::data_provider::{DataError, DataProvider, DataProviderExt};
     pub use crate::export::{serialize_to_csv, serialize_to_json, ExportFormat};

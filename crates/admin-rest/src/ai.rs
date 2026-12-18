@@ -1,0 +1,233 @@
+//! WASM HTTP AI provider built on `gloo-net`.
+//!
+//! This adapter calls the server's `/api/_admin/ai/*` endpoints, keeping
+//! provider API keys strictly server-side. It mirrors the `RestDataProvider`
+//! pattern with credential support and request/response serialization.
+
+use admin_core::{
+    AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult, AiProvider,
+    AiProviderInfo,
+};
+#[cfg(target_arch = "wasm32")]
+use async_trait::async_trait;
+#[cfg(target_arch = "wasm32")]
+use gloo_net::http::{Request, RequestBuilder};
+#[cfg(target_arch = "wasm32")]
+use leptos::prelude::GetUntracked;
+#[cfg(target_arch = "wasm32")]
+use serde::de::DeserializeOwned;
+use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
+use web_sys::RequestCredentials;
+
+/// WASM HTTP AI provider that forwards requests to the server proxy.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub struct RestAiProvider {
+    base_url: String,
+    /// Always send `credentials: include` on every request.
+    credentials: bool,
+    /// Reactive credential switch, for servers that pick their auth mode at
+    /// runtime (e.g. `GET /api/_admin/auth/status` reporting `"session"`).
+    credentials_signal: Option<leptos::prelude::ReadSignal<bool>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl RestAiProvider {
+    /// Creates a new REST AI provider pointing to the given base URL.
+    ///
+    /// The base URL should be the API root (e.g. `"http://localhost:3000/api"`),
+    /// and the provider will append `/_admin/ai/complete` and `/_admin/ai/improve`.
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            credentials: false,
+            credentials_signal: None,
+        }
+    }
+
+    /// Sends every request with `credentials: include` so the browser attaches
+    /// the `HttpOnly` session cookie. Required when the server runs in
+    /// `AuthMode::Session` behind a split origin.
+    pub fn with_credentials(mut self, include: bool) -> Self {
+        self.credentials = include;
+        self
+    }
+
+    /// Like [`Self::with_credentials`], but reads the flag reactively on every
+    /// request. Wire a signal that flips to `true` when session auth is
+    /// discovered (or after login/bootstrap) so a single provider instance
+    /// serves both development-header and session mode.
+    pub fn with_credentials_signal(mut self, signal: leptos::prelude::ReadSignal<bool>) -> Self {
+        self.credentials_signal = Some(signal);
+        self
+    }
+
+    fn include_credentials(&self) -> bool {
+        self.credentials
+            || self
+                .credentials_signal
+                .map(|signal| signal.get_untracked())
+                .unwrap_or(false)
+    }
+
+    fn with_credentials_applied(&self, request: RequestBuilder) -> RequestBuilder {
+        if self.include_credentials() {
+            request.credentials(RequestCredentials::Include)
+        } else {
+            request
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/_admin/ai/{}", self.base_url, path)
+    }
+
+    async fn post_json<T: serde::Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<R, AiError> {
+        let request = self
+            .with_credentials_applied(Request::post(&self.url(path)))
+            .json(body)
+            .map_err(|error| AiError::Provider(format!("serialization failed: {error}")))?;
+
+        let response = request
+            .send()
+            .await
+            .map_err(|error| AiError::Provider(format!("network error: {error}")))?;
+
+        if response.status() == 401 {
+            return Err(AiError::Unauthorized);
+        }
+        if response.status() == 403 {
+            return Err(AiError::InvalidRequest("forbidden".to_string()));
+        }
+        if response.status() == 503 {
+            return Err(AiError::NotConfigured);
+        }
+        if response.status() == 502 {
+            return Err(AiError::Upstream("bad gateway".to_string()));
+        }
+        if response.status() == 429 {
+            return Err(AiError::RateLimited);
+        }
+        if !response.ok() {
+            let status = response.status();
+            let text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "unknown error".to_string());
+            return Err(AiError::Provider(format!("HTTP {status}: {text}")));
+        }
+
+        response
+            .json::<R>()
+            .await
+            .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[async_trait]
+impl AiProvider for RestAiProvider {
+    fn info(&self) -> AiProviderInfo {
+        AiProviderInfo {
+            id: "rest-ai-proxy".to_string(),
+            display_name: "Server AI Proxy".to_string(),
+            is_llm: false, // The actual provider is server-side; this is a transport.
+        }
+    }
+
+    async fn complete(&self, params: AiCompletionParams) -> Result<AiCompletionResult, AiError> {
+        #[derive(serde::Serialize)]
+        struct CompleteRequest {
+            #[serde(flatten)]
+            params: AiCompletionParams,
+        }
+        #[derive(serde::Deserialize)]
+        struct CompleteResponse {
+            text: String,
+            #[serde(default)]
+            metadata: Option<serde_json::Value>,
+        }
+
+        let request = CompleteRequest { params };
+        let response: CompleteResponse = self.post_json("/complete", &request).await?;
+        Ok(AiCompletionResult {
+            text: response.text,
+            metadata: response.metadata,
+        })
+    }
+
+    async fn improve(&self, params: AiImproveParams) -> Result<AiImproveResult, AiError> {
+        #[derive(serde::Serialize)]
+        struct ImproveRequest {
+            #[serde(flatten)]
+            params: AiImproveParams,
+        }
+        #[derive(serde::Deserialize)]
+        struct ImproveResponse {
+            text: String,
+            #[serde(default)]
+            metadata: Option<serde_json::Value>,
+        }
+
+        let request = ImproveRequest { params };
+        let response: ImproveResponse = self.post_json("/improve", &request).await?;
+        Ok(AiImproveResult {
+            text: response.text,
+            metadata: response.metadata,
+        })
+    }
+}
+
+/// Type-erased REST AI provider for use in Leptos context.
+#[cfg(target_arch = "wasm32")]
+pub type SharedRestAiProvider = Arc<dyn AiProvider + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_stub {
+    use super::*;
+    use async_trait::async_trait;
+
+    /// Native stub implementation for testing on non-WASM targets.
+    /// In production, the WASM implementation above is used.
+    #[derive(Clone)]
+    pub struct NativeRestAiProvider;
+
+    #[async_trait]
+    impl AiProvider for NativeRestAiProvider {
+        fn info(&self) -> AiProviderInfo {
+            AiProviderInfo {
+                id: "rest-ai-proxy-native-stub".to_string(),
+                display_name: "Native Test Stub".to_string(),
+                is_llm: false,
+            }
+        }
+
+        async fn complete(
+            &self,
+            _params: AiCompletionParams,
+        ) -> Result<AiCompletionResult, AiError> {
+            Ok(AiCompletionResult {
+                text: "native-stub-completion".to_string(),
+                metadata: None,
+            })
+        }
+
+        async fn improve(&self, _params: AiImproveParams) -> Result<AiImproveResult, AiError> {
+            Ok(AiImproveResult {
+                text: "native-stub-improvement".to_string(),
+                metadata: None,
+            })
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_stub::NativeRestAiProvider as RestAiProvider;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedRestAiProvider = Arc<dyn AiProvider + Send + Sync>;
