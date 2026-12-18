@@ -98,7 +98,10 @@ impl RestAiProvider {
 
         let request = match request_result {
             Ok(req) => req,
-            Err(e) => return Box::pin(async move { Err(e) }),
+            Err(e) => {
+                let fut = async move { Err(e) };
+                return Box::pin(fut);
+            }
         };
 
         let (tx, rx) = futures::channel::oneshot::channel();
