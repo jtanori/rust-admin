@@ -98,7 +98,7 @@ impl RestAiProvider {
 
         let request = match request {
             Ok(req) => req,
-            Err(e) => return Box::pin(async { Err(e) }),
+            Err(e) => return Box::pin(async move { Err(e) }),
         };
 
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -107,7 +107,7 @@ impl RestAiProvider {
             let _ = tx.send(result);
         });
 
-        async move {
+        Box::pin(async move {
             let recv_result = rx.await;
             let response = match recv_result {
                 Ok(Ok(response)) => response,
@@ -140,7 +140,7 @@ impl RestAiProvider {
                 .json::<R>()
                 .await
                 .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
-        }
+        })
     }
 }
 
