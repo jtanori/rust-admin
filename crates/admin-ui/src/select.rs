@@ -38,6 +38,7 @@ pub fn Select(
     #[prop(into, optional)] options: Option<Vec<SelectOption>>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
     let base = format!(
@@ -51,6 +52,19 @@ pub fn Select(
     view! {
         <select
             id=id
+            aria-invalid=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then_some("true")
+            }
+            aria-describedby=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then(|| described_by.clone())
+                    .flatten()
+            }
             class=move || {
                 let border = if has_error.map(|signal| signal.get()).unwrap_or(false) {
                     "border-rose-500 focus-visible:ring-rose-500 text-rose-900 dark:text-rose-100"

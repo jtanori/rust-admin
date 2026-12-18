@@ -100,18 +100,19 @@ fn validate_schema_field(
     value: Option<&Value>,
     collector: &mut ValidationCollector,
 ) {
-    let missing = value.is_none_or(|value| match value {
-        Value::Null => true,
-        Value::String(text) => text.trim().is_empty(),
-        _ => false,
-    });
-    if missing {
-        if field.required {
-            collector.add(&field.key, "is required");
+    let value = match value {
+        None | Some(Value::Null) => {
+            if field.required {
+                collector.add(&field.key, "is required");
+            }
+            return;
         }
-        return;
-    }
-    let value = value.expect("missing values returned above");
+        Some(Value::String(text)) if field.required && text.trim().is_empty() => {
+            collector.add(&field.key, "is required");
+            return;
+        }
+        Some(value) => value,
+    };
 
     match &field.widget {
         FieldWidget::Text | FieldWidget::Multiline | FieldWidget::Date => {
@@ -136,16 +137,33 @@ fn validate_schema_field(
             validate_string_length(field, text, collector);
         }
         FieldWidget::Number { integer } => {
+            if *integer {
+                let Some(number) = value_as_integer(value) else {
+                    if value_as_f64(value).is_some_and(f64::is_finite) {
+                        collector.add(&field.key, "must be an integer");
+                    } else {
+                        collector.add(&field.key, "must be a number");
+                    }
+                    return;
+                };
+                if let Some(minimum) = field.minimum {
+                    if integer_less_than(number, minimum) {
+                        collector.add(&field.key, format!("must be at least {minimum}"));
+                    }
+                }
+                if let Some(maximum) = field.maximum {
+                    if integer_greater_than(number, maximum) {
+                        collector.add(&field.key, format!("must be at most {maximum}"));
+                    }
+                }
+                return;
+            }
             let Some(number) = value_as_f64(value) else {
                 collector.add(&field.key, "must be a number");
                 return;
             };
             if !number.is_finite() {
                 collector.add(&field.key, "must be a number");
-                return;
-            }
-            if *integer && float_to_i64(number).is_none() {
-                collector.add(&field.key, "must be an integer");
                 return;
             }
             if let Some(minimum) = field.minimum {
@@ -199,6 +217,17 @@ fn value_as_f64(value: &Value) -> Option<f64> {
     }
 }
 
+fn value_as_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok()))
+            .or_else(|| number.as_f64().and_then(float_to_i64)),
+        Value::String(text) => parse_i64_exact(text),
+        _ => None,
+    }
+}
+
 fn float_to_i64(number: f64) -> Option<i64> {
     if number.is_finite()
         && number.fract() == 0.0
@@ -207,6 +236,114 @@ fn float_to_i64(number: f64) -> Option<i64> {
         Some(number as i64)
     } else {
         None
+    }
+}
+
+/// Parses an integer written in decimal or exponent form without rounding
+/// through `f64`, so values beyond 2^53 stay exact and fractions are rejected.
+fn parse_i64_exact(raw: &str) -> Option<i64> {
+    let text = raw.trim();
+    if let Ok(value) = text.parse::<i64>() {
+        return Some(value);
+    }
+    let (negative, body) = match text.as_bytes().first()? {
+        b'+' => (false, &text[1..]),
+        b'-' => (true, &text[1..]),
+        _ => (false, text),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(index) => {
+            let exponent_text = &body[index + 1..];
+            if exponent_text.is_empty() || exponent_text.contains(['e', 'E']) {
+                return None;
+            }
+            let exponent = exponent_text.parse::<i32>().ok()?;
+            (&body[..index], exponent)
+        }
+        None => (body, 0),
+    };
+
+    let mut digits = String::new();
+    let mut fraction_len: i64 = 0;
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    for ch in mantissa.chars() {
+        match ch {
+            '0'..='9' => {
+                seen_digit = true;
+                digits.push(ch);
+                if seen_dot {
+                    fraction_len = fraction_len.checked_add(1)?;
+                }
+            }
+            '.' if !seen_dot => seen_dot = true,
+            _ => return None,
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+
+    let mut digits = digits.trim_start_matches('0').to_string();
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let mut shift = i64::from(exponent).checked_sub(fraction_len)?;
+    while shift < 0 {
+        match digits.pop() {
+            Some('0') => shift += 1,
+            Some(_) => return None,
+            None => return Some(0),
+        }
+    }
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if shift > 19 || digits.len() as i64 + shift > 20 {
+        return None;
+    }
+    digits.reserve(shift as usize);
+    for _ in 0..shift {
+        digits.push('0');
+    }
+    let magnitude = digits.parse::<u128>().ok()?;
+    if negative {
+        if magnitude == (i64::MAX as u128) + 1 {
+            Some(i64::MIN)
+        } else if magnitude <= i64::MAX as u128 {
+            Some(-(magnitude as i64))
+        } else {
+            None
+        }
+    } else if magnitude <= i64::MAX as u128 {
+        Some(magnitude as i64)
+    } else {
+        None
+    }
+}
+
+fn integer_less_than(value: i64, bound: f64) -> bool {
+    if !bound.is_finite() {
+        return bound.is_sign_positive();
+    }
+    if bound.fract() == 0.0 && (MIN_I64_AS_F64..MAX_I64_EXCLUSIVE_AS_F64).contains(&bound) {
+        value < bound as i64
+    } else {
+        (value as f64) < bound
+    }
+}
+
+fn integer_greater_than(value: i64, bound: f64) -> bool {
+    if !bound.is_finite() {
+        return bound.is_sign_negative();
+    }
+    if bound.fract() == 0.0 && (MIN_I64_AS_F64..MAX_I64_EXCLUSIVE_AS_F64).contains(&bound) {
+        value > bound as i64
+    } else {
+        (value as f64) > bound
     }
 }
 
@@ -236,21 +373,7 @@ fn coerce_field_value(field: &SchemaField, value: &Value) -> Option<Value> {
 }
 
 fn coerce_integer(value: &Value) -> Option<Value> {
-    let number = match value {
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().and_then(float_to_i64))?,
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if let Ok(number) = trimmed.parse::<i64>() {
-                number
-            } else {
-                float_to_i64(trimmed.parse::<f64>().ok()?)?
-            }
-        }
-        _ => return None,
-    };
-    Some(Value::Number(Number::from(number)))
+    value_as_integer(value).map(|number| Value::Number(Number::from(number)))
 }
 
 fn coerce_number(value: &Value) -> Option<Value> {
@@ -395,6 +518,62 @@ mod tests {
         values.insert("tags".to_string(), json!([]));
         let errors = validate_schema_values(&schema, &values).unwrap_err();
         assert_eq!(errors["tags"][0], "is required");
+    }
+
+    #[test]
+    fn integer_validation_and_coercion_are_exact_beyond_f64_precision() {
+        let schema = parse_schema(r#"{"properties":{"id":{"type":"integer"}}}"#).unwrap();
+        let mut values = BTreeMap::from([("id".to_string(), json!("9007199254740993.0"))]);
+        assert!(validate_schema_values(&schema, &values).is_ok());
+        assert_eq!(
+            coerce_schema_values(&schema, &values)["id"],
+            json!(9_007_199_254_740_993_i64)
+        );
+
+        values.insert("id".to_string(), json!("9223372036854775807"));
+        assert!(validate_schema_values(&schema, &values).is_ok());
+        assert_eq!(
+            coerce_schema_values(&schema, &values)["id"],
+            json!(i64::MAX)
+        );
+
+        values.insert("id".to_string(), json!("-9223372036854775808"));
+        assert!(validate_schema_values(&schema, &values).is_ok());
+        assert_eq!(
+            coerce_schema_values(&schema, &values)["id"],
+            json!(i64::MIN)
+        );
+
+        values.insert("id".to_string(), json!("1e3"));
+        assert_eq!(coerce_schema_values(&schema, &values)["id"], json!(1000));
+
+        values.insert("id".to_string(), json!("9007199254740993.5"));
+        assert_eq!(
+            validate_schema_values(&schema, &values).unwrap_err()["id"][0],
+            "must be an integer"
+        );
+
+        values.insert("id".to_string(), json!("9223372036854775808"));
+        assert!(validate_schema_values(&schema, &values).is_err());
+    }
+
+    #[test]
+    fn integer_bounds_compare_exactly_without_f64_rounding() {
+        let schema =
+            parse_schema(r#"{"properties":{"id":{"type":"integer","maximum":9007199254740992}}}"#)
+                .unwrap();
+        let values = BTreeMap::from([("id".to_string(), json!("9007199254740993"))]);
+        let errors = validate_schema_values(&schema, &values).unwrap_err();
+        assert!(errors["id"][0].contains("at most"));
+    }
+
+    #[test]
+    fn optional_whitespace_strings_are_still_validated() {
+        let schema =
+            parse_schema(r#"{"properties":{"nickname":{"type":"string","minLength":3}}}"#).unwrap();
+        let values = BTreeMap::from([("nickname".to_string(), json!(" "))]);
+        let errors = validate_schema_values(&schema, &values).unwrap_err();
+        assert!(errors["nickname"][0].contains("at least 3 characters"));
     }
 
     #[test]

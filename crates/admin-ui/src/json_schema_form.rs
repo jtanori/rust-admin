@@ -141,25 +141,32 @@ fn render_schema_field(field: SchemaField, form: FormContext<SchemaFormValues>) 
         FieldWidget::Multiline => {
             let value = string_value_signal(&form, &key);
             let on_input = string_input_handler(&form, &key);
+            let on_blur = blur_handler(&form, &key);
             view! {
                 <Textarea
+                    id=field_id.clone()
+                    described_by=error_id.clone()
                     value=value
                     on_input=on_input
+                    on_blur=on_blur
+                    has_error=has_error_signal
                     placeholder=label_for_widget
                     rows=4u32
                 />
             }
             .into_any()
         }
-        FieldWidget::Number { .. } => {
+        FieldWidget::Number { integer } => {
             let value = string_value_signal(&form, &key);
             let on_input = number_input_handler(&form, &key);
             let on_blur = blur_handler(&form, &key);
+            let step = if integer { "1" } else { "any" };
             view! {
                 <Input
                     id=field_id.clone()
                     described_by=error_id.clone()
                     input_type="number".to_string()
+                    step=step.to_string()
                     value=value
                     on_input=on_input
                     on_blur=on_blur
@@ -184,9 +191,11 @@ fn render_schema_field(field: SchemaField, form: FormContext<SchemaFormValues>) 
             view! {
                 <Switch
                     id=field_id.clone()
+                    described_by=error_id.clone()
                     checked=value
                     on_change=on_change
                     on_blur=on_blur
+                    has_error=has_error_signal
                     aria_label=label_for_widget
                 />
             }
@@ -205,6 +214,7 @@ fn render_schema_field(field: SchemaField, form: FormContext<SchemaFormValues>) 
             view! {
                 <Select
                     id=field_id.clone()
+                    described_by=error_id.clone()
                     value=value
                     on_change=on_change
                     on_blur=on_blur

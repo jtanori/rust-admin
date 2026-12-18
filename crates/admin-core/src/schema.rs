@@ -45,37 +45,39 @@ impl std::fmt::Display for SchemaError {
 
 impl std::error::Error for SchemaError {}
 
+const EXTRA_PROBLEMS_KEY: &str = "x-rust-admin-problems";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaProperty {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(rename = "enum", default)]
+    #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(rename = "minLength", default)]
+    #[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
     pub min_length: Option<usize>,
-    #[serde(rename = "maxLength", default)]
+    #[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
     pub max_length: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximum: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JsonSchema {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required: Vec<String>,
     #[serde(default)]
     pub properties: BTreeMap<String, SchemaProperty>,
@@ -83,8 +85,22 @@ pub struct JsonSchema {
     #[serde(skip)]
     pub unsupported: Vec<String>,
     /// Structural schema errors (unsupported `type`, non-string `enum`, ...).
-    #[serde(skip)]
+    #[serde(
+        rename = "x-rust-admin-problems",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     extra_problems: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for JsonSchema {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        schema_from_value(value).map_err(<D::Error as serde::de::Error>::custom)
+    }
 }
 
 /// The input a property maps to.
@@ -156,6 +172,8 @@ struct RawSchemaProperty {
     maximum: Option<f64>,
     #[serde(default)]
     default: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    items: Option<Value>,
 }
 
 fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -163,6 +181,24 @@ where
     D: serde::Deserializer<'de>,
 {
     Value::deserialize(deserializer).map(Some)
+}
+
+fn validate_array_items(key: &str, items: &Value, problems: &mut Vec<String>) {
+    match items {
+        Value::Object(items) => match items.get("type") {
+            Some(Value::String(kind)) if kind == "string" => {}
+            Some(Value::String(kind)) => problems.push(format!(
+                "property '{key}' has unsupported array item type '{kind}'"
+            )),
+            Some(_) => problems.push(format!("property '{key}' has a non-string array item type")),
+            None => problems.push(format!(
+                "property '{key}' has an unsupported array item schema"
+            )),
+        },
+        _ => problems.push(format!(
+            "property '{key}' has an unsupported array item schema"
+        )),
+    }
 }
 
 impl RawSchemaProperty {
@@ -180,6 +216,12 @@ impl RawSchemaProperty {
             }
             None => None,
         };
+
+        if kind.as_deref() == Some("array") {
+            if let Some(items) = &self.items {
+                validate_array_items(key, items, problems);
+            }
+        }
 
         let values = match self.values {
             Some(Value::Array(items)) => {
@@ -224,9 +266,24 @@ pub fn parse_schema(raw: &str) -> Result<JsonSchema, SchemaError> {
     let value: Value = serde_json::from_str(raw).map_err(|error| SchemaError {
         message: format!("invalid JSON: {error}"),
     })?;
+    schema_from_value(value)
+}
+
+fn schema_from_value(value: Value) -> Result<JsonSchema, SchemaError> {
     let object = value.as_object().ok_or_else(|| SchemaError {
         message: "the document must be a JSON object".to_string(),
     })?;
+    let stored_problems = object
+        .get(EXTRA_PROBLEMS_KEY)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
 
     let raw: RawJsonSchema =
         serde_json::from_value(value.clone()).map_err(|error| SchemaError {
@@ -242,6 +299,9 @@ pub fn parse_schema(raw: &str) -> Result<JsonSchema, SchemaError> {
             (key, converted)
         })
         .collect();
+    extra_problems.extend(stored_problems);
+    extra_problems.sort();
+    extra_problems.dedup();
 
     Ok(JsonSchema {
         title: raw.title,
@@ -575,5 +635,67 @@ mod tests {
         assert!(problems
             .iter()
             .any(|problem| problem.contains("property 'nothing' has a non-string type")));
+    }
+
+    #[test]
+    fn serde_deserialization_runs_the_same_structural_checks() {
+        let raw = r#"{
+            "properties": {
+                "payload": { "type": "object" },
+                "nothing": { "type": null }
+            }
+        }"#;
+        let schema: JsonSchema = serde_json::from_str(raw).unwrap();
+        let problems = schema.problems();
+        assert!(problems
+            .iter()
+            .any(|problem| problem.contains("property 'payload' has unsupported type 'object'")));
+        assert!(problems
+            .iter()
+            .any(|problem| problem.contains("property 'nothing' has a non-string type")));
+    }
+
+    #[test]
+    fn serde_round_trip_preserves_refusal_diagnostics() {
+        let raw = r#"{
+            "properties": {
+                "payload": { "type": "object" },
+                "status": { "enum": ["Active", 1] },
+                "nullable": { "type": ["string", "null"] },
+                "rows": { "type": "array", "items": { "type": "object" } }
+            }
+        }"#;
+        let schema = parse_schema(raw).unwrap();
+        let serialized = serde_json::to_value(&schema).unwrap();
+        let round_tripped: JsonSchema = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_tripped.problems(), schema.problems());
+
+        let valid = parse_schema(DOCUMENT).unwrap();
+        let round_tripped_valid: JsonSchema =
+            serde_json::from_value(serde_json::to_value(&valid).unwrap()).unwrap();
+        assert!(round_tripped_valid.problems().is_empty());
+    }
+
+    #[test]
+    fn unsupported_array_item_schemas_are_reported() {
+        let raw = r#"{
+            "properties": {
+                "rows": { "type": "array", "items": { "type": "object" } },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "loose": { "type": "array", "items": {} },
+                "tuple": { "type": "array" }
+            }
+        }"#;
+        let schema = parse_schema(raw).unwrap();
+        let problems = schema.problems();
+        assert!(problems
+            .iter()
+            .any(|problem| problem
+                .contains("property 'rows' has unsupported array item type 'object'")));
+        assert!(problems.iter().any(
+            |problem| problem.contains("property 'loose' has an unsupported array item schema")
+        ));
+        assert!(!problems.iter().any(|problem| problem.contains("'tags'")));
+        assert!(!problems.iter().any(|problem| problem.contains("'tuple'")));
     }
 }

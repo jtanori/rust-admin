@@ -21,6 +21,7 @@ pub fn Input(
     #[prop(into, optional)] on_keydown: Option<Callback<web_sys::KeyboardEvent>>,
     #[prop(into, optional)] placeholder: Option<String>,
     #[prop(into, optional)] input_type: Option<String>,
+    #[prop(into, optional)] step: Option<String>,
     #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] id: Option<String>,
     #[prop(into, optional)] aria_label: Option<Signal<String>>,
@@ -40,6 +41,7 @@ pub fn Input(
         <input
             id=id
             type=input_type.unwrap_or_else(|| "text".to_string())
+            step=step
             aria-label=move || aria_label.map(|signal| signal.get())
             aria-invalid=move || {
                 has_error
@@ -89,21 +91,54 @@ pub fn Input(
 pub fn Textarea(
     #[prop(into, optional)] value: Option<Signal<String>>,
     #[prop(into, optional)] on_input: Option<Callback<String>>,
+    #[prop(into, optional)] on_blur: Option<Callback<()>>,
     #[prop(into, optional)] placeholder: Option<String>,
     #[prop(into, optional)] rows: Option<u32>,
+    #[prop(into, optional)] has_error: Option<Signal<bool>>,
+    #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
+    let base = format!(
+        "flex w-full rounded-[var(--ra-radius)] border bg-panel px-3 py-2 text-sm shadow-xs placeholder:text-subtle {FOCUS_RING}"
+    );
+    let has_error_for_class = has_error;
+    let class_for_textarea = class.clone();
     view! {
         <textarea
+            id=id
             rows=rows.unwrap_or(3)
-            class=format!(
-                "flex w-full rounded-[var(--ra-radius)] border border-line bg-panel px-3 py-2 text-sm shadow-xs text-ink placeholder:text-subtle {FOCUS_RING} {class}"
-            )
+            aria-invalid=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then_some("true")
+            }
+            aria-describedby=move || {
+                has_error
+                    .map(|signal| signal.get())
+                    .unwrap_or(false)
+                    .then(|| described_by.clone())
+                    .flatten()
+            }
+            class=move || {
+                let border = if has_error_for_class.map(|signal| signal.get()).unwrap_or(false) {
+                    "border-danger text-danger-text placeholder:text-danger/60 focus-visible:ring-danger"
+                } else {
+                    "border-line text-ink"
+                };
+                format!("{base} {border} {class_for_textarea}")
+            }
             placeholder=placeholder.unwrap_or_default()
             prop:value=move || value.map(|signal| signal.get()).unwrap_or_default()
             on:input=move |event| {
                 if let Some(handler) = on_input {
                     handler.run(event_target_value(&event));
+                }
+            }
+            on:blur=move |_| {
+                if let Some(handler) = on_blur {
+                    handler.run(());
                 }
             }
         ></textarea>
@@ -155,6 +190,8 @@ pub fn Switch(
     #[prop(into, optional)] label: Option<String>,
     #[prop(into, optional)] aria_label: Option<String>,
     #[prop(into, optional)] id: Option<String>,
+    #[prop(into, optional)] described_by: Option<String>,
+    #[prop(into, optional)] has_error: Option<Signal<bool>>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
@@ -174,6 +211,19 @@ pub fn Switch(
                 type="button"
                 role="switch"
                 aria-checked=move || if is_checked() { "true" } else { "false" }
+                aria-invalid=move || {
+                    has_error
+                        .map(|signal| signal.get())
+                        .unwrap_or(false)
+                        .then_some("true")
+                }
+                aria-describedby=move || {
+                    has_error
+                        .map(|signal| signal.get())
+                        .unwrap_or(false)
+                        .then(|| described_by.clone())
+                        .flatten()
+                }
                 aria-label=aria_label
                 disabled=is_disabled
                 class=move || {
