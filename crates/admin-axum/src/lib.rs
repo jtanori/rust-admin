@@ -12,6 +12,7 @@
 //! GET    /api/{resource}                 list (search, filter, trash, sort, paginate)
 //! POST   /api/{resource}                 create
 //! GET    /api/{resource}/many?ids=1,2    batched fetch (N+1 killer)
+//! GET    /api/{resource}/_meta/aggregate active-row totals, grouped counts/sums & time-series
 //! POST   /api/{resource}/batch-update    atomic bulk field update
 //! POST   /api/{resource}/batch-delete    atomic bulk delete
 //! GET    /api/{resource}/{id}            read one
@@ -39,7 +40,8 @@ use admin_auth::{AuthMode, AuthService, SessionSigner};
 use admin_core::querying::{list_query_from_pairs, MAX_SORT_CHAIN};
 use admin_core::trash::{is_soft_deleted, TrashFilter};
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, DataProvider, GetListResult,
+    validate_aggregate_query, AdminResource, AggregateQuery, AggregateResult, BatchDeleteRequest,
+    BatchUpdateRequest, DataError, DataProvider, EnterprisePolicy, FieldPermission, GetListResult,
     RecordId, RestListQuery, Role, RpcCaller, SharedProvider,
 };
 use admin_db::{ConnectionRegistry, InMemoryBackend, StorageBackend};
@@ -612,6 +614,9 @@ where
     Router::new()
         .route("/", get(list_records::<T>).post(create_record::<T>))
         .route("/many", get(get_many_records::<T>))
+        // Two-segment path keeps `GET/PUT/DELETE /{resource}/aggregate`
+        // free for records whose `RecordId::String` is literally `"aggregate"`.
+        .route("/_meta/aggregate", get(aggregate_records::<T>))
         .route("/batch-update", post(batch_update_records::<T>))
         .route("/batch-delete", post(batch_delete_records::<T>))
         .route("/batch-restore", post(batch_restore_records::<T>))
@@ -696,6 +701,47 @@ where
     let backend = state.acquire_backend().await;
     let gen_headers = generation_headers(backend.generation());
     let result = backend.list(&query).await.map_err(to_http)?;
+    Ok((gen_headers, Json(result)))
+}
+
+async fn aggregate_records<T>(
+    State(state): State<ResourceState<T>>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<(HeaderMap, Json<AggregateResult>), (StatusCode, String)>
+where
+    T: AdminResource + Serialize + DeserializeOwned,
+{
+    let role = state.ensure_read(&headers)?;
+    let query = AggregateQuery::from_query_pairs(&params)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    validate_aggregate_query::<T>(&query).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+
+    let effective_role = role.unwrap_or(Role::Viewer);
+    for field in [
+        query.group_by.as_deref(),
+        query.date_field.as_deref(),
+        query.sum_field.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|field| !field.is_empty())
+    {
+        if matches!(
+            <T as EnterprisePolicy<T>>::field_permission(&effective_role, field),
+            FieldPermission::Masked | FieldPermission::Hidden
+        ) {
+            return Err(deny(
+                effective_role,
+                &format!("aggregate restricted field '{field}'"),
+            ));
+        }
+    }
+
+    let backend = state.acquire_backend().await;
+    let gen_headers = generation_headers(backend.generation());
+    let result = backend.aggregate(&query).await.map_err(to_http)?;
     Ok((gen_headers, Json(result)))
 }
 
@@ -3861,5 +3907,236 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    struct MetricRow {
+        id: u64,
+        status: String,
+        amount: String,
+        email: String,
+        placed_on: String,
+        deleted_at: String,
+    }
+
+    impl AdminResource for MetricRow {
+        const RESOURCE_NAME: &'static str = "metrics";
+        const RESOURCE_LABEL: &'static str = "Metrics";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.id)
+        }
+
+        fn supports_soft_delete() -> bool {
+            true
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            let col = |key| ColumnDef {
+                key,
+                label: key,
+                sortable: false,
+                searchable: false,
+                is_badge: false,
+                readonly: false,
+            };
+            vec![col("status"), col("amount"), col("email"), col("placed_on")]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "status" => self.status.clone(),
+                "amount" => self.amount.clone(),
+                "email" => self.email.clone(),
+                "placed_on" => self.placed_on.clone(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_endpoint_computes_real_groups_sums_series_and_guards() {
+        let rows = vec![
+            MetricRow {
+                id: 1,
+                status: "Active".into(),
+                amount: "$100.00".into(),
+                email: "a@example.com".into(),
+                placed_on: "2026-10-05".into(),
+                deleted_at: String::new(),
+            },
+            MetricRow {
+                id: 2,
+                status: "Pending".into(),
+                amount: "$250.00".into(),
+                email: "b@example.com".into(),
+                placed_on: "2026-12-01".into(),
+                deleted_at: String::new(),
+            },
+            MetricRow {
+                id: 3,
+                status: "Active".into(),
+                amount: "$9,000.00".into(),
+                email: "c@example.com".into(),
+                placed_on: "2026-12-02".into(),
+                deleted_at: "2026-12-03T00:00:00Z".into(),
+            },
+        ];
+
+        let app = AdminAxumRouter::new()
+            .register_resource(rows.clone())
+            .into_router();
+
+        // Active-only total, group counts, sum, and contiguous monthly series.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics/_meta/aggregate?group_by=status&date_field=placed_on&bucket=month&sum_field=amount&limit=12")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().contains_key(BACKEND_GENERATION_HEADER));
+        let body = body_json(resp).await;
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["sum"], 350.0);
+        assert_eq!(body["groups"].as_array().unwrap().len(), 2);
+        let series = body["series"].as_array().unwrap();
+        assert_eq!(series.len(), 3);
+        assert_eq!(series[0]["key"], "2026-10");
+        assert_eq!(series[1]["key"], "2026-11");
+        assert_eq!(series[1]["count"], 0);
+        assert_eq!(series[1]["sum"], 0.0);
+        assert_eq!(series[2]["key"], "2026-12");
+
+        // Unknown / hidden fields and malformed bucket/limit return 400.
+        for bad_uri in [
+            "/api/metrics/_meta/aggregate?group_by=deleted_at",
+            "/api/metrics/_meta/aggregate?sum_field=nope",
+            "/api/metrics/_meta/aggregate?date_field=placed_on&bucket=decade",
+            "/api/metrics/_meta/aggregate?limit=abc",
+        ] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_uri)
+                        .header("x-admin-role", "Admin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "uri={bad_uri}");
+        }
+
+        // Viewer cannot aggregate masked sensitive fields (e.g. email).
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics/_meta/aggregate?group_by=email")
+                    .header("x-admin-role", "Viewer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Session mode requires authentication.
+        let secure = AdminAxumRouter::new()
+            .register_resource(rows)
+            .secure_auth("0123456789abcdef0123456789abcdef")
+            .into_router();
+        let unauth = secure
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics/_meta/aggregate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    struct SlugItem {
+        id: String,
+        label: String,
+    }
+
+    impl AdminResource for SlugItem {
+        const RESOURCE_NAME: &'static str = "slug_items";
+        const RESOURCE_LABEL: &'static str = "Slug items";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::String(self.id.clone())
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            vec![ColumnDef {
+                key: "label",
+                label: "Label",
+                sortable: false,
+                searchable: false,
+                is_badge: false,
+                readonly: false,
+            }]
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "label" => self.label.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregate_route_preserves_string_id_named_aggregate() {
+        let app = AdminAxumRouter::new()
+            .register_resource(vec![SlugItem {
+                id: "aggregate".into(),
+                label: "Literal slug".into(),
+            }])
+            .into_router();
+
+        // `GET /api/slug_items/aggregate` still resolves the literal record ID.
+        let item_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/slug_items/aggregate")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(item_resp.status(), StatusCode::OK);
+        assert_eq!(body_json(item_resp).await["label"], "Literal slug");
+
+        // `GET /api/slug_items/_meta/aggregate` serves the active-row aggregate.
+        let agg_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/slug_items/_meta/aggregate")
+                    .header("x-admin-role", "Admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agg_resp.status(), StatusCode::OK);
+        assert_eq!(body_json(agg_resp).await["total"], 1);
     }
 }

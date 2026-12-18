@@ -2,8 +2,8 @@
 
 use admin_core::config::{ConnectionStatus, DatabaseDriver};
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
-    RestListQuery,
+    AdminResource, AggregateQuery, AggregateResult, BatchDeleteRequest, BatchUpdateRequest,
+    DataError, GetListResult, RecordId, RestListQuery,
 };
 use admin_db::{InMemoryBackend, SqlBackend, StorageBackend};
 use async_trait::async_trait;
@@ -115,6 +115,10 @@ where
 
     async fn list(&self, query: &RestListQuery) -> Result<GetListResult<T>, DataError> {
         self.current.read().await.list(query).await
+    }
+
+    async fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, DataError> {
+        self.current.read().await.aggregate(query).await
     }
 
     async fn get_one(&self, id: &RecordId) -> Result<T, DataError> {
