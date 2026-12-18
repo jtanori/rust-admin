@@ -108,7 +108,8 @@ impl RestAiProvider {
             let _ = tx.send(result);
         });
 
-        Box::pin(async move {
+        // Use a single async block for both error and success paths
+        let fut = async move {
             let recv_result = rx.await;
             let response = match recv_result {
                 Ok(Ok(response)) => response,
@@ -141,7 +142,13 @@ impl RestAiProvider {
                 .json::<R>()
                 .await
                 .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
-        })
+        };
+
+        // Both branches now return Box::pin(async { ... }) with the same type
+        match request_result {
+            Ok(_) => Box::pin(fut),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
     }
 }
 
