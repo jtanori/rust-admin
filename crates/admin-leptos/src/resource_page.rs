@@ -25,13 +25,13 @@ use admin_grid::{
 };
 use admin_query::QueryClient;
 use admin_ui::{
-    clear_form_draft, clear_form_draft_if_matches, load_form_draft, load_preferences,
-    load_saved_views_versioned, persist_preferences, persist_saved_views, save_form_draft,
-    trigger_browser_export, AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant,
-    BulkActionToolbar, Button, ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState,
-    ErrorRetryState, FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState,
-    RecycleBinDrawer, SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar,
-    UnauthorizedState, VisualFilterBuilder,
+    clear_form_draft, clear_form_draft_if_matches, load_form_draft, load_saved_views_versioned,
+    persist_preferences, persist_saved_views, save_form_draft, trigger_browser_export,
+    AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant, BulkActionToolbar, Button,
+    ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
+    FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, RecycleBinDrawer,
+    SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
+    VisualFilterBuilder,
 };
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
@@ -536,7 +536,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let expanded = RwSignal::new(HashSet::<RecordId>::new());
     // Grid presentation state. Hidden columns and aggregation choices are real
     // state (not CSS tricks): the grid filters and aggregates from these.
-    let preferences = StoredValue::new(load_preferences());
+    // An initialization read, not a save: mounting this page must never
+    // retire a pending edit another tab's transient change would trip.
+    let preferences = StoredValue::new(admin_ui::preferences::observe_base());
     let hidden_columns = RwSignal::new(
         preferences
             .get_value()
@@ -637,10 +639,25 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             layout.pinned.push(key.clone());
             // An explicit width keeps the sticky offsets of every later pin
             // exact (auto widths are unknowable to pure layout math).
-            layout
+            // Resolve it against the freshest stored layout first, so the
+            // mounted grid and the saved layout agree on one value (a width
+            // another tab saved wins; a Reset's fallback is adopted). A
+            // non-reconciling read: choosing the width is not a write, so
+            // it must not retire a pending resize — reconciliation stays
+            // in the save path when the pin actually changes the record.
+            let fresh_width = admin_ui::preferences::observe_base()
+                .column_layout_for(T::RESOURCE_NAME)
                 .widths
-                .entry(key.clone())
-                .or_insert(PINNED_DEFAULT_WIDTH_PX);
+                .get(&key)
+                .copied();
+            let width = fresh_width.unwrap_or_else(|| {
+                layout
+                    .widths
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(PINNED_DEFAULT_WIDTH_PX)
+            });
+            layout.widths.insert(key.clone(), width);
             layout.order = display;
         });
     };
@@ -659,41 +676,281 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let view_mode = RwSignal::new(initial_view);
 
     // Persist every presentation change so a reload restores it — one
-    // effect per field, each re-reading storage first. Writers outside this
-    // page (the theme toggle, Settings) persist without touching our
-    // signals, so a monolithic write would replay this tab's snapshot of
-    // unrelated fields over their newer values on every layout edit.
+    // effect per field, each re-reading the freshest shared record
+    // (`commit_base`: stored writes from other tabs, plus any session
+    // fields storage has not accepted yet). Writers outside this page (the
+    // theme toggle, Settings) persist without touching our signals, so a
+    // monolithic write would replay this tab's snapshot of unrelated fields
+    // over their newer values on every layout edit.
+    let previous_layout =
+        StoredValue::new(preferences.get_value().column_layout_for(T::RESOURCE_NAME));
+    let mut density_hydrated = false;
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
-        preferences.density = density.get();
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let now = density.get();
+        // The first run is initialization: no intent, so no reconciling
+        // read (and no write).
+        if !density_hydrated {
+            density_hydrated = true;
+            return;
+        }
+        // One storage read serves the decision and the write: a no-op
+        // click installs no reconciliation, so a pending edit it did not
+        // write stays eligible for retry.
+        let Some((base, next, ())) = admin_ui::preferences::commit_base_if_changed(|base| {
+            let mut next = base.clone();
+            next.density = now;
+            (next, ())
+        }) else {
+            return;
+        };
+        admin_ui::preferences::mark_pending(&base, &next);
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
+        }
+    });
+    let previous_hidden = RwSignal::new(hidden_columns.get_untracked());
+    Effect::new(move |_| {
+        let mounted = hidden_columns.get();
+        // Persist only the membership this signal just changed: the mounted
+        // list can lag another tab's fresh hides, and replaying the whole
+        // list would mark (and retry) shows this grid never made.
+        let changed: Vec<String> = previous_hidden
+            .get_untracked()
+            .symmetric_difference(&mounted)
+            .cloned()
+            .collect();
+        previous_hidden.set(mounted.clone());
+        if changed.is_empty() {
+            return;
+        }
+        let apply_changed = |base: &admin_core::config::WorkspacePreferences| {
+            let mut next = base.clone();
+            let mut list = next.hidden_columns_for(T::RESOURCE_NAME);
+            for field in &changed {
+                if mounted.contains(field) {
+                    if !list.contains(field) {
+                        list.push(field.clone());
+                    }
+                } else {
+                    list.retain(|existing| existing != field);
+                }
+            }
+            next.set_hidden_columns(T::RESOURCE_NAME, list);
+            next
+        };
+        // One storage read for decision and write: a no-op membership
+        // change installs no reconciliation — a pending edit it did not
+        // write stays eligible.
+        let Some((base, next, ())) =
+            admin_ui::preferences::commit_base_if_changed(|base| (apply_changed(base), ()))
+        else {
+            return;
+        };
+        admin_ui::preferences::mark_pending(&base, &next);
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
-        preferences
-            .set_hidden_columns(T::RESOURCE_NAME, hidden_columns.get().into_iter().collect());
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let layout = column_layout.get();
+        let previous = previous_layout.get_value();
+        // Mount (or an echo of the stored value): nothing changed, so
+        // there is no intent — skip the reconciling read entirely.
+        if layout == previous {
+            return;
+        }
+        // Build the candidate a write would produce from `base`: this
+        // tab's deltas since `previous` patched onto the layout `base`
+        // actually holds.
+        let build = |base: &admin_core::config::WorkspacePreferences| {
+            let mut next = base.clone();
+            // Patch what this tab changed onto the freshest record: the signal
+            // holds a mounted snapshot for columns this tab never touched, and
+            // writing those back would clobber widths other tabs saved.
+            let mut merged_layout = next.column_layout_for(T::RESOURCE_NAME);
+            let newly_pinned: Vec<String> = layout
+                .pinned
+                .iter()
+                .filter(|pin| !previous.pinned.contains(pin))
+                .cloned()
+                .collect();
+            if layout.widths != previous.widths {
+                for (column, width) in &layout.widths {
+                    // A pin-derived width is a fallback, never a resize: the
+                    // pin block below supplies it only where the fresh layout
+                    // has none, so a concurrent width from another tab wins.
+                    if previous.widths.get(column) != Some(width) && !newly_pinned.contains(column)
+                    {
+                        merged_layout.widths.insert(column.clone(), *width);
+                    }
+                }
+            }
+            // Reorder intent lives in the relative sequence of the surviving
+            // columns (or in a column set that grew) — never in a pure
+            // removal: an unpin prunes a retired key from the mounted order,
+            // and that cleanup is not an arrow move. Computed only when the
+            // order actually changed, with membership sets, so a width-only
+            // edit never pays for the diff.
+            let mut explicit_order_edit = false;
+            if layout.order != previous.order {
+                let mounted_set: HashSet<&String> = layout.order.iter().collect();
+                let previous_set: HashSet<&String> = previous.order.iter().collect();
+                let survivors_changed = {
+                    let mounted: Vec<&String> = layout
+                        .order
+                        .iter()
+                        .filter(|key| previous_set.contains(key))
+                        .collect();
+                    let before: Vec<&String> = previous
+                        .order
+                        .iter()
+                        .filter(|key| mounted_set.contains(key))
+                        .collect();
+                    mounted != before
+                };
+                let order_set_grew = layout.order.iter().any(|key| !previous_set.contains(key));
+                if newly_pinned.is_empty() && (survivors_changed || order_set_grew) {
+                    // An explicit reorder (column arrows): this tab edited the
+                    // sequence itself and owns it.
+                    merged_layout.order = layout.order.clone();
+                    explicit_order_edit = true;
+                } else if newly_pinned.is_empty() {
+                    // Stale-key cleanup only: drop the keys no longer declared
+                    // as columns. A valid key merely absent from the mounted
+                    // order (another tab's newer or reordered columns) stays,
+                    // in the fresh sequence.
+                    let declared: HashSet<&str> =
+                        T::columns().iter().map(|column| column.key).collect();
+                    merged_layout
+                        .order
+                        .retain(|key| declared.contains(key.as_str()));
+                } else {
+                    // A pin only places its own key: every other column keeps
+                    // the fresh order, so a rejected pin cannot replay this
+                    // tab's stale sequence over another tab's reorder.
+                    for pin in &newly_pinned {
+                        if let Some(at) = layout.order.iter().position(|key| key == pin) {
+                            merged_layout.order.retain(|key| key != pin);
+                            let at = at.min(merged_layout.order.len());
+                            merged_layout.order.insert(at, pin.clone());
+                        }
+                    }
+                }
+            }
+            if layout.pinned != previous.pinned {
+                // Per-pin membership: only the pins this tab changed are
+                // applied to the fresh list, so another tab's pin survives a
+                // write this tab makes for a different column.
+                for pin in &newly_pinned {
+                    if !merged_layout.pinned.contains(pin) {
+                        merged_layout.pinned.push(pin.clone());
+                    }
+                }
+                for pin in previous
+                    .pinned
+                    .iter()
+                    .filter(|pin| !layout.pinned.contains(pin))
+                {
+                    merged_layout.pinned.retain(|existing| existing != pin);
+                }
+                // A newly pinned column must carry an explicit width into the
+                // saved layout too: a fresh layout that lost it (a Reset in
+                // another tab) would reload onto the fallback while the mounted
+                // grid keeps showing the width the user sees.
+                for pin in &newly_pinned {
+                    if !merged_layout.widths.contains_key(pin) {
+                        let width = layout
+                            .widths
+                            .get(pin)
+                            .copied()
+                            .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
+                        merged_layout.widths.insert(pin.clone(), width);
+                    }
+                }
+            }
+            let removed_pins: Vec<String> = previous
+                .pinned
+                .iter()
+                .filter(|pin| !layout.pinned.contains(pin))
+                .cloned()
+                .collect();
+
+            next.set_column_layout(T::RESOURCE_NAME, merged_layout);
+            (next, (newly_pinned, removed_pins, explicit_order_edit))
+        };
+        // One storage read serves the decision and the write: the
+        // candidate is built from the same snapshot the reconciliation
+        // plans against, and a no-op click installs no reconciliation —
+        // a pending edit it did not write stays eligible.
+        let Some((base, next, (newly_pinned, removed_pins, explicit_order_edit))) =
+            admin_ui::preferences::commit_base_if_changed(build)
+        else {
+            if let Some(mut slot) = previous_layout.try_write_value() {
+                *slot = layout;
+            }
+            return;
+        };
+        if let Some(mut slot) = previous_layout.try_write_value() {
+            *slot = layout;
+        }
+        admin_ui::preferences::mark_pending(&base, &next);
+        // A pin's fallback width (the fresh layout had none) is written
+        // but never owned: an explicit resize marker predating the pin
+        // keeps retrying, while the fallback must not overwrite a width
+        // another tab saves later.
+        for pin in &newly_pinned {
+            admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
+            if !base
+                .column_layout_for(T::RESOURCE_NAME)
+                .widths
+                .contains_key(pin)
+            {
+                admin_ui::preferences::clear_column_width_marker(T::RESOURCE_NAME, pin);
+            }
+        }
+        for pin in &removed_pins {
+            admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
+        }
+        if explicit_order_edit {
+            admin_ui::preferences::mark_column_order_edit(T::RESOURCE_NAME);
+        }
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
+    let mut view_initialised = false;
     Effect::new(move |_| {
-        let mut preferences = load_preferences();
-        preferences.set_column_layout(T::RESOURCE_NAME, column_layout.get());
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        let storage_key = view_mode.get().storage_key();
+        // The first run only reflects the stored view into the selector:
+        // a mount-time fallback (an empty `default_view`, a Reset) is not
+        // an explicit choice and must never claim ownership of the view.
+        if !view_initialised {
+            view_initialised = true;
+            return;
         }
-    });
-    Effect::new(move |_| {
-        let mut preferences = load_preferences();
-        preferences.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
-        if !persist_preferences(&preferences) {
-            // Storage can be unavailable (private mode); the UI keeps working,
-            // it just will not survive a reload.
+        // One storage read for decision and write: re-selecting the
+        // stored view installs no reconciliation — nothing written,
+        // nothing retired.
+        let Some((base, next, ())) = admin_ui::preferences::commit_base_if_changed(|base| {
+            let mut next = base.clone();
+            next.set_view(T::RESOURCE_NAME, storage_key);
+            (next, ())
+        }) else {
+            return;
+        };
+        admin_ui::preferences::mark_pending(&base, &next);
+        // The effect only writes on an explicit selection: mark it even
+        // when the resolved view equals the default — a missing entry
+        // being created resolves to `grid` on both sides — so a failed
+        // save can retry the choice instead of adopting another tab's
+        // later view.
+        admin_ui::preferences::mark_view_edit(T::RESOURCE_NAME);
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
     let revisions = RwSignal::new(Vec::<(u64, RecordRevision<T>)>::new());

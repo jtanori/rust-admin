@@ -160,7 +160,7 @@ pub fn BulkActionToolbar(
                     <Button
                         variant=ButtonVariant::Destructive
                         size=ButtonSize::Sm
-                        class="!h-7 !bg-rose-600/90 !px-2.5 !text-xs hover:!bg-rose-500"
+                        class="!h-7 !px-2.5 !text-xs"
                         disabled=move || {
                             !can_delete.get()
                                 || delete_blocked.and_then(|signal| signal.get()).is_some()

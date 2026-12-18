@@ -40,7 +40,7 @@ pub fn Badge(
 
     let variant_classes = match variant {
         BadgeVariant::Neutral => {
-            "border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+            "border-line bg-panel text-ink/70"
         }
         BadgeVariant::Success => {
             "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-400"
@@ -49,12 +49,12 @@ pub fn Badge(
             "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-400"
         }
         BadgeVariant::Error => {
-            "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-400"
+            "border-danger/30 bg-danger/10 text-danger-text"
         }
         BadgeVariant::Info => {
             "border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-400"
         }
-        BadgeVariant::Outline => "border-zinc-300 bg-transparent text-zinc-600 dark:border-zinc-700 dark:text-zinc-400",
+        BadgeVariant::Outline => "border-line bg-transparent text-ink/70",
     };
 
     view! {

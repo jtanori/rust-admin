@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::theme::{Accent, SurfacePreset, Theme, ThemeMode};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DatabaseDriver {
     InMemory,
@@ -270,6 +272,7 @@ pub struct ResourceUiConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspacePreferences {
     pub dark_mode: bool,
     pub accent_color: String,
@@ -279,6 +282,14 @@ pub struct WorkspacePreferences {
     pub enable_sound_effects: bool,
     pub locale: String,
     pub resource_configs: HashMap<String, ResourceUiConfig>,
+    /// `light` / `dark` / `system`; empty for preferences stored before the
+    /// configurator existed, in which case [`WorkspacePreferences::theme_mode`]
+    /// falls back to `dark_mode`.
+    pub theme_mode: String,
+    pub theme_radius_px: u8,
+    pub theme_font_scale_pct: u8,
+    /// `shadcn` (permanent default) / `material`; empty falls back to shadcn.
+    pub theme_preset: String,
 }
 
 impl Default for WorkspacePreferences {
@@ -292,6 +303,10 @@ impl Default for WorkspacePreferences {
             enable_sound_effects: false,
             locale: "en-US".to_string(),
             resource_configs: HashMap::new(),
+            theme_mode: String::new(),
+            theme_radius_px: 8,
+            theme_font_scale_pct: 100,
+            theme_preset: String::new(),
         }
     }
 }
@@ -299,6 +314,37 @@ impl Default for WorkspacePreferences {
 impl WorkspacePreferences {
     pub const ACCENTS: [&'static str; 5] = ["indigo", "emerald", "violet", "amber", "rose"];
     pub const LOCALES: [&'static str; 5] = ["en-US", "de-DE", "fr-FR", "es-ES", "ja-JP"];
+    pub const PRESETS: [&'static str; 2] = ["shadcn", "material"];
+
+    /// The resolved color mode. Preferences stored before the configurator
+    /// have an empty `theme_mode`; they follow the legacy `dark_mode` flag so
+    /// a reload keeps the theme the user chose.
+    pub fn theme_mode(&self) -> ThemeMode {
+        if let Some(mode) = ThemeMode::from_id(&self.theme_mode) {
+            return mode;
+        }
+        if self.theme_mode.is_empty() {
+            return if self.dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+        }
+        ThemeMode::default()
+    }
+
+    /// The full theme (accent, radius, font scale, surface preset) described
+    /// by these preferences, sanitised, with unknown ids falling back to the
+    /// defaults instead of breaking the page.
+    pub fn theme(&self) -> Theme {
+        Theme {
+            accent: Accent::from_id(&self.accent_color).unwrap_or_default(),
+            radius_px: self.theme_radius_px,
+            font_scale_pct: self.theme_font_scale_pct,
+            preset: SurfacePreset::from_id(&self.theme_preset).unwrap_or_default(),
+        }
+        .sanitised()
+    }
 
     pub fn resource_config(&self, resource: &str) -> Option<&ResourceUiConfig> {
         self.resource_configs.get(resource)
@@ -468,6 +514,64 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let back: WorkspacePreferences = serde_json::from_str(&json).unwrap();
         assert_eq!(back.column_layout_for("orders"), layout);
+    }
+
+    #[test]
+    fn legacy_preferences_without_theme_fields_deserialise_with_defaults() {
+        // Stored preferences from before the theme configurator only carry
+        // the original fields; the theme fields must default instead of
+        // failing the whole load (a failed load would reset every setting).
+        let legacy = r#"{
+            "dark_mode": true,
+            "accent_color": "rose",
+            "density": "Compact",
+            "mutation_mode": "Pessimistic",
+            "enable_realtime_sse": false,
+            "enable_sound_effects": true,
+            "locale": "de-DE",
+            "resource_configs": {}
+        }"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(legacy).unwrap();
+        assert_eq!(prefs.accent_color, "rose");
+        assert_eq!(prefs.theme_radius_px, 8);
+        assert_eq!(prefs.theme_font_scale_pct, 100);
+        assert_eq!(prefs.theme_preset, "");
+        // An empty mode follows the legacy flag.
+        assert_eq!(prefs.theme_mode(), ThemeMode::Dark);
+
+        let light: WorkspacePreferences =
+            serde_json::from_str(&legacy.replace("\"dark_mode\": true", "\"dark_mode\": false"))
+                .unwrap();
+        assert_eq!(light.theme_mode(), ThemeMode::Light);
+    }
+
+    #[test]
+    fn preferences_build_a_sanitised_theme_with_preset_fallbacks() {
+        let prefs = WorkspacePreferences {
+            accent_color: "violet".to_string(),
+            theme_radius_px: 40,
+            theme_font_scale_pct: 90,
+            theme_preset: "material".to_string(),
+            theme_mode: "system".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        let theme = prefs.theme();
+        assert_eq!(theme.accent, Accent::Violet);
+        assert_eq!(theme.radius_px, Theme::MAX_RADIUS);
+        assert_eq!(theme.font_scale_pct, 90);
+        assert_eq!(theme.preset, SurfacePreset::Material);
+        assert_eq!(prefs.theme_mode(), ThemeMode::System);
+
+        let unknown = WorkspacePreferences {
+            accent_color: "chartreuse".to_string(),
+            theme_preset: "neumorphism".to_string(),
+            theme_mode: "sepia".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        assert_eq!(unknown.theme().accent, Accent::Indigo);
+        assert_eq!(unknown.theme().preset, SurfacePreset::Shadcn);
+        // An unparseable stored mode falls back to the default (System).
+        assert_eq!(unknown.theme_mode(), ThemeMode::System);
     }
 
     #[test]
