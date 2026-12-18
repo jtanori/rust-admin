@@ -91,20 +91,24 @@ impl RestAiProvider {
         T: Send,
         R: Send + 'static,
     {
-        let request = self
+        let request_result = self
             .with_credentials_applied(Request::post(&self.url(path)))
             .json(body)
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
 
-        let request = match request {
+        let (tx, rx) = futures::channel::oneshot::channel();
+
+        let request = match request_result {
             Ok(req) => req,
             Err(e) => {
-                let fut = async move { Err(e) };
-                return Box::pin(fut);
+                let tx_clone = tx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = tx_clone.send(Err(e));
+                });
+                return Box::pin(async move { Err(AiError::Provider("serialization failed".to_string())) });
             }
         };
 
-        let (tx, rx) = futures::channel::oneshot::channel();
         wasm_bindgen_futures::spawn_local(async move {
             let result = request.send().await;
             let _ = tx.send(result);
