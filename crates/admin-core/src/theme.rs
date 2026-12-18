@@ -355,9 +355,9 @@ fn exact_integer_token(raw: &str) -> Option<i128> {
         Some(rest) => (true, rest),
         None => (false, raw),
     };
-    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
-        None => (rest, 0),
+    let (mantissa, exponent_token) = match rest.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (rest, None),
     };
     let (whole, fraction) = match mantissa.split_once('.') {
         Some((whole, fraction)) => (whole, fraction),
@@ -371,14 +371,37 @@ fn exact_integer_token(raw: &str) -> Option<i128> {
     }
     let mut digits = format!("{whole}{fraction}");
     // An all-zero significand is zero whatever the exponent says —
-    // `0e-1` is 0, and truncating it away would parse as nothing.
+    // `0e-1` is 0, and `0e9223372036854775808` is too. Checked before
+    // the exponent is narrowed, so an out-of-range magnitude cannot
+    // reject it.
     if digits.chars().all(|c| c == '0') {
         return Some(0);
     }
+    // Exponent digits are validated (and saturated) before any
+    // narrowing: `1e9223372036854775808` has no i64 representation but
+    // must reach the magnitude check below and clamp, not error.
+    let exponent = match exponent_token {
+        None => 0,
+        Some(token) => {
+            let (exp_negative, exp_digits) = match token.strip_prefix('-') {
+                Some(digits) => (true, digits),
+                None => (false, token.strip_prefix('+').unwrap_or(token)),
+            };
+            if exp_digits.is_empty() || !exp_digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let magnitude = exp_digits.parse::<i128>().unwrap_or(i128::MAX);
+            if exp_negative {
+                -magnitude
+            } else {
+                magnitude
+            }
+        }
+    };
     // Checked arithmetic: a token like `1.5e-9223372036854775808`
-    // would otherwise subtract past i64::MIN (panic in checked builds,
-    // wrap to a positive scale in release).
-    let scale = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    // would otherwise subtract past i128's floor (panic in checked
+    // builds, wrap to a positive scale in release).
+    let scale = exponent.checked_sub(i128::try_from(fraction.len()).ok()?)?;
     if scale < 0 {
         // The value is an integer only when the digits end in enough
         // zeros to cancel the negative power of ten.
@@ -394,11 +417,11 @@ fn exact_integer_token(raw: &str) -> Option<i128> {
         // conversion itself must not fail on 32-bit), and leading zeros
         // never contribute magnitude (`0.000…001e43` is 100, not a
         // saturation).
-        let significant = i64::try_from(digits.trim_start_matches('0').len()).ok()?;
+        let significant = i128::try_from(digits.trim_start_matches('0').len()).ok()?;
         if significant.saturating_add(scale) > 40 {
             return Some(if negative { i128::MIN } else { i128::MAX });
         }
-        digits.extend(std::iter::repeat_n('0', scale as usize));
+        digits.extend(std::iter::repeat_n('0', usize::try_from(scale).ok()?));
     }
     match digits.parse::<i128>() {
         Ok(magnitude) => Some(if negative { -magnitude } else { magnitude }),
@@ -510,6 +533,33 @@ mod tests {
         // subtraction past i64::MIN) or wrapping into an acceptance.
         let underflow = r#"{"accent":"indigo","radius_px":1.5e-9223372036854775808,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
         assert!(serde_json::from_str::<ThemeExport>(underflow).is_err());
+
+        // Exponent magnitudes beyond i64 are judged by the significand,
+        // not by the parse: a zero is a zero, an integer that large
+        // saturates into the clamp, and a nonzero fraction stays
+        // rejected. Both numeric fields behave the same.
+        let zero_exponent = r#"{"accent":"indigo","radius_px":0e9223372036854775808,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport = serde_json::from_str(zero_exponent).expect("0e<huge> is 0");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.radius_px, 0);
+
+        let saturating = r#"{"accent":"indigo","radius_px":1e9223372036854775808,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport =
+            serde_json::from_str(saturating).expect("a huge positive exponent saturates");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.radius_px, 24);
+
+        let saturating_font = r#"{"accent":"indigo","radius_px":8,"font_scale_pct":1e9223372036854775808,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport =
+            serde_json::from_str(saturating_font).expect("font scale saturates too");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.font_scale_pct, 125);
+
+        let huge_negative = r#"{"accent":"indigo","radius_px":1e-9223372036854775808,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        assert!(
+            serde_json::from_str::<ThemeExport>(huge_negative).is_err(),
+            "a nonzero significand with a hugely negative exponent is a fraction"
+        );
         let huge_exponent = r#"{"accent":"indigo","radius_px":1e4294967296,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
         let snapshot: ThemeExport =
             serde_json::from_str(huge_exponent).expect("a huge exponent saturates");

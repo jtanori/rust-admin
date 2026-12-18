@@ -752,33 +752,45 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
             }
         }
-        // An unpin prunes a retired key from the mounted order; that
-        // cleanup is not an arrow move. Reorder intent lives in the
-        // relative sequence of the surviving columns (or in a column set
-        // that grew), never in a pure removal.
-        let survivors_changed = {
-            let mounted: Vec<&String> = layout
-                .order
-                .iter()
-                .filter(|key| previous.order.contains(key))
-                .collect();
-            let before: Vec<&String> = previous
-                .order
-                .iter()
-                .filter(|key| layout.order.contains(key))
-                .collect();
-            mounted != before
-        };
-        let order_set_grew = layout.order.iter().any(|key| !previous.order.contains(key));
+        // Reorder intent lives in the relative sequence of the surviving
+        // columns (or in a column set that grew) — never in a pure
+        // removal: an unpin prunes a retired key from the mounted order,
+        // and that cleanup is not an arrow move. Computed only when the
+        // order actually changed, with membership sets, so a width-only
+        // edit never pays for the diff.
+        let mut explicit_order_edit = false;
         if layout.order != previous.order {
+            let mounted_set: HashSet<&String> = layout.order.iter().collect();
+            let previous_set: HashSet<&String> = previous.order.iter().collect();
+            let survivors_changed = {
+                let mounted: Vec<&String> = layout
+                    .order
+                    .iter()
+                    .filter(|key| previous_set.contains(key))
+                    .collect();
+                let before: Vec<&String> = previous
+                    .order
+                    .iter()
+                    .filter(|key| mounted_set.contains(key))
+                    .collect();
+                mounted != before
+            };
+            let order_set_grew = layout.order.iter().any(|key| !previous_set.contains(key));
             if newly_pinned.is_empty() && (survivors_changed || order_set_grew) {
                 // An explicit reorder (column arrows): this tab edited the
                 // sequence itself and owns it.
                 merged_layout.order = layout.order.clone();
+                explicit_order_edit = true;
             } else if newly_pinned.is_empty() {
-                // Stale-key cleanup only: keep the fresh sequence and
-                // drop just the keys the mounted layout retired.
-                merged_layout.order.retain(|key| layout.order.contains(key));
+                // Stale-key cleanup only: drop the keys no longer declared
+                // as columns. A valid key merely absent from the mounted
+                // order (another tab's newer or reordered columns) stays,
+                // in the fresh sequence.
+                let declared: HashSet<&str> =
+                    T::columns().iter().map(|column| column.key).collect();
+                merged_layout
+                    .order
+                    .retain(|key| declared.contains(key.as_str()));
             } else {
                 // A pin only places its own key: every other column keeps
                 // the fresh order, so a rejected pin cannot replay this
@@ -829,9 +841,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             .filter(|pin| !layout.pinned.contains(pin))
             .cloned()
             .collect();
-        let explicit_order_edit = layout.order != previous.order
-            && newly_pinned.is_empty()
-            && (survivors_changed || order_set_grew);
         if let Some(mut slot) = previous_layout.try_write_value() {
             *slot = layout;
         }

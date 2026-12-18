@@ -117,6 +117,13 @@ palette):
 | **Database connections** | Lists profiles with status badges, runs `Test` (`POST …/test`) and `Activate` (`POST …/activate` with prior-backend rollback), and registers a new profile (`POST /api/_admin/connections`) with driver, URI, database name and pool size. |
 | **Workspace preferences** | The theme configurator — color mode (light / dark / system), accent, surface preset (shadcn/ui default, optional Material), corner radius, font scale, theme JSON import/export — plus grid density, locale, mutation mode, realtime SSE and sound effects. Each change persists to `localStorage` (`rust-admin:preferences:v1`) and applies live through the `--ra-*` tokens. |
 
+> **Version note.** A build older than the theme configurator rewrites
+> `rust-admin:preferences:v1` without the `theme_mode`, `theme_preset`,
+> `theme_radius_px` and `theme_font_scale_pct` fields — serde drops what
+> its struct does not declare. Do not run pre- and post-configurator
+> builds against the same workspace concurrently; after a rollback,
+> re-save the theme once to restore the fields.
+
 The panel is styled entirely with semantic Tailwind tokens mapped to CSS
 custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,
 `accent`, `positive`, `warning`, `danger`, `danger-fg`, `danger-text`,

@@ -104,7 +104,17 @@ pub fn toggle_dark_mode() -> bool {
     preferences.dark_mode = enabled;
     preferences.theme_mode = if enabled { "dark" } else { "light" }.to_string();
     crate::preferences::mark_pending(&base, &preferences);
-    let theme = preferences.theme();
+    // A session-only accent override rides along on the DOM: toggling the
+    // mode must not repaint the stored accent over it. The save payload
+    // keeps the fresh stored accent — the override is display-only and
+    // never persisted from here (another tab's newer preset stays
+    // authoritative).
+    let mut theme = preferences.theme();
+    if let Some(id) = crate::preferences::accent_override() {
+        if let Some(accent) = Accent::from_id(&id) {
+            theme.accent = accent;
+        }
+    }
     apply_theme(&theme, enabled);
     crate::preferences::note_applied(preferences.theme_mode().id(), &theme);
     let _ = crate::preferences::persist_preferences(&preferences);
@@ -173,6 +183,7 @@ pub fn apply_accent(accent: Accent) -> bool {
         });
         theme.accent = accent;
         crate::preferences::note_applied(&mode, &theme);
+        crate::preferences::note_accent_override(accent.id());
     }
     applied
 }
@@ -189,6 +200,9 @@ pub fn apply_preferences(preferences: &WorkspacePreferences) {
     let theme = preferences.theme();
     apply_theme(&theme, dark);
     crate::preferences::note_applied(preferences.theme_mode().id(), &theme);
+    // An explicit apply replaces any session-only accent override: the
+    // saved accent is authoritative from here.
+    crate::preferences::clear_accent_override();
     ensure_system_theme_watch();
 }
 

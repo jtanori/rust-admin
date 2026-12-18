@@ -804,6 +804,12 @@ fn preferences_section(
     }
 
     let i18n = crate::i18n::use_i18n();
+    // The optional provider — not the rendering fallback — decides whether
+    // a host explicitly disabled persistence. Mounted standalone (no
+    // provider) `use_i18n` returns an unpersisted fallback for rendering
+    // only; treating it as a preview policy would stop the standalone
+    // select from saving at all.
+    let provided = crate::i18n::try_use_i18n();
     let available_locales = i18n.available();
 
     view! {
@@ -869,7 +875,7 @@ fn preferences_section(
                                     view! {
                                         <button
                                             type="button"
-                                            aria-pressed=is_current
+                                            aria-pressed=move || is_current().to_string()
                                             class=move || format!(
                                                 "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
                                                 if is_current() {
@@ -903,7 +909,7 @@ fn preferences_section(
                                     view! {
                                         <button
                                             type="button"
-                                            aria-pressed=is_current
+                                            aria-pressed=move || is_current().to_string()
                                             class=move || format!(
                                                 "cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors {}",
                                                 if is_current() {
@@ -1032,7 +1038,7 @@ fn preferences_section(
                                 // pending marker or storage write, so an
                                 // unrelated later save cannot persist it —
                                 // or clear a pending edit while adopting it.
-                                if !i18n.persists() {
+                                if provided.is_some_and(|controller| !controller.persists()) {
                                     let base = crate::preferences::commit_base();
                                     let mut next = base.clone();
                                     // Apply to the live controller (translations
@@ -1094,9 +1100,12 @@ fn preferences_section(
                         type="button"
                         class=format!("{BTN} {BTN_OUTLINE}")
                         on:click=move |_| {
+                            // A read-only snapshot: exporting must not
+                            // retire a pending resize (or any other
+                            // deferred edit) just by looking.
                             theme_json.set(export_theme_json(
                                 &crate::preferences::with_applied_theme(
-                                    crate::preferences::commit_base(),
+                                    crate::preferences::observe_base(),
                                 ),
                             ));
                             json_error.set(None);
@@ -1110,8 +1119,10 @@ fn preferences_section(
                         on:click=move |_| {
                             // Base on the freshest record so a theme-only
                             // import cannot discard non-theme fields other
-                            // tabs saved while Settings was open.
-                            let base = crate::preferences::commit_base();
+                            // tabs saved while Settings was open — and
+                            // without reconciling: an invalid payload must
+                            // not retire a pending edit either.
+                            let base = crate::preferences::observe_base();
                             match import_theme_json(&base, &theme_json.get_untracked()) {
                                 Ok(next) => {
                                     json_error.set(None);

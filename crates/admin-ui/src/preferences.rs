@@ -115,6 +115,11 @@ struct SessionState {
     /// without painting it, and the `prefers-color-scheme` watcher must
     /// keep following the theme the page is showing.
     applied: Option<(String, Theme)>,
+    /// An explicit session-only accent override (`apply_accent`): painted
+    /// on the DOM but never copied into a save payload, so a mode toggle
+    /// keeps showing it while the stored accent stays authoritative for
+    /// persistence. An explicit `apply_preferences` replaces it.
+    accent_override: Option<String>,
 }
 
 fn session() -> &'static RwLock<SessionState> {
@@ -134,6 +139,7 @@ fn session() -> &'static RwLock<SessionState> {
             last_persisted: stored,
             pending: HashSet::new(),
             applied: None,
+            accent_override: None,
         })
     })
 }
@@ -149,6 +155,27 @@ fn with_session<T>(f: impl FnOnce(&mut SessionState) -> T) -> T {
 /// merely adopts a stored theme cannot re-point it.
 pub(crate) fn note_applied(mode: &str, theme: &Theme) {
     with_session(|state| state.applied = Some((mode.to_string(), *theme)));
+}
+
+/// Records a session-only accent override (`apply_accent`): display-only,
+/// never part of a save payload.
+pub(crate) fn note_accent_override(id: &str) {
+    with_session(|state| state.accent_override = Some(id.to_string()));
+}
+
+/// The session-only accent override, if the page has one.
+pub(crate) fn accent_override() -> Option<String> {
+    session()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .accent_override
+        .clone()
+}
+
+/// An explicit `apply_preferences` replaces the session override
+/// wholesale — the saved accent is what the page shows from then on.
+pub(crate) fn clear_accent_override() {
+    with_session(|state| state.accent_override = None);
 }
 
 /// The theme record the DOM currently shows, if the page has applied one.
@@ -703,6 +730,40 @@ pub fn commit_base() -> WorkspacePreferences {
     merged
 }
 
+/// The freshest record WITHOUT reconciling the session: no deferred edit
+/// is retired, no baseline is rebased, no working copy is advanced.
+/// Read-only consumers — the theme export, an import that may still fail
+/// validation — must not consume a pending resize just because they
+/// looked at the record; only a real save reconciles.
+pub fn observe_base() -> WorkspacePreferences {
+    let state = session()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    observe_from(read_stored(), &state)
+}
+
+/// [`observe_base`] against an explicit storage read, kept separate so
+/// the pure merge (and the no-mutation contract) is testable without a
+/// browser. Takes the session by shared reference: nothing here can
+/// retire a marker or advance a baseline by construction.
+fn observe_from(stored: StoredState, state: &SessionState) -> WorkspacePreferences {
+    match stored {
+        StoredState::Unavailable => state.current.clone(),
+        StoredState::Absent => merge_unsaved(
+            &state.current,
+            &state.last_persisted,
+            WorkspacePreferences::default(),
+            &state.pending,
+        ),
+        StoredState::Record(record) => merge_unsaved(
+            &state.current,
+            &state.last_persisted,
+            record,
+            &state.pending,
+        ),
+    }
+}
+
 /// A fresh baseline for [`commit_base`]: storage's record, except for
 /// fields with locally unsaved changes (they keep their previous baseline
 /// so the merge still recognises them as unsaved).
@@ -937,6 +998,57 @@ mod tests {
     use super::*;
     use admin_core::config::GridDensity;
     use admin_core::theme::ThemeMode;
+
+    #[test]
+    fn observe_from_never_reconciles_the_session() {
+        // Export and a possibly-invalid import read through observe_base:
+        // the stored record must be visible, while every deferred edit
+        // and both baselines stay exactly as they were — only a real
+        // save may retire a marker.
+        let baseline = WorkspacePreferences {
+            locale: "en-US".to_string(),
+            theme_preset: "material".to_string(),
+            ..WorkspacePreferences::default()
+        };
+        let state = SessionState {
+            current: baseline.clone(),
+            last_persisted: baseline.clone(),
+            pending: HashSet::from([PendingField::ColumnWidth(
+                "customers".to_string(),
+                "email".to_string(),
+            )]),
+            record_seen: true,
+            applied: None,
+            accent_override: None,
+        };
+        let before = (
+            state.current.clone(),
+            state.last_persisted.clone(),
+            state.pending.clone(),
+        );
+        let stored = WorkspacePreferences {
+            locale: "de-DE".to_string(),
+            ..WorkspacePreferences::default()
+        };
+
+        let observed = observe_from(StoredState::Record(stored), &state);
+
+        // Fresh from storage…
+        assert_eq!(observed.locale, "de-DE");
+        // …session untouched: nothing retired, nothing rebased.
+        assert_eq!(
+            (
+                state.current.clone(),
+                state.last_persisted.clone(),
+                state.pending.clone()
+            ),
+            before
+        );
+        assert!(state.pending.contains(&PendingField::ColumnWidth(
+            "customers".to_string(),
+            "email".to_string(),
+        )));
+    }
 
     #[test]
     fn the_storage_key_is_versioned() {
