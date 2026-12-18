@@ -690,6 +690,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             density_hydrated = true;
             return;
         }
+        // Probe first: storage already holding this density means the
+        // click was a no-op — no write, so no reconciling read.
+        if admin_ui::preferences::observe_base().density == now {
+            return;
+        }
         let base = admin_ui::preferences::commit_base();
         let mut next = base.clone();
         next.density = now;
@@ -716,19 +721,29 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         if changed.is_empty() {
             return;
         }
-        let base = admin_ui::preferences::commit_base();
-        let mut next = base.clone();
-        let mut list = next.hidden_columns_for(T::RESOURCE_NAME);
-        for field in changed {
-            if mounted.contains(&field) {
-                if !list.contains(&field) {
-                    list.push(field);
+        let apply_changed = |base: &admin_core::config::WorkspacePreferences| {
+            let mut next = base.clone();
+            let mut list = next.hidden_columns_for(T::RESOURCE_NAME);
+            for field in &changed {
+                if mounted.contains(field) {
+                    if !list.contains(field) {
+                        list.push(field.clone());
+                    }
+                } else {
+                    list.retain(|existing| existing != field);
                 }
-            } else {
-                list.retain(|existing| existing != &field);
             }
+            next.set_hidden_columns(T::RESOURCE_NAME, list);
+            next
+        };
+        // Probe first: if the store already holds this membership the
+        // change was a no-op — no write, so no reconciling read.
+        let observed = admin_ui::preferences::observe_base();
+        if apply_changed(&observed) == observed {
+            return;
         }
-        next.set_hidden_columns(T::RESOURCE_NAME, list);
+        let base = admin_ui::preferences::commit_base();
+        let next = apply_changed(&base);
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
             if !persist_preferences(&next) {
@@ -745,121 +760,141 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         if layout == previous {
             return;
         }
-        let base = admin_ui::preferences::commit_base();
-        let mut next = base.clone();
-        // Patch what this tab changed onto the freshest record: the signal
-        // holds a mounted snapshot for columns this tab never touched, and
-        // writing those back would clobber widths other tabs saved.
-        let mut merged_layout = next.column_layout_for(T::RESOURCE_NAME);
-        let newly_pinned: Vec<String> = layout
-            .pinned
-            .iter()
-            .filter(|pin| !previous.pinned.contains(pin))
-            .cloned()
-            .collect();
-        if layout.widths != previous.widths {
-            for (column, width) in &layout.widths {
-                // A pin-derived width is a fallback, never a resize: the
-                // pin block below supplies it only where the fresh layout
-                // has none, so a concurrent width from another tab wins.
-                if previous.widths.get(column) != Some(width) && !newly_pinned.contains(column) {
-                    merged_layout.widths.insert(column.clone(), *width);
-                }
-            }
-        }
-        // Reorder intent lives in the relative sequence of the surviving
-        // columns (or in a column set that grew) — never in a pure
-        // removal: an unpin prunes a retired key from the mounted order,
-        // and that cleanup is not an arrow move. Computed only when the
-        // order actually changed, with membership sets, so a width-only
-        // edit never pays for the diff.
-        let mut explicit_order_edit = false;
-        if layout.order != previous.order {
-            let mounted_set: HashSet<&String> = layout.order.iter().collect();
-            let previous_set: HashSet<&String> = previous.order.iter().collect();
-            let survivors_changed = {
-                let mounted: Vec<&String> = layout
-                    .order
-                    .iter()
-                    .filter(|key| previous_set.contains(key))
-                    .collect();
-                let before: Vec<&String> = previous
-                    .order
-                    .iter()
-                    .filter(|key| mounted_set.contains(key))
-                    .collect();
-                mounted != before
-            };
-            let order_set_grew = layout.order.iter().any(|key| !previous_set.contains(key));
-            if newly_pinned.is_empty() && (survivors_changed || order_set_grew) {
-                // An explicit reorder (column arrows): this tab edited the
-                // sequence itself and owns it.
-                merged_layout.order = layout.order.clone();
-                explicit_order_edit = true;
-            } else if newly_pinned.is_empty() {
-                // Stale-key cleanup only: drop the keys no longer declared
-                // as columns. A valid key merely absent from the mounted
-                // order (another tab's newer or reordered columns) stays,
-                // in the fresh sequence.
-                let declared: HashSet<&str> =
-                    T::columns().iter().map(|column| column.key).collect();
-                merged_layout
-                    .order
-                    .retain(|key| declared.contains(key.as_str()));
-            } else {
-                // A pin only places its own key: every other column keeps
-                // the fresh order, so a rejected pin cannot replay this
-                // tab's stale sequence over another tab's reorder.
-                for pin in &newly_pinned {
-                    if let Some(at) = layout.order.iter().position(|key| key == pin) {
-                        merged_layout.order.retain(|key| key != pin);
-                        let at = at.min(merged_layout.order.len());
-                        merged_layout.order.insert(at, pin.clone());
+        // Build the candidate a write would produce from `base`: this
+        // tab's deltas since `previous` patched onto the layout `base`
+        // actually holds.
+        let build = |base: &admin_core::config::WorkspacePreferences| {
+            let mut next = base.clone();
+            // Patch what this tab changed onto the freshest record: the signal
+            // holds a mounted snapshot for columns this tab never touched, and
+            // writing those back would clobber widths other tabs saved.
+            let mut merged_layout = next.column_layout_for(T::RESOURCE_NAME);
+            let newly_pinned: Vec<String> = layout
+                .pinned
+                .iter()
+                .filter(|pin| !previous.pinned.contains(pin))
+                .cloned()
+                .collect();
+            if layout.widths != previous.widths {
+                for (column, width) in &layout.widths {
+                    // A pin-derived width is a fallback, never a resize: the
+                    // pin block below supplies it only where the fresh layout
+                    // has none, so a concurrent width from another tab wins.
+                    if previous.widths.get(column) != Some(width) && !newly_pinned.contains(column)
+                    {
+                        merged_layout.widths.insert(column.clone(), *width);
                     }
                 }
             }
-        }
-        if layout.pinned != previous.pinned {
-            // Per-pin membership: only the pins this tab changed are
-            // applied to the fresh list, so another tab's pin survives a
-            // write this tab makes for a different column.
-            for pin in &newly_pinned {
-                if !merged_layout.pinned.contains(pin) {
-                    merged_layout.pinned.push(pin.clone());
+            // Reorder intent lives in the relative sequence of the surviving
+            // columns (or in a column set that grew) — never in a pure
+            // removal: an unpin prunes a retired key from the mounted order,
+            // and that cleanup is not an arrow move. Computed only when the
+            // order actually changed, with membership sets, so a width-only
+            // edit never pays for the diff.
+            let mut explicit_order_edit = false;
+            if layout.order != previous.order {
+                let mounted_set: HashSet<&String> = layout.order.iter().collect();
+                let previous_set: HashSet<&String> = previous.order.iter().collect();
+                let survivors_changed = {
+                    let mounted: Vec<&String> = layout
+                        .order
+                        .iter()
+                        .filter(|key| previous_set.contains(key))
+                        .collect();
+                    let before: Vec<&String> = previous
+                        .order
+                        .iter()
+                        .filter(|key| mounted_set.contains(key))
+                        .collect();
+                    mounted != before
+                };
+                let order_set_grew = layout.order.iter().any(|key| !previous_set.contains(key));
+                if newly_pinned.is_empty() && (survivors_changed || order_set_grew) {
+                    // An explicit reorder (column arrows): this tab edited the
+                    // sequence itself and owns it.
+                    merged_layout.order = layout.order.clone();
+                    explicit_order_edit = true;
+                } else if newly_pinned.is_empty() {
+                    // Stale-key cleanup only: drop the keys no longer declared
+                    // as columns. A valid key merely absent from the mounted
+                    // order (another tab's newer or reordered columns) stays,
+                    // in the fresh sequence.
+                    let declared: HashSet<&str> =
+                        T::columns().iter().map(|column| column.key).collect();
+                    merged_layout
+                        .order
+                        .retain(|key| declared.contains(key.as_str()));
+                } else {
+                    // A pin only places its own key: every other column keeps
+                    // the fresh order, so a rejected pin cannot replay this
+                    // tab's stale sequence over another tab's reorder.
+                    for pin in &newly_pinned {
+                        if let Some(at) = layout.order.iter().position(|key| key == pin) {
+                            merged_layout.order.retain(|key| key != pin);
+                            let at = at.min(merged_layout.order.len());
+                            merged_layout.order.insert(at, pin.clone());
+                        }
+                    }
                 }
             }
-            for pin in previous
+            if layout.pinned != previous.pinned {
+                // Per-pin membership: only the pins this tab changed are
+                // applied to the fresh list, so another tab's pin survives a
+                // write this tab makes for a different column.
+                for pin in &newly_pinned {
+                    if !merged_layout.pinned.contains(pin) {
+                        merged_layout.pinned.push(pin.clone());
+                    }
+                }
+                for pin in previous
+                    .pinned
+                    .iter()
+                    .filter(|pin| !layout.pinned.contains(pin))
+                {
+                    merged_layout.pinned.retain(|existing| existing != pin);
+                }
+                // A newly pinned column must carry an explicit width into the
+                // saved layout too: a fresh layout that lost it (a Reset in
+                // another tab) would reload onto the fallback while the mounted
+                // grid keeps showing the width the user sees.
+                for pin in &newly_pinned {
+                    if !merged_layout.widths.contains_key(pin) {
+                        let width = layout
+                            .widths
+                            .get(pin)
+                            .copied()
+                            .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
+                        merged_layout.widths.insert(pin.clone(), width);
+                    }
+                }
+            }
+            let removed_pins: Vec<String> = previous
                 .pinned
                 .iter()
                 .filter(|pin| !layout.pinned.contains(pin))
-            {
-                merged_layout.pinned.retain(|existing| existing != pin);
+                .cloned()
+                .collect();
+
+            next.set_column_layout(T::RESOURCE_NAME, merged_layout);
+            (next, newly_pinned, removed_pins, explicit_order_edit)
+        };
+        // Probe with a non-reconciling read: only an action whose result
+        // the store does not already hold is intent to write — a no-op
+        // click must not reconcile (and retire) anything.
+        let observed = admin_ui::preferences::observe_base();
+        let (probe, ..) = build(&observed);
+        if probe == observed {
+            if let Some(mut slot) = previous_layout.try_write_value() {
+                *slot = layout;
             }
-            // A newly pinned column must carry an explicit width into the
-            // saved layout too: a fresh layout that lost it (a Reset in
-            // another tab) would reload onto the fallback while the mounted
-            // grid keeps showing the width the user sees.
-            for pin in &newly_pinned {
-                if !merged_layout.widths.contains_key(pin) {
-                    let width = layout
-                        .widths
-                        .get(pin)
-                        .copied()
-                        .unwrap_or(PINNED_DEFAULT_WIDTH_PX);
-                    merged_layout.widths.insert(pin.clone(), width);
-                }
-            }
+            return;
         }
-        let removed_pins: Vec<String> = previous
-            .pinned
-            .iter()
-            .filter(|pin| !layout.pinned.contains(pin))
-            .cloned()
-            .collect();
+        let base = admin_ui::preferences::commit_base();
+        let (next, newly_pinned, removed_pins, explicit_order_edit) = build(&base);
         if let Some(mut slot) = previous_layout.try_write_value() {
             *slot = layout;
         }
-        next.set_column_layout(T::RESOURCE_NAME, merged_layout);
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
             // A pin's fallback width (the fresh layout had none) is written
@@ -896,6 +931,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         // an explicit choice and must never claim ownership of the view.
         if !view_initialised {
             view_initialised = true;
+            return;
+        }
+        // Probe first: re-selecting the stored view is a no-op — no
+        // write, so no reconciling read.
+        let observed = admin_ui::preferences::observe_base();
+        let mut probe = observed.clone();
+        probe.set_view(T::RESOURCE_NAME, storage_key);
+        if probe == observed {
             return;
         }
         let base = admin_ui::preferences::commit_base();

@@ -749,12 +749,23 @@ pub fn observe_base() -> WorkspacePreferences {
 fn observe_from(stored: StoredState, state: &SessionState) -> WorkspacePreferences {
     match stored {
         StoredState::Unavailable => state.current.clone(),
-        StoredState::Absent => merge_unsaved(
-            &state.current,
-            &state.last_persisted,
-            WorkspacePreferences::default(),
-            &state.pending,
-        ),
+        StoredState::Absent if state.record_seen => {
+            // The record this session observed was removed by someone
+            // else: show what a save would reset to — plain defaults —
+            // without overlaying rejected edits the next real save will
+            // cancel. (Markers are left alone: only a save cancels them.)
+            WorkspacePreferences::default()
+        }
+        StoredState::Absent => {
+            // The key never existed: first-run edits still merge over
+            // defaults so the read shows what a save would write.
+            merge_unsaved(
+                &state.current,
+                &state.last_persisted,
+                WorkspacePreferences::default(),
+                &state.pending,
+            )
+        }
         StoredState::Record(record) => merge_unsaved(
             &state.current,
             &state.last_persisted,
@@ -1048,6 +1059,54 @@ mod tests {
             "customers".to_string(),
             "email".to_string(),
         )));
+    }
+
+    #[test]
+    fn observe_from_shows_defaults_after_an_observed_removal() {
+        // Another tab removed the record this session saw: the read-only
+        // path must show plain defaults — not overlay a rejected edit —
+        // while leaving the marker for the next real save to cancel.
+        let edited = WorkspacePreferences {
+            theme_radius_px: 14,
+            ..WorkspacePreferences::default()
+        };
+        let marker = HashSet::from([PendingField::ColumnWidth(
+            "customers".to_string(),
+            "email".to_string(),
+        )]);
+        let state = SessionState {
+            current: edited.clone(),
+            last_persisted: edited.clone(),
+            pending: marker.clone(),
+            record_seen: true,
+            applied: None,
+            accent_override: None,
+        };
+
+        let observed = observe_from(StoredState::Absent, &state);
+
+        assert_eq!(observed, WorkspacePreferences::default());
+        assert!(state.pending.contains(&PendingField::ColumnWidth(
+            "customers".to_string(),
+            "email".to_string(),
+        )));
+
+        // A key that never existed still merges first-run edits: the
+        // radius differs from its (never-accepted) baseline, so the
+        // session's value rides over the defaults.
+        let first_run = SessionState {
+            current: edited,
+            last_persisted: WorkspacePreferences::default(),
+            pending: marker
+                .into_iter()
+                .chain([PendingField::ThemeRadius])
+                .collect(),
+            record_seen: false,
+            applied: None,
+            accent_override: None,
+        };
+        let observed = observe_from(StoredState::Absent, &first_run);
+        assert_eq!(observed.theme_radius_px, 14);
     }
 
     #[test]
