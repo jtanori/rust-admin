@@ -120,10 +120,11 @@ Every PR must stay bound to the acceptance criteria of its linked issue (see
 * After **2 review/fix rounds**, pause and do a maintainer scope review instead
   of continuing round-by-round hardening. Only fix in-scope defects or PR
   regressions after that point.
-* Do not touch shared infrastructure (preferences/i18n/grid replay machinery,
+* Avoid touching shared infrastructure (preferences/i18n/grid replay machinery,
   storage migrations, cross-tab preference merge/rebase logic, etc.) unless the
-  linked issue explicitly requires it. If it is required, keep the change
-  isolated and tested.
+  linked issue explicitly requires it or the change is necessary for in-scope
+  work or a PR regression (including required translation-catalog updates).
+  When such a change is necessary, keep it minimal, isolated, and tested.
 * Before each push, compare the changed files against the declared scope. If
   unrelated areas appeared, split them into a separate issue/PR.
 * Keep one issue per PR; no opportunistic refactors or speculative hardening.
