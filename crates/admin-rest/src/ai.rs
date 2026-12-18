@@ -1,15 +1,14 @@
 //! WASM HTTP AI provider built on `gloo-net`.
-//!
-//! This adapter calls the server's `/api/_admin/ai/*` endpoints, keeping
-//! provider API keys strictly server-side. It mirrors the `RestDataProvider`
-//! pattern with credential support and request/response serialization.
-
 use admin_core::{
-    AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult, AiProvider,
-    AiProviderInfo,
+    AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult,
+    AiProvider, AiProviderInfo,
 };
 #[cfg(target_arch = "wasm32")]
 use async_trait::async_trait;
+#[cfg(target_arch = "wasm32")]
+use futures::channel::oneshot;
+#[cfg(target_arch = "wasm32")]
+use futures::FutureExt;
 #[cfg(target_arch = "wasm32")]
 use gloo_net::http::{Request, RequestBuilder};
 #[cfg(target_arch = "wasm32")]
@@ -93,10 +92,12 @@ impl RestAiProvider {
             .json(body)
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")))?;
 
-        let response = request
-            .send()
-            .await
-            .map_err(|error| AiError::Provider(format!("network error: {error}")))?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = request.send().await;
+            let _ = tx.send(result);
+        });
+        let response = rx.await.map_err(|_| AiError::Provider("channel closed".to_string()))?;
 
         if response.status() == 401 {
             return Err(AiError::Unauthorized);
@@ -109,9 +110,6 @@ impl RestAiProvider {
         }
         if response.status() == 502 {
             return Err(AiError::Upstream("bad gateway".to_string()));
-        }
-        if response.status() == 429 {
-            return Err(AiError::RateLimited);
         }
         if !response.ok() {
             let status = response.status();
@@ -207,10 +205,7 @@ mod native_stub {
             }
         }
 
-        async fn complete(
-            &self,
-            _params: AiCompletionParams,
-        ) -> Result<AiCompletionResult, AiError> {
+        async fn complete(&self, _params: AiCompletionParams) -> Result<AiCompletionResult, AiError> {
             Ok(AiCompletionResult {
                 text: "native-stub-completion".to_string(),
                 metadata: None,
@@ -228,6 +223,3 @@ mod native_stub {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_stub::NativeRestAiProvider as RestAiProvider;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub type SharedRestAiProvider = Arc<dyn AiProvider + Send + Sync>;

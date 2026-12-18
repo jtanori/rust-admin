@@ -108,7 +108,7 @@ quote = "1.0"
 proc-macro2 = "1.0"
 
 # --- Backend --------------------------------------------------------------
-axum = "0.7"
+axum = { version = "0.7", features = ["macros"] }
 tokio = { version = "1.40", features = ["full"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }

@@ -42,6 +42,7 @@ pub struct ImproveRequest {
 }
 
 /// POST /api/_admin/ai/complete — text completion proxy.
+#[axum::debug_handler]
 pub async fn complete(
     State(state): State<AiState>,
     headers: HeaderMap,
@@ -76,6 +77,7 @@ pub async fn complete(
 }
 
 /// POST /api/_admin/ai/improve — text improvement proxy.
+#[axum::debug_handler]
 pub async fn improve(
     State(state): State<AiState>,
     headers: HeaderMap,
