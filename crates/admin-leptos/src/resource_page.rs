@@ -847,7 +847,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
             if next.view_for(T::RESOURCE_NAME) != base.view_for(T::RESOURCE_NAME) {
-                admin_ui::preferences::mark_view_edit();
+                admin_ui::preferences::mark_view_edit(T::RESOURCE_NAME);
             }
             if !persist_preferences(&next) {
                 // Storage can be unavailable (private mode); the UI keeps

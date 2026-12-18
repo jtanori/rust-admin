@@ -301,15 +301,6 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
             )));
             return;
         }
-        // The displayed selection follows the *controller* under a
-        // preview-only locale: an unrelated save must not flip the
-        // dropdown back to the stored locale while the page still shows
-        // (and speaks) the preview one.
-        if preview_only_locale {
-            if let Some(controller) = i18n {
-                next.locale = controller.current_untracked().id().to_string();
-            }
-        }
         let mut to_save = next.clone();
         let preserve_stored_locale = if preview_only_locale {
             true
@@ -323,6 +314,14 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
         };
         if preserve_stored_locale {
             to_save.locale = load_preferences().locale;
+        }
+        // The displayed selection follows the *controller* — whichever
+        // kind — so an unrelated save never flips the dropdown to a
+        // locale the page is not actually showing, while the storage
+        // payload above keeps the fresh base (another tab's saved locale
+        // stays preserved).
+        if let Some(controller) = i18n {
+            next.locale = controller.current_untracked().id().to_string();
         }
         apply_preferences(&next);
         preferences.set(next);

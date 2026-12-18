@@ -335,22 +335,31 @@ where
 {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::Number(number) => {
-            if let Some(integer) = number.as_i128() {
-                Ok(integer)
-            } else if let Some(float) = number.as_f64() {
-                if float.fract() == 0.0 {
-                    Ok(if float > 0.0 { i128::MAX } else { i128::MIN })
-                } else {
-                    Err(D::Error::custom("expected an integer"))
-                }
-            } else {
-                Err(D::Error::custom("expected an integer"))
+    let serde_json::Value::Number(number) = value else {
+        return Err(D::Error::custom("expected an integer"));
+    };
+    // The raw token survives (`arbitrary_precision`): honour it instead of
+    // a rounded f64 — `8.0` is 8, `8.0000000000000001` is not an integer
+    // even though it rounds to one, and oversized integers saturate so the
+    // real clamp in `to_theme` applies.
+    let raw = number.as_str();
+    if let Ok(integer) = raw.parse::<i128>() {
+        return Ok(integer);
+    }
+    let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
+    let fraction_is_zero = match mantissa.split_once('.') {
+        Some((_, fraction)) => fraction.chars().all(|c| c == '0'),
+        None => true,
+    };
+    if fraction_is_zero {
+        if let Ok(float) = raw.parse::<f64>() {
+            if float.fract() == 0.0 {
+                // `as` saturates: oversized tokens clamp to the bounds.
+                return Ok(float as i128);
             }
         }
-        _ => Err(D::Error::custom("expected an integer")),
     }
+    Err(D::Error::custom("expected an integer"))
 }
 
 impl ThemeExport {
@@ -419,6 +428,19 @@ mod tests {
         let snapshot: ThemeExport = serde_json::from_str(huge).expect("huge integer clamps");
         let (theme, _) = snapshot.to_theme().expect("out-of-range clamps");
         assert_eq!(theme.radius_px, 24);
+
+        // Integral decimals import as their value; decimals that only
+        // *round* to an integer are still rejected.
+        let eight = r#"{"accent":"indigo","radius_px":8.0,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport = serde_json::from_str(eight).expect("8.0 is an integer");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.radius_px, 8);
+
+        let rounding = r#"{"accent":"indigo","radius_px":8.0000000000000001,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        assert!(
+            serde_json::from_str::<ThemeExport>(rounding).is_err(),
+            "a nonzero fraction is not an integer even when f64 rounds it"
+        );
 
         // Non-integers stay rejected.
         let bad = r#"{"accent":"indigo","radius_px":1.5,"font_scale_pct":100,"preset":"shadcn","mode":"dark"}"#;
