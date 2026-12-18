@@ -97,9 +97,12 @@ impl RestAiProvider {
             let result = request.send().await;
             let _ = tx.send(result);
         });
-        let response = rx.await
-            .map_err(|_| AiError::Provider("channel closed".to_string()))
-            .and_then(|r| r.map_err(|e| AiError::Provider(format!("network error: {e}"))))?;
+        let recv_result = rx.await;
+        let response = match recv_result {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => return Err(AiError::Provider(format!("network error: {e}"))),
+            Err(_) => return Err(AiError::Provider("channel closed".to_string())),
+        };
 
         if response.status() == 401 {
             return Err(AiError::Unauthorized);
