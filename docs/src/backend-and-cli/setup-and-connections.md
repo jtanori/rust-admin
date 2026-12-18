@@ -120,9 +120,11 @@ palette):
 > **Version note.** A build older than the theme configurator rewrites
 > `rust-admin:preferences:v1` without the `theme_mode`, `theme_preset`,
 > `theme_radius_px` and `theme_font_scale_pct` fields — serde drops what
-> its struct does not declare. Do not run pre- and post-configurator
-> builds against the same workspace concurrently; after a rollback,
-> re-save the theme once to restore the fields.
+> its struct does not declare, and re-saving cannot recover what an old
+> build already dropped. Do not run pre- and post-configurator builds
+> against the same workspace concurrently. **Export the theme (Settings →
+> theme JSON) before a rollback and import it after upgrading** to
+> restore the previous mode, preset, radius and font scale.
 
 The panel is styled entirely with semantic Tailwind tokens mapped to CSS
 custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,

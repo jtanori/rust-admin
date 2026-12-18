@@ -25,13 +25,13 @@ use admin_grid::{
 };
 use admin_query::QueryClient;
 use admin_ui::{
-    clear_form_draft, clear_form_draft_if_matches, commit_base, load_form_draft,
-    load_saved_views_versioned, persist_preferences, persist_saved_views, save_form_draft,
-    trigger_browser_export, AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant,
-    BulkActionToolbar, Button, ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState,
-    ErrorRetryState, FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState,
-    RecycleBinDrawer, SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar,
-    UnauthorizedState, VisualFilterBuilder,
+    clear_form_draft, clear_form_draft_if_matches, load_form_draft, load_saved_views_versioned,
+    persist_preferences, persist_saved_views, save_form_draft, trigger_browser_export,
+    AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant, BulkActionToolbar, Button,
+    ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
+    FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, RecycleBinDrawer,
+    SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
+    VisualFilterBuilder,
 };
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
@@ -536,7 +536,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let expanded = RwSignal::new(HashSet::<RecordId>::new());
     // Grid presentation state. Hidden columns and aggregation choices are real
     // state (not CSS tricks): the grid filters and aggregates from these.
-    let preferences = StoredValue::new(commit_base());
+    // An initialization read, not a save: mounting this page must never
+    // retire a pending edit another tab's transient change would trip.
+    let preferences = StoredValue::new(admin_ui::preferences::observe_base());
     let hidden_columns = RwSignal::new(
         preferences
             .get_value()
@@ -679,10 +681,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     // over their newer values on every layout edit.
     let previous_layout =
         StoredValue::new(preferences.get_value().column_layout_for(T::RESOURCE_NAME));
+    let mut density_hydrated = false;
     Effect::new(move |_| {
+        let now = density.get();
+        // The first run is initialization: no intent, so no reconciling
+        // read (and no write).
+        if !density_hydrated {
+            density_hydrated = true;
+            return;
+        }
         let base = admin_ui::preferences::commit_base();
         let mut next = base.clone();
-        next.density = density.get();
+        next.density = now;
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
             if !persist_preferences(&next) {
@@ -730,6 +740,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     Effect::new(move |_| {
         let layout = column_layout.get();
         let previous = previous_layout.get_value();
+        // Mount (or an echo of the stored value): nothing changed, so
+        // there is no intent — skip the reconciling read entirely.
+        if layout == previous {
+            return;
+        }
         let base = admin_ui::preferences::commit_base();
         let mut next = base.clone();
         // Patch what this tab changed onto the freshest record: the signal

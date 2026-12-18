@@ -29,7 +29,7 @@ use admin_core::{Role, WorkspacePreferences};
 use leptos::prelude::*;
 
 use crate::admin_client::{AddConnectionRequest, AdminClient, SetupStatus};
-use crate::preferences::{commit_base, persist_preferences};
+use crate::preferences::persist_preferences;
 use crate::setup_wizard::{refresh_for, RefreshGeneration};
 use crate::theme::apply_preferences;
 
@@ -141,9 +141,10 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
     // ---- Preferences state -------------------------------------------------
     let i18n = crate::i18n::try_use_i18n();
     // Same session-aware base the controls commit against: a remount after
-    // a rejected write shows the applied theme, not the stale stored one
-    // (which would also disagree with what Export reads).
-    let initial_preferences = commit_base();
+    // a rejected write shows the applied theme, not the stale stored one.
+    // A read, not a save — observe (never reconcile) so merely opening
+    // Settings cannot retire a pending grid edit; it agrees with Export.
+    let initial_preferences = crate::preferences::observe_base();
     apply_preferences(&initial_preferences);
     let preferences = RwSignal::new(initial_preferences);
     // Set by the Locale select when the user *chooses* a language, consumed
@@ -944,7 +945,7 @@ fn preferences_section(
                             max="24"
                             step="1"
                             class="h-1.5 w-44 cursor-pointer accent-[var(--ra-accent)]"
-                            prop:value=move || preferences.get().theme_radius_px.to_string()
+                            prop:value=move || preferences.get().theme().radius_px.to_string()
                             on:input=move |event| {
                                 let value = event_target_value(&event);
                                 let radius = value
@@ -961,7 +962,7 @@ fn preferences_section(
                             }
                         />
                         <span class="font-mono text-[11px] text-subtle">
-                            {move || format!("{}px", preferences.get().theme_radius_px)}
+                            {move || format!("{}px", preferences.get().theme().radius_px)}
                         </span>
                     </label>
 
@@ -973,7 +974,7 @@ fn preferences_section(
                             max="125"
                             step="1"
                             class="h-1.5 w-44 cursor-pointer accent-[var(--ra-accent)]"
-                            prop:value=move || preferences.get().theme_font_scale_pct.to_string()
+                            prop:value=move || preferences.get().theme().font_scale_pct.to_string()
                             on:input=move |event| {
                                 let value = event_target_value(&event);
                                 let scale = value
@@ -990,7 +991,7 @@ fn preferences_section(
                             }
                         />
                         <span class="font-mono text-[11px] text-subtle">
-                            {move || format!("{}%", preferences.get().theme_font_scale_pct)}
+                            {move || format!("{}%", preferences.get().theme().font_scale_pct)}
                         </span>
                     </label>
 
@@ -1039,7 +1040,9 @@ fn preferences_section(
                                 // unrelated later save cannot persist it —
                                 // or clear a pending edit while adopting it.
                                 if provided.is_some_and(|controller| !controller.persists()) {
-                                    let base = crate::preferences::commit_base();
+                                    // Session-only: paint and mirror, never
+                                    // reconcile a pending grid edit.
+                                    let base = crate::preferences::observe_base();
                                     let mut next = base.clone();
                                     // Apply to the live controller (translations
                                     // and `<html lang>`), storing only the id it
@@ -1117,14 +1120,23 @@ fn preferences_section(
                         type="button"
                         class=format!("{BTN} {BTN_PRIMARY}")
                         on:click=move |_| {
-                            // Base on the freshest record so a theme-only
-                            // import cannot discard non-theme fields other
-                            // tabs saved while Settings was open — and
-                            // without reconciling: an invalid payload must
-                            // not retire a pending edit either.
-                            let base = crate::preferences::observe_base();
-                            match import_theme_json(&base, &theme_json.get_untracked()) {
-                                Ok(next) => {
+                            // Validate against a non-reconciling read: an
+                            // invalid payload must not retire anything, and
+                            // the preview snapshot's grid state must never
+                            // become the save's payload. On success, rebase
+                            // only the imported theme fields onto the
+                            // reconciled record — a pending grid edit that
+                            // commit just cancelled stays cancelled.
+                            let preview = crate::preferences::observe_base();
+                            match import_theme_json(&preview, &theme_json.get_untracked()) {
+                                Ok(validated) => {
+                                    let base = crate::preferences::commit_base();
+                                    let mut next = base.clone();
+                                    next.accent_color = validated.accent_color;
+                                    next.theme_mode = validated.theme_mode;
+                                    next.theme_radius_px = validated.theme_radius_px;
+                                    next.theme_font_scale_pct = validated.theme_font_scale_pct;
+                                    next.theme_preset = validated.theme_preset;
                                     json_error.set(None);
                                     crate::preferences::mark_pending(&base, &next);
                                     on_change.run(next);
@@ -1232,10 +1244,15 @@ fn preferences_section(
                         // The reset discards the working layout, so the
                         // column markers made against it go with it.
                         crate::preferences::retire_column_markers();
-                        crate::preferences::mark_pending(
-                            &base,
-                            &WorkspacePreferences::default(),
-                        );
+                        // A preview-only controller keeps its locale — the
+                        // save preserves storage's anyway — so the reset
+                        // must not claim the Locale field for retry, or a
+                        // failed write would replay it as a local edit.
+                        let mut marked = WorkspacePreferences::default();
+                        if provided.is_some_and(|controller| !controller.persists()) {
+                            marked.locale = base.locale.clone();
+                        }
+                        crate::preferences::mark_pending(&base, &marked);
                         crate::theme::set_dark_mode(
                             WorkspacePreferences::default().dark_mode,
                         );

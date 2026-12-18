@@ -126,7 +126,9 @@ pub fn toggle_dark_mode() -> bool {
 /// [`apply_preferences`].
 pub fn set_dark_mode(enabled: bool) {
     set_dark_class(enabled);
-    let preferences = crate::preferences::with_applied_theme(crate::preferences::commit_base());
+    // Display-only: a non-reconciling read, so painting a mode can never
+    // retire a pending grid edit.
+    let preferences = crate::preferences::with_applied_theme(crate::preferences::observe_base());
     let theme = preferences.theme();
     apply_theme(&theme, enabled);
     crate::preferences::note_applied(if enabled { "dark" } else { "light" }, &theme);
@@ -195,15 +197,24 @@ pub fn apply_accent(accent: Accent) -> bool {
 /// `prefers-color-scheme` listener once, so `system` mode follows the OS
 /// live.
 pub fn apply_preferences(preferences: &WorkspacePreferences) {
+    paint(preferences);
+    // An explicit apply replaces any session-only accent override: the
+    // saved accent is authoritative from here.
+    crate::preferences::clear_accent_override();
+    ensure_system_theme_watch();
+}
+
+/// Paints `preferences` — class, tokens, applied record — with no other
+/// side effects: no override clearing, no listener (re)registration.
+/// [`apply_preferences`] is this plus the explicit-apply semantics; the
+/// `prefers-color-scheme` watcher is paint-only so an OS flip keeps a
+/// session accent override alive for the next toggle.
+fn paint(preferences: &WorkspacePreferences) {
     let dark = resolve_dark(preferences.theme_mode());
     set_dark_class(dark);
     let theme = preferences.theme();
     apply_theme(&theme, dark);
     crate::preferences::note_applied(preferences.theme_mode().id(), &theme);
-    // An explicit apply replaces any session-only accent override: the
-    // saved accent is authoritative from here.
-    crate::preferences::clear_accent_override();
-    ensure_system_theme_watch();
 }
 
 /// One process-wide `prefers-color-scheme` listener: when the OS flips and
@@ -239,7 +250,9 @@ fn ensure_system_theme_watch() {
                     crate::preferences::current_preferences(),
                 );
                 if preferences.theme_mode() == ThemeMode::System {
-                    apply_preferences(&preferences);
+                    // Paint-only: an OS flip must not clear a session
+                    // accent override the next toggle should keep.
+                    paint(&preferences);
                 }
             });
         let _ = query.add_event_listener_with_callback("change", listener.as_ref().unchecked_ref());
