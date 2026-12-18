@@ -96,19 +96,19 @@ impl RestAiProvider {
             .json(body)
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
 
-        let (tx, rx) = futures::channel::oneshot::channel();
-
         let request = match request_result {
             Ok(req) => req,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
+
+        let (tx, rx) = futures::channel::oneshot::channel();
 
         wasm_bindgen_futures::spawn_local(async move {
             let result = request.send().await;
             let _ = tx.send(result);
         });
 
-        Box::pin(async move {
+        let fut = async move {
             let recv_result = rx.await;
             let response = match recv_result {
                 Ok(Ok(response)) => response,
@@ -141,7 +141,9 @@ impl RestAiProvider {
                 .json::<R>()
                 .await
                 .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
-        })
+        };
+
+        Box::pin(fut)
     }
 }
 
@@ -241,3 +243,6 @@ mod native_stub {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_stub::NativeRestAiProvider as RestAiProvider;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedRestAiProvider = Arc<dyn AiProvider + Send + Sync>;
