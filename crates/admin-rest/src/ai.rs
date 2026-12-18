@@ -96,12 +96,12 @@ impl RestAiProvider {
             .json(body)
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
 
+        let (tx, rx) = futures::channel::oneshot::channel();
+
         let request = match request_result {
             Ok(req) => req,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
-
-        let (tx, rx) = futures::channel::oneshot::channel();
 
         wasm_bindgen_futures::spawn_local(async move {
             let result = request.send().await;
