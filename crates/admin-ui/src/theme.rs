@@ -154,11 +154,27 @@ pub(crate) fn apply_theme(theme: &Theme, dark: bool) -> bool {
 /// `--ra-accent-fg`), leaving radius and font scale to the stylesheet.
 pub fn apply_accent(accent: Accent) -> bool {
     let (accent_color, hover, fg) = accent.palette();
-    apply_variables(vec![
+    let applied = apply_variables(vec![
         ("--ra-accent", accent_color.to_string()),
         ("--ra-accent-hover", hover.to_string()),
         ("--ra-accent-fg", fg.to_string()),
-    ])
+    ]);
+    if applied {
+        // Keep the applied record in step: a later mode change (or the
+        // OS watcher) rewrites the palette from that record and must not
+        // revert this override. Session-only — an explicit
+        // `apply_preferences` still replaces it wholesale.
+        let (mode, mut theme) = crate::preferences::applied_theme().unwrap_or_else(|| {
+            let preferences = crate::preferences::current_preferences();
+            (
+                preferences.theme_mode().id().to_string(),
+                preferences.theme(),
+            )
+        });
+        theme.accent = accent;
+        crate::preferences::note_applied(&mode, &theme);
+    }
+    applied
 }
 
 /// Applies the persisted workspace preferences: resolves the color mode

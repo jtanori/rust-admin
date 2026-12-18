@@ -840,10 +840,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             }
         }
     });
+    let mut view_initialised = false;
     Effect::new(move |_| {
+        let storage_key = view_mode.get().storage_key();
+        // The first run only reflects the stored view into the selector:
+        // a mount-time fallback (an empty `default_view`, a Reset) is not
+        // an explicit choice and must never claim ownership of the view.
+        if !view_initialised {
+            view_initialised = true;
+            return;
+        }
         let base = admin_ui::preferences::commit_base();
         let mut next = base.clone();
-        next.set_view(T::RESOURCE_NAME, view_mode.get().storage_key());
+        next.set_view(T::RESOURCE_NAME, storage_key);
         if next != base {
             admin_ui::preferences::mark_pending(&base, &next);
             if next.view_for(T::RESOURCE_NAME) != base.view_for(T::RESOURCE_NAME) {

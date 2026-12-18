@@ -284,6 +284,16 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
                 }
             }
         }
+        // Reset can clamp an unsupported stored locale to the
+        // controller's fallback: mark that *accepted* locale so a rejected
+        // write still retries it (the button's comparison saw the raw
+        // defaults, which match the stored `en-US`, and marked nothing).
+        // Preview-only locales never enter persistence, so no marker.
+        if is_reset && !preview_only_locale && next.locale != previous.locale {
+            let mut marker_base = next.clone();
+            marker_base.locale = previous.locale.clone();
+            crate::preferences::mark_pending(&marker_base, &next);
+        }
         // Under `without_persistence()`, an explicit language change applies
         // only to the active session and must neither write to storage nor
         // report "Preferences saved.".

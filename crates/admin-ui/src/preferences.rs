@@ -515,11 +515,14 @@ fn merge_resource_config(
         // even though it equals the baseline.
         merged.column_order = session.column_order.clone();
     } else {
-        for (pending_resource, column) in pending.iter().filter_map(|field| match field {
-            PendingField::Pin(r, c) => Some((r, c)),
-            _ => None,
-        }) {
-            if pending_resource != resource || !session.pinned_columns.contains(column) {
+        // Replay in the session's own pin order so the saved placement
+        // never depends on HashSet iteration order: pin A then B must
+        // place A before B regardless of how the markers come back.
+        for column in &session.pinned_columns {
+            let marked = pending.iter().any(
+                |field| matches!(field, PendingField::Pin(r, c) if r == resource && c == column),
+            );
+            if !marked {
                 continue;
             }
             if let Some(at) = session.column_order.iter().position(|key| key == column) {
@@ -639,22 +642,38 @@ pub fn commit_base() -> WorkspacePreferences {
         }
     };
     // A deferred width whose layout guard would reject it is superseded:
-    // another tab replaced the layout this edit was made against. Retire
-    // the marker with the discarded value instead of letting it authorise
-    // a substituted width on a later save once the baselines converge.
-    let SessionState {
-        pending, current, ..
-    } = &mut *state;
+    // storage replaced the layout the edit was made against. Compare the
+    // same baseline the width merge guards against — `last_persisted`,
+    // not the working copy — so a *local* edit (a hide still pending on
+    // this tab) never reads as an external replacement, and compute the
+    // comparison once per resource rather than once per pending marker.
+    let superseded_widths: std::collections::HashMap<String, bool> = state
+        .pending
+        .iter()
+        .filter_map(|field| match field {
+            PendingField::ColumnWidth(resource, _) => Some(resource.as_str()),
+            _ => None,
+        })
+        .map(|resource| {
+            let guarded = match state
+                .last_persisted
+                .resource_configs
+                .get(resource)
+                .zip(stored.resource_configs.get(resource))
+            {
+                Some((baseline, fresh)) => same_non_width_layout(baseline, fresh),
+                // The layout is gone (a Reset elsewhere): superseded too.
+                None => false,
+            };
+            (resource.to_string(), guarded)
+        })
+        .collect();
+    let SessionState { pending, .. } = &mut *state;
     pending.retain(|field| match field {
-        PendingField::ColumnWidth(resource, _) => match current
-            .resource_configs
-            .get(resource)
-            .zip(stored.resource_configs.get(resource))
-        {
-            Some((working, fresh)) => same_non_width_layout(working, fresh),
-            // The layout is gone (a Reset elsewhere): also superseded.
-            None => false,
-        },
+        PendingField::ColumnWidth(resource, _) => superseded_widths
+            .get(resource.as_str())
+            .copied()
+            .unwrap_or(false),
         _ => true,
     });
     let merged = merge_unsaved(

@@ -342,24 +342,63 @@ where
     // a rounded f64 — `8.0` is 8, `8.0000000000000001` is not an integer
     // even though it rounds to one, and oversized integers saturate so the
     // real clamp in `to_theme` applies.
-    let raw = number.as_str();
-    if let Ok(integer) = raw.parse::<i128>() {
-        return Ok(integer);
-    }
-    let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
-    let fraction_is_zero = match mantissa.split_once('.') {
-        Some((_, fraction)) => fraction.chars().all(|c| c == '0'),
-        None => true,
+    exact_integer_token(number.as_str()).ok_or_else(|| D::Error::custom("expected an integer"))
+}
+
+/// The token's exact value when (and only when) it denotes an integer.
+/// Significand and exponent are handled together: `8`, `8.0` and `0.8e1`
+/// are all 8, while `8.0000000000000001` and `80000000000000001e-16`
+/// are not integers even though an `f64` rounds them to one. Oversized
+/// integers saturate so `to_theme`'s clamp applies.
+fn exact_integer_token(raw: &str) -> Option<i128> {
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
     };
-    if fraction_is_zero {
-        if let Ok(float) = raw.parse::<f64>() {
-            if float.fract() == 0.0 {
-                // `as` saturates: oversized tokens clamp to the bounds.
-                return Ok(float as i128);
-            }
-        }
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (mantissa, ""),
+    };
+    if whole.is_empty()
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || !fraction.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
     }
-    Err(D::Error::custom("expected an integer"))
+    let mut digits = format!("{whole}{fraction}");
+    let scale = exponent - i64::try_from(fraction.len()).ok()?;
+    if scale < 0 {
+        // The value is an integer only when the digits end in enough
+        // zeros to cancel the negative power of ten.
+        let trailing = digits.chars().rev().take_while(|c| *c == '0').count();
+        let needed = usize::try_from(-scale).ok()?;
+        if trailing < needed {
+            return None;
+        }
+        digits.truncate(digits.len() - needed);
+    } else if scale > 0 {
+        let zeros = usize::try_from(scale).ok()?;
+        if digits.trim_start_matches('0').is_empty() {
+            return Some(0);
+        }
+        // Beyond i128's 39 digits the value only ever saturates.
+        if digits.len() + zeros > 40 {
+            return Some(if negative { i128::MIN } else { i128::MAX });
+        }
+        digits.extend(std::iter::repeat_n('0', zeros));
+    }
+    match digits.parse::<i128>() {
+        Ok(magnitude) => Some(if negative { -magnitude } else { magnitude }),
+        // Out of i128 range: saturate so `to_theme`'s real clamp applies.
+        Err(_) if !digits.trim_start_matches('0').is_empty() => {
+            Some(if negative { i128::MIN } else { i128::MAX })
+        }
+        Err(_) => None,
+    }
 }
 
 impl ThemeExport {
@@ -441,6 +480,16 @@ mod tests {
             serde_json::from_str::<ThemeExport>(rounding).is_err(),
             "a nonzero fraction is not an integer even when f64 rounds it"
         );
+
+        // Exponent forms are judged exactly too: 0.8e1 is 8, while
+        // 80000000000000001e-16 only *rounds* to 8.
+        let exponent = r#"{"accent":"indigo","radius_px":0.8e1,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport = serde_json::from_str(exponent).expect("0.8e1 is 8");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.radius_px, 8);
+
+        let rounding_exp = r#"{"accent":"indigo","radius_px":80000000000000001e-16,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        assert!(serde_json::from_str::<ThemeExport>(rounding_exp).is_err());
 
         // Non-integers stay rejected.
         let bad = r#"{"accent":"indigo","radius_px":1.5,"font_scale_pct":100,"preset":"shadcn","mode":"dark"}"#;
