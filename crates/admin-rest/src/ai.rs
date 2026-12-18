@@ -82,53 +82,65 @@ impl RestAiProvider {
         format!("{}/_admin/ai/{}", self.base_url, path)
     }
 
-    async fn post_json<T: serde::Serialize, R: DeserializeOwned>(
+    fn post_json<T: serde::Serialize, R: DeserializeOwned>(
         &self,
         path: &str,
         body: &T,
-    ) -> Result<R, AiError> {
+    ) -> impl std::future::Future<Output = Result<R, AiError>> + Send
+    where
+        T: Send,
+        R: Send + 'static,
+    {
         let request = self
             .with_credentials_applied(Request::post(&self.url(path)))
             .json(body)
-            .map_err(|error| AiError::Provider(format!("serialization failed: {error}")))?;
+            .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
+
+        let request = match request {
+            Ok(req) => req,
+            Err(e) => return Box::pin(async { Err(e) }),
+        };
 
         let (tx, rx) = futures::channel::oneshot::channel();
         wasm_bindgen_futures::spawn_local(async move {
             let result = request.send().await;
             let _ = tx.send(result);
         });
-        let recv_result = rx.await;
-        let response = match recv_result {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => return Err(AiError::Provider(format!("network error: {e}"))),
-            Err(_) => return Err(AiError::Provider("channel closed".to_string())),
-        };
 
-        if response.status() == 401 {
-            return Err(AiError::Unauthorized);
-        }
-        if response.status() == 403 {
-            return Err(AiError::InvalidRequest("forbidden".to_string()));
-        }
-        if response.status() == 503 {
-            return Err(AiError::NotConfigured);
-        }
-        if response.status() == 502 {
-            return Err(AiError::Upstream("bad gateway".to_string()));
-        }
-        if !response.ok() {
-            let status = response.status();
-            let text = response
-                .text()
+        async move {
+            let recv_result = rx.await;
+            let response = match recv_result {
+                Ok(Ok(response)) => response,
+                Ok(Err(e)) => return Err(AiError::Provider(format!("network error: {e}"))),
+                Err(_) => return Err(AiError::Provider("channel closed".to_string())),
+            };
+
+            if response.status() == 401 {
+                return Err(AiError::Unauthorized);
+            }
+            if response.status() == 403 {
+                return Err(AiError::InvalidRequest("forbidden".to_string()));
+            }
+            if response.status() == 503 {
+                return Err(AiError::NotConfigured);
+            }
+            if response.status() == 502 {
+                return Err(AiError::Upstream("bad gateway".to_string()));
+            }
+            if !response.ok() {
+                let status = response.status();
+                let text = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|_| "unknown error".to_string());
+                return Err(AiError::Provider(format!("HTTP {status}: {text}")));
+            }
+
+            response
+                .json::<R>()
                 .await
-                .unwrap_or_else(|_| "unknown error".to_string());
-            return Err(AiError::Provider(format!("HTTP {status}: {text}")));
+                .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
         }
-
-        response
-            .json::<R>()
-            .await
-            .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
     }
 }
 
