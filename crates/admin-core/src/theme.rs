@@ -370,26 +370,35 @@ fn exact_integer_token(raw: &str) -> Option<i128> {
         return None;
     }
     let mut digits = format!("{whole}{fraction}");
-    let scale = exponent - i64::try_from(fraction.len()).ok()?;
+    // An all-zero significand is zero whatever the exponent says —
+    // `0e-1` is 0, and truncating it away would parse as nothing.
+    if digits.chars().all(|c| c == '0') {
+        return Some(0);
+    }
+    // Checked arithmetic: a token like `1.5e-9223372036854775808`
+    // would otherwise subtract past i64::MIN (panic in checked builds,
+    // wrap to a positive scale in release).
+    let scale = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
     if scale < 0 {
         // The value is an integer only when the digits end in enough
         // zeros to cancel the negative power of ten.
+        let needed = usize::try_from(scale.checked_neg()?).ok()?;
         let trailing = digits.chars().rev().take_while(|c| *c == '0').count();
-        let needed = usize::try_from(-scale).ok()?;
         if trailing < needed {
             return None;
         }
         digits.truncate(digits.len() - needed);
     } else if scale > 0 {
-        let zeros = usize::try_from(scale).ok()?;
-        if digits.trim_start_matches('0').is_empty() {
-            return Some(0);
-        }
-        // Beyond i128's 39 digits the value only ever saturates.
-        if digits.len() + zeros > 40 {
+        // Compare the *significant* digits against the budget before any
+        // conversion: huge exponents saturate on every target (the usize
+        // conversion itself must not fail on 32-bit), and leading zeros
+        // never contribute magnitude (`0.000…001e43` is 100, not a
+        // saturation).
+        let significant = i64::try_from(digits.trim_start_matches('0').len()).ok()?;
+        if significant.saturating_add(scale) > 40 {
             return Some(if negative { i128::MIN } else { i128::MAX });
         }
-        digits.extend(std::iter::repeat_n('0', zeros));
+        digits.extend(std::iter::repeat_n('0', scale as usize));
     }
     match digits.parse::<i128>() {
         Ok(magnitude) => Some(if negative { -magnitude } else { magnitude }),
@@ -490,6 +499,22 @@ mod tests {
 
         let rounding_exp = r#"{"accent":"indigo","radius_px":80000000000000001e-16,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
         assert!(serde_json::from_str::<ThemeExport>(rounding_exp).is_err());
+
+        // Zero with a negative exponent is still zero.
+        let zero = r#"{"accent":"indigo","radius_px":0e-1,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport = serde_json::from_str(zero).expect("0e-1 is 0");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.radius_px, 0);
+
+        // Extreme exponents validate instead of panicking (checked
+        // subtraction past i64::MIN) or wrapping into an acceptance.
+        let underflow = r#"{"accent":"indigo","radius_px":1.5e-9223372036854775808,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        assert!(serde_json::from_str::<ThemeExport>(underflow).is_err());
+        let huge_exponent = r#"{"accent":"indigo","radius_px":1e4294967296,"font_scale_pct":100,"preset":"shadcn","mode":"light"}"#;
+        let snapshot: ThemeExport =
+            serde_json::from_str(huge_exponent).expect("a huge exponent saturates");
+        let (theme, _) = snapshot.to_theme().expect("clamps");
+        assert_eq!(theme.radius_px, 24);
 
         // Non-integers stay rejected.
         let bad = r#"{"accent":"indigo","radius_px":1.5,"font_scale_pct":100,"preset":"shadcn","mode":"dark"}"#;

@@ -29,7 +29,7 @@ use admin_core::{Role, WorkspacePreferences};
 use leptos::prelude::*;
 
 use crate::admin_client::{AddConnectionRequest, AdminClient, SetupStatus};
-use crate::preferences::{commit_base, load_preferences, persist_preferences};
+use crate::preferences::{commit_base, persist_preferences};
 use crate::setup_wizard::{refresh_for, RefreshGeneration};
 use crate::theme::apply_preferences;
 
@@ -323,7 +323,11 @@ pub fn settings_panel(client: AdminClient) -> impl IntoView {
             }
         };
         if preserve_stored_locale {
-            to_save.locale = load_preferences().locale;
+            // The session-aware committed locale — not a raw storage
+            // read — so a pending Reset locale survives a theme-only
+            // import (the raw key may still hold the unsupported value
+            // the reset rejected).
+            to_save.locale = previous.locale.clone();
         }
         // The displayed selection follows the *controller* — whichever
         // kind — so an unrelated save never flips the dropdown to a

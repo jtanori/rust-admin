@@ -319,14 +319,17 @@ pub fn clear_column_width_marker(resource: &str, column: &str) {
     ));
 }
 
-/// Whether two layout entries are the same layout apart from their
-/// widths: a difference here means a Reset (or any successor write)
-/// replaced the layout a deferred edit was made against.
-fn same_non_width_layout(a: &ResourceUiConfig, b: &ResourceUiConfig) -> bool {
+/// Whether two layout entries are the same layout identity: same
+/// columns, order, pins and hidden set — ignoring widths (the field under
+/// edit) and the view (a view change is a sibling pending edit, not a
+/// replacement of the layout a deferred resize was made against).
+fn same_layout_identity(a: &ResourceUiConfig, b: &ResourceUiConfig) -> bool {
     let mut a = a.clone();
     let mut b = b.clone();
     a.column_widths.clear();
     b.column_widths.clear();
+    a.default_view.clear();
+    b.default_view.clear();
     a == b
 }
 
@@ -549,7 +552,7 @@ fn merge_resource_config(
     // entry differs in any non-width field — a Reset reverting
     // view/order/pins/hidden, a successor write — the layout was replaced
     // and the deferred resize must not land on it.
-    let same_layout = same_non_width_layout(&last, stored);
+    let same_layout = same_layout_identity(&last, stored);
     let mut widths = stored.column_widths.clone();
     if same_layout {
         for (column, width) in &session.column_widths {
@@ -661,9 +664,12 @@ pub fn commit_base() -> WorkspacePreferences {
                 .get(resource)
                 .zip(stored.resource_configs.get(resource))
             {
-                Some((baseline, fresh)) => same_non_width_layout(baseline, fresh),
-                // The layout is gone (a Reset elsewhere): superseded too.
-                None => false,
+                Some((baseline, fresh)) => same_layout_identity(baseline, fresh),
+                // Storage has no entry at all: that is not evidence the
+                // layout was replaced — a resize made after a Reset stays
+                // eligible for retry (the merge creates the entry from
+                // the session's pending state).
+                None => true,
             };
             (resource.to_string(), guarded)
         })
@@ -1485,16 +1491,38 @@ mod tests {
             140
         );
 
-        // A successor layout (another field changed after a Reset): the
-        // deferred resize must not land on it.
+        // A successor layout (the column order changed after a Reset):
+        // the deferred resize must not land on it.
+        let config_successor = |width: u32, view: &str| ResourceUiConfig {
+            column_widths: std::iter::once(("email".to_string(), width)).collect(),
+            default_view: view.to_string(),
+            column_order: vec!["name".to_string(), "email".to_string()],
+            ..Default::default()
+        };
         let stored_successor = WorkspacePreferences {
-            resource_configs: HashMap::from([("customers".to_string(), config(100, "kanban"))]),
+            resource_configs: HashMap::from([(
+                "customers".to_string(),
+                config_successor(100, "kanban"),
+            )]),
             ..Default::default()
         };
         let merged = merge_unsaved(&session, &last, stored_successor, &pending);
         assert_eq!(
             merged.resource_configs["customers"].column_widths["email"],
             100
+        );
+        assert_eq!(merged.resource_configs["customers"].default_view, "kanban");
+
+        // A view-only change is a sibling edit, not a layout replacement:
+        // the resize still carries while the new view follows storage.
+        let stored_new_view = WorkspacePreferences {
+            resource_configs: HashMap::from([("customers".to_string(), config(100, "kanban"))]),
+            ..Default::default()
+        };
+        let merged = merge_unsaved(&session, &last, stored_new_view, &pending);
+        assert_eq!(
+            merged.resource_configs["customers"].column_widths["email"],
+            140
         );
         assert_eq!(merged.resource_configs["customers"].default_view, "kanban");
     }
