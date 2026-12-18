@@ -1,0 +1,46 @@
+name: pr-scope
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-scope:
+    name: PR scope contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.pull_request.body || "";
+            const missing = [];
+
+            const linkedIssue =
+              /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+|(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+)\b/i;
+
+            if (!linkedIssue.test(body)) {
+              missing.push('a linked issue (for example "Closes #11", "Closes owner/repo#11", or an issue URL)');
+            }
+
+            const sections = [
+              ["Issue acceptance criteria", /^##\s+Issue acceptance criteria\s*$/im],
+              ["In scope", /^##\s+In scope\s*$/im],
+              ["Out of scope / deferred", /^##\s+Out of scope(?:\s*\/\s*deferred)?\s*$/im],
+              ["Verification", /^##\s+Verification\s*$/im],
+            ];
+
+            for (const [label, pattern] of sections) {
+              if (!pattern.test(body)) {
+                missing.push(`the "## ${label}" section`);
+              }
+            }
+
+            if (missing.length > 0) {
+              core.setFailed(
+                `PR body is missing required scope contract elements: ${missing.join(", ")}. ` +
+                "Use .github/PULL_REQUEST_TEMPLATE.md and keep the PR bound to its linked issue."
+              );
+            }

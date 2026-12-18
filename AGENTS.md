@@ -104,3 +104,30 @@ for you; do the same if you install by hand.
 * The repo pins Rust **1.99.1** in `rust-toolchain.toml`; npm publishes **1.99.0**. The script auto-falls back. `cargo` here is a direct binary (no rustup shim), so it will not try to download the pinned version.
 * The install lives in `~/.rust-<version>` (override with `RUST_PREFIX=...`) — **outside the repo, so it is not persisted between sandbox sessions.** Bootstrap at the start of each session (~30 s, re-downloads ~250 MB). The `eval`-printed `PATH` applies only to its current shell: run it from the repo root in every new terminal/shell, or for the current npm fallback use `export PATH="$HOME/.rust-1.99.0/bin:$PATH"`. If you installed with a custom `RUST_PREFIX`, set it again in the new shell before adding it to `PATH`, e.g. `export RUST_PREFIX=/tmp/rust; export PATH="$RUST_PREFIX/bin:$PATH"`. The installed files remain available across shells within the same sandbox session.
 * Last verified baseline (2026-12-17): `sandbox-vendor` tip `a76f7eb` matched the lockfile; `CARGO_NET_OFFLINE=true ./scripts/verify.sh` and the phase-0 audit's extra metadata/workspace check passed, with `cargo fmt --all --check` clean (0 hunks). If fmt reports hunks after an edit, investigate them as part of that change.
+
+## PR and review scope discipline
+
+Every PR must stay bound to the acceptance criteria of its linked issue (see
+`.github/PULL_REQUEST_TEMPLATE.md`).
+
+* Before coding, read the linked issue's checkboxes and write down the declared
+  in-scope files/areas in the PR body.
+* Triage every review finding into one of three buckets:
+  1. **In-scope defect** — fix in this PR.
+  2. **Regression caused by this PR** — fix in this PR.
+  3. **Out-of-scope or pre-existing** — open/link a follow-up issue and defer it.
+     Do not expand the PR to fix it here.
+* After **2 review/fix rounds**, pause and do a maintainer scope review instead
+  of continuing round-by-round hardening. Only fix in-scope defects or PR
+  regressions after that point.
+* Avoid touching shared infrastructure (preferences/i18n/grid replay machinery,
+  storage migrations, cross-tab preference merge/rebase logic, etc.) unless the
+  linked issue explicitly requires it or the change is necessary for in-scope
+  work or a PR regression (including required translation-catalog updates).
+  When such a change is necessary, keep it minimal, isolated, and tested.
+* Before each push, compare the changed files against the declared scope. If
+  unrelated areas appeared, split them into a separate issue/PR.
+* Keep one issue per PR; no opportunistic refactors or speculative hardening.
+* In PR review replies, record the disposition of every finding
+  (fixed / deferred to follow-up issue / rejected with rationale) rather than
+  silently chasing or ignoring it.

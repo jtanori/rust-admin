@@ -8,7 +8,9 @@ tone_instructions: "Be concise and technical. Report only concrete bugs, securit
 reviews:
   # "chill" suppresses low-value nitpicks; path_instructions below enforce strictness on critical code
   profile: "chill"
-  request_changes_workflow: true
+  # Keep reviews advisory: the historical request-changes ratchet blocked PR progress
+  # on findings outside the linked issue's scope.
+  request_changes_workflow: false
   high_level_summary: true
   poem: false
   review_status: true
@@ -20,7 +22,9 @@ reviews:
 
   auto_review:
     enabled: true
-    auto_incremental_review: true
+    # Review the PR as opened. Do not re-trigger a full review on every push;
+    # request it intentionally once the scope is frozen / ready for review.
+    auto_incremental_review: false
     drafts: false
     ignore_title_keywords:
       - "WIP"
@@ -38,6 +42,9 @@ reviews:
     - "!audit/**"
 
   path_instructions:
+    - path: "**/*"
+      instructions: |
+        - Scope discipline: Ground every finding in the PR's linked issue acceptance criteria and declared scope (see .github/PULL_REQUEST_TEMPLATE.md). Only require fixes for defects introduced by this PR or violations of the linked issue. Treat pre-existing machinery, opportunistic refactors, and unrelated hardening as non-blocking follow-up suggestions; state "Out of scope — follow-up" once and do not repeat them across review rounds.
     - path: "**/*.rs"
       instructions: |
         - Security & Safety: Flag any `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()` in non-test code. Require explicit `Result`/`Option` propagation.
