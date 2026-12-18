@@ -115,8 +115,10 @@ Every PR must stay bound to the acceptance criteria of its linked issue (see
 * Triage every review finding into one of three buckets:
   1. **In-scope defect** — fix in this PR.
   2. **Regression caused by this PR** — fix in this PR.
-  3. **Out-of-scope or pre-existing** — open/link a follow-up issue and defer it.
-     Do not expand the PR to fix it here.
+  3. **Out-of-scope or pre-existing outside the linked issue scope** — open/link
+     a follow-up issue and defer it. Do not expand the PR to fix it here.
+     Pre-existing defects that the linked issue requires fixing remain in
+     scope and must not be deferred.
 * After **2 review/fix rounds**, pause and do a maintainer scope review instead
   of continuing round-by-round hardening. Only fix in-scope defects or PR
   regressions after that point.
