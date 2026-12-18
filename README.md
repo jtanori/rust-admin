@@ -54,11 +54,13 @@ cd examples/crm-demo && trunk serve --open
 ```
 
 For the restricted Arena/E2B sandbox (no Rust preinstalled and crates.io
-blocked), run `eval "$(./scripts/bootstrap_rust_npm.sh --env)"` in **each
-terminal session**, including the second terminal below: `eval` updates only that
-shell's `PATH`. The script installs Rust components from npm and, when
-published, fetches vendored crates and prebuilt CLI tools from the
-`sandbox-vendor` branch. See [Rust in the agent
+blocked), **skip both commands in step 0** (`rustup target add` and `cargo
+install --locked trunk`). Run `eval "$(./scripts/bootstrap_rust_npm.sh --env)"`
+from the repository root in each terminal session, including the second
+terminal below: `eval` updates only that shell's `PATH`. The bootstrap installs
+Rust and the wasm target from npm, then fetches vendored crates and prebuilt CLI
+tools from `sandbox-vendor` when published. `trunk` is available only when that
+branch includes `bin.tar.gz`. See [Rust in the agent
 sandbox](docs/src/recipes/agent-sandbox-toolchain.md) for full provisioning and
 offline verification steps.
 

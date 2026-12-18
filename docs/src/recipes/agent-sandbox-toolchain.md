@@ -418,7 +418,12 @@ mdbook build docs                                       # needs mdbook from bin.
   it affects every cargo run in that sandbox session. That is intentional — it
   keeps the working tree clean.
 * `bin.tar.gz` lands in `$PREFIX/bin`, which is **not persisted** between
-  sandbox sessions (re-run the bootstrap, ~30 s + branch fetch).
+  sandbox sessions (re-run the bootstrap, ~30 s + branch fetch). The `PATH`
+  export printed by `--env` is shell-local: run `eval "$(./scripts/bootstrap_rust_npm.sh --env)"`
+  from the repo root in each new terminal, or prepend `$PREFIX/bin` to that
+  shell's `PATH`. If the optional GitHub branch probe fails, the bootstrap still
+  prints the Rust `PATH`; vendor crates and add-on tools that are not already
+  installed still require a reachable, provisioned branch.
 * `cargo-vendor-config.toml` is what makes `cargo vendor`'s git-source mappings
   work: if the workspace ever gains a `git = "…"` dependency, a vendor dir
   produced with plain crates-io replacement would not be enough; the snippet
