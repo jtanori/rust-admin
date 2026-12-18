@@ -734,6 +734,32 @@ impl DataProvider for RestDataProvider {
 
         Self::decode(response).await
     }
+
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: AggregateQuery,
+    ) -> Result<AggregateResult, DataError> {
+        let pairs = query.to_query_pairs();
+        let pairs: Vec<(&str, String)> = pairs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone()))
+            .collect();
+
+        let response = self
+            .with_credentials_applied(Request::get(&format!(
+                "{}/_meta/aggregate",
+                self.url(resource)
+            )))
+            .header("x-admin-role", self.current_role())
+            .query(pairs)
+            .send()
+            .await
+            .map_err(|error| DataError::Network(error.to_string()))?;
+
+        self.observe_response_generation(resource, &response);
+        Self::decode(response).await
+    }
 }
 
 type StateChangeHook = Arc<dyn Fn(bool) + Send + Sync>;
@@ -1229,6 +1255,25 @@ impl DataProvider for ResilientDataProvider {
             Err(error @ DataError::Network(_)) => {
                 self.go_offline(&error);
                 self.local.update_many(resource, req).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: AggregateQuery,
+    ) -> Result<AggregateResult, DataError> {
+        let (start_epoch, is_live) = self.snapshot_state();
+        if !is_live {
+            return self.local.aggregate(resource, query).await;
+        }
+        match self.remote.aggregate(resource, query.clone()).await {
+            Ok(result) => Ok(result),
+            Err(error) if should_fallback_read(&error, start_epoch, self.source_epoch()) => {
+                self.go_offline(&error);
+                self.local.aggregate(resource, query).await
             }
             Err(error) => Err(error),
         }

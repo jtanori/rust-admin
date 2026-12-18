@@ -3,7 +3,6 @@
 use admin_core::{
     AdminResource, AuditAction, AuditStatus, ResourceMeta, Role, SharedProvider, UserIdentity,
 };
-use admin_dashboard::DashboardOverview;
 use admin_grid::DetailRenderer;
 use admin_leptos::{
     install_beforeunload_guard, install_global_shortcuts, AuditController, AuthController,
@@ -26,8 +25,10 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+mod dashboard;
 mod reference;
 
+use dashboard::CrmDashboard;
 use reference::{customer_orders_detail, ReferenceCache};
 
 const API_BASE: &str = "http://127.0.0.1:3000/api";
@@ -911,7 +912,7 @@ pub fn App() -> impl IntoView {
 
                     {move || match active_resource.get().as_str() {
                         "dashboard" => view! {
-                            <DashboardOverview on_jump_resource=on_jump />
+                            <CrmDashboard on_jump_resource=on_jump />
                         }
                         .into_any(),
                         "customers" => view! { <CustomerPage /> }.into_any(),

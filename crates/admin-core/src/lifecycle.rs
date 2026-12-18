@@ -10,8 +10,9 @@
 //! | `before_update` | `update_raw` | FIFO before `inner`; first `Err` aborts before calling `inner`. Does **not** run on `update_many`, because [`BatchUpdateRequest`] carries a single `(field, value)` patch rather than per-record JSON payloads. |
 //! | `before_delete` | `delete`, `delete_in_epoch`, `delete_many`, `delete_many_in_epoch`, `purge`, `purge_in_epoch`, `purge_many`, `purge_many_in_epoch` | FIFO per ID before `inner`; for bulk operations, every ID is checked before calling `inner` so a failure aborts the whole batch. `*_in_epoch` checks `source_epoch()` before running hooks. |
 //!
-//! `source_epoch`, `update_many`, `restore*`, and `invoke_rpc_raw` delegate
-//! directly to the wrapped provider (`after_read` does not run on `restore*`).
+//! `source_epoch`, `aggregate`, `update_many`, `restore*`, and `invoke_rpc_raw`
+//! delegate directly to the wrapped provider (`after_read` does not run on
+//! `aggregate` or `restore*`).
 //!
 //! Hooks are synchronous closures (`Send + Sync + 'static`) so wrapping a
 //! `Send + Sync` provider still yields a [`crate::SharedProvider`], and large
@@ -384,6 +385,14 @@ impl<P: DataProvider> DataProvider for LifecycleDataProvider<P> {
         // Forward the identity-aware entry point directly: routing through
         // `invoke_rpc_raw` here would skip an inner override of this method.
         self.inner.invoke_rpc_as(action, payload, caller).await
+    }
+
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: crate::aggregation::AggregateQuery,
+    ) -> Result<crate::aggregation::AggregateResult, DataError> {
+        self.inner.aggregate(resource, query).await
     }
 }
 

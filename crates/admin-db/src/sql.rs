@@ -19,8 +19,8 @@ use admin_core::trash::{
     is_soft_deleted, iso_timestamp_now, restore_in_place, soft_delete_in_place,
 };
 use admin_core::{
-    AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId,
-    RestListQuery,
+    compute_aggregate, validate_aggregate_query, AdminResource, AggregateQuery, AggregateResult,
+    BatchDeleteRequest, BatchUpdateRequest, DataError, GetListResult, RecordId, RestListQuery,
 };
 use async_trait::async_trait;
 use sqlx::postgres::PgPoolOptions;
@@ -1209,6 +1209,22 @@ where
             .collect::<Result<Vec<T>, DataError>>()?;
 
         Ok(apply_list_query(&records, query))
+    }
+
+    async fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, DataError> {
+        validate_aggregate_query::<T>(query).map_err(DataError::Serialization)?;
+        let payloads = match &self.pool {
+            SqlPool::Sqlite(pool) => sqlite_ops::fetch_payloads(pool, self.resource).await?,
+            SqlPool::Postgres(pool) => postgres_ops::fetch_payloads(pool, self.resource).await?,
+        };
+        let records = payloads
+            .into_iter()
+            .map(|payload| {
+                serde_json::from_str::<T>(&payload)
+                    .map_err(|error| DataError::Serialization(error.to_string()))
+            })
+            .collect::<Result<Vec<T>, DataError>>()?;
+        Ok(compute_aggregate(&records, query))
     }
 
     async fn get_one(&self, id: &RecordId) -> Result<T, DataError> {

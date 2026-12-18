@@ -10,7 +10,8 @@ use admin_core::trash::{
     is_soft_deleted, iso_timestamp_now, restore_in_place, soft_delete_in_place,
 };
 use admin_core::{
-    apply_list_query_refs, AdminResource, BatchDeleteRequest, BatchUpdateRequest, DataError,
+    apply_list_query_refs, compute_aggregate, validate_aggregate_query, AdminResource,
+    AggregateQuery, AggregateResult, BatchDeleteRequest, BatchUpdateRequest, DataError,
     DataProvider, GetListParams, GetListResult, RecordId, RestListQuery, SharedProvider,
 };
 use admin_leptos::AdminResource;
@@ -318,6 +319,7 @@ where
 trait ResourceStore: Send + Sync {
     fn name(&self) -> &'static str;
     fn list(&self, params: &GetListParams) -> GetListResult<serde_json::Value>;
+    fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, DataError>;
     fn get_many(&self, ids: &[RecordId]) -> Vec<serde_json::Value>;
     fn update(
         &self,
@@ -371,6 +373,12 @@ where
     fn list(&self, params: &GetListParams) -> GetListResult<serde_json::Value> {
         let rows = self.read();
         paginate(&rows, params)
+    }
+
+    fn aggregate(&self, query: &AggregateQuery) -> Result<AggregateResult, DataError> {
+        validate_aggregate_query::<T>(query).map_err(DataError::Serialization)?;
+        let rows = self.read();
+        Ok(compute_aggregate(&rows, query))
     }
 
     fn get_many(&self, ids: &[RecordId]) -> Vec<serde_json::Value> {
@@ -730,6 +738,14 @@ impl DataProvider for MemoryDataProvider {
     ) -> Result<usize, DataError> {
         self.check_chaos()?;
         Ok(self.store(resource)?.batch_update(request))
+    }
+
+    async fn aggregate(
+        &self,
+        resource: &str,
+        query: AggregateQuery,
+    ) -> Result<AggregateResult, DataError> {
+        self.store(resource)?.aggregate(&query)
     }
 }
 
@@ -1096,6 +1112,42 @@ mod tests {
                     .total,
                 1
             );
+        });
+    }
+
+    #[test]
+    fn memory_provider_aggregates_active_rows_and_respects_soft_delete() {
+        use admin_core::TimeBucket;
+
+        let provider = MemoryDataProvider::demo_light();
+        futures::executor::block_on(async {
+            let orders = provider
+                .aggregate(
+                    "orders",
+                    AggregateQuery::default()
+                        .with_group_by("status")
+                        .with_time_series("placed_on", TimeBucket::Month)
+                        .with_sum_field("total_amount")
+                        .with_limit(12),
+                )
+                .await
+                .unwrap();
+            assert_eq!(orders.total, 5_000);
+            assert_eq!(orders.sum_count, 5_000);
+            assert!(orders.sum.unwrap() > 0.0);
+            assert_eq!(orders.series.len(), 12);
+            let grouped_sum: u64 = orders.groups.iter().map(|g| g.count).sum();
+            assert_eq!(grouped_sum, 5_000);
+
+            provider
+                .delete("orders", &RecordId::Number(500_001))
+                .await
+                .unwrap();
+            let after = provider
+                .aggregate("orders", AggregateQuery::default())
+                .await
+                .unwrap();
+            assert_eq!(after.total, 4_999);
         });
     }
 }
