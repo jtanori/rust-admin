@@ -12,9 +12,12 @@
 > environment (see [§2.2](#22-one-line-bootstrap)) and turn into no-ops when
 > crates.io is reachable.
 
-Everything below was measured in the sandbox on 2026-12-15 (Debian 12, 2 vCPU,
-4 GB RAM, kernel 6.1). Re-run the probes in [§4](#4-verify-it-yourself) if the
-environment changes.
+The core sandbox/network constraints below were measured on 2026-12-15
+(Debian 12, 2 vCPU, 4 GB RAM, kernel 6.1). The bootstrap and `sandbox-vendor`
+flow were revalidated on 2026-12-17 against this checkout's `Cargo.lock`: npm
+resolved the pinned Rust 1.99.1 down to 1.99.0, and the full offline acceptance
+gate passed. Re-run the probes in [§4](#4-verify-it-yourself) if the environment
+changes.
 
 ## TL;DR
 
@@ -385,11 +388,13 @@ mdbook build docs                                       # needs mdbook from bin.
 
 * **It only works once the branch has been provisioned.** Inside the sandbox
   `cargo vendor` cannot create it; the `sandbox-vendor` workflow on `main` (or
-  `scripts/provision_sandbox_vendor.sh` on any host with network) does. It has
-  run: `origin/sandbox-vendor` was created by the workflow run on `main` at
-  `3cdf25c` (2026-12-15) and serves the five files for the current lockfile.
-  (`git ls-remote origin sandbox-vendor` shows its commit; the bootstrap prints
-  a clear note when a branch is missing and does not pretend to succeed.)
+  `scripts/provision_sandbox_vendor.sh` on any host with network) does. As
+  checked on 2026-12-17, `origin/sandbox-vendor` pointed to `a76f7eb`, published
+  by [successful workflow run 49753265698](https://github.com/jtanori/rust-admin/actions/runs/49753265698)
+  from `main` @ `a35be4c`. Its `Cargo.lock.sha256` matched this checkout
+  (`9994440a08e7…`) and it served all five artifacts. Check the live tip with
+  `git ls-remote origin sandbox-vendor`; the bootstrap does this and prints a
+  clear note when a branch is missing instead of pretending provisioning worked.
 * **`bin.tar.gz` is executable code from a branch you choose to trust** — it is
   hash-checked against `sha256sum.txt`, but the hashes live in the same branch.
   Only point `VENDOR_REMOTE`/`VENDOR_BRANCH` at a repo you control.
@@ -438,17 +443,18 @@ archive rejection, and `cargo build --offline` resolving both a registry crate
 (hand-built vendor dir with `.cargo-checksum.json`) and a git dependency from
 the shipped snippet.
 
-**Exercised for real on `main`** (after the `sandbox-vendor` workflow published
-the branch, `main` @ `3cdf25c`): CI ran `cargo vendor --locked` over the
-336-crate lockfile and the publish job's verify step passed; in a fresh sandbox
-the bootstrap fetched the branch (13 s), installed all five tools and then, all
-offline: `cargo check --workspace --locked`, `cargo check --target
-wasm32-unknown-unknown -p crm-demo`, `cargo clippy --workspace --all-targets
--- -D warnings`, `cargo test --workspace` (201 passed), `trunk build` in
-`examples/crm-demo` (2m21s), `mdbook build docs` (0.2 s) and
-`CARGO_NET_OFFLINE=true ./scripts/verify.sh` (4m14s, "all checks passed").
-`mdbook build` needed a one-line `docs/book.toml` fix (`edition = "2021"` moved
-from `[book]` to `[rust]`; mdbook 0.5.4 rejects it in `[book]`).
+**Revalidated in the restricted sandbox on 2026-12-17:**
+`./scripts/bootstrap_rust_npm.sh --restricted --env` installed Rust 1.99.0
+(npm fallback from the repo's 1.99.1 pin), fetched `sandbox-vendor` tip
+`a76f7eb`, verified the archive checksums and matching `Cargo.lock` hash, and
+installed `trunk`, `wasm-bindgen`, `wasm-bindgen-test-runner`, `mdbook`, and
+`cargo-nextest`. The branch carries vendored crates and these add-on tools; the
+core `rustc`/`cargo` components come from npm, not from the branch. With the
+branch's vendor source configured, `CARGO_NET_OFFLINE=true ./scripts/verify.sh`
+passed: formatting, clippy with warnings denied, workspace tests (403 passed),
+the wasm32 check, and `mdbook build docs`. The phase-0 audit's extra `cargo
+metadata --locked --no-deps` and `cargo check --locked --workspace --all-targets`
+also passed.
 
 ## 3. What is blocked, and why
 
@@ -494,11 +500,13 @@ pulled it, fmt/clippy/test can run with `--offline`; the wasm check
 
 ### 3.3 Baseline state
 
-On `main` at `3cdf25c` (2026-12-15) `cargo fmt --all --check` is **clean** (0
-hunks) and `CARGO_NET_OFFLINE=true ./scripts/verify.sh` passes end-to-end after
-the bootstrap fetched `sandbox-vendor` (fmt → clippy `-D warnings` → test →
-wasm32 check → `mdbook build docs`; mdbook is skipped with a note if it is not
-on `PATH`). So any fmt/clippy/test failure you see is almost certainly yours.
+Revalidated on 2026-12-17 against this checkout's `Cargo.lock` and
+`sandbox-vendor` tip `a76f7eb`: `cargo fmt --all --check` is **clean** (0
+hunks), and `CARGO_NET_OFFLINE=true ./scripts/verify.sh` passes end-to-end
+(fmt → clippy `-D warnings` → workspace tests → wasm32 check → `mdbook build
+docs`). The phase-0 audit's additional `cargo metadata --locked --no-deps` and
+`cargo check --locked --workspace --all-targets` passed too. Treat these as the
+known-green baseline for this snapshot; investigate failures after local edits.
 CI (`.github/workflows/ci.yml`) runs the same gate plus a dedicated `mdbook
 build` job, so a broken `docs/book.toml` or `SUMMARY.md` fails review instead of
 shipping.

@@ -53,6 +53,13 @@ cargo run --release -p crm-server
 cd examples/crm-demo && trunk serve --open
 ```
 
+For the restricted Arena/E2B sandbox (no Rust preinstalled and crates.io
+blocked), use `eval "$(./scripts/bootstrap_rust_npm.sh --env)"` instead. It
+installs Rust components from npm and, when published, fetches vendored crates
+and prebuilt CLI tools from the `sandbox-vendor` branch. See [Rust in the agent
+sandbox](docs/src/recipes/agent-sandbox-toolchain.md) for the full provisioning
+and offline verification steps.
+
 Or run both with `./scripts/dev.sh`, and the full gate with `./scripts/verify.sh`.
 
 The frontend talks to `http://127.0.0.1:3000/api`. If the backend is not running it
