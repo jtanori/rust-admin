@@ -127,7 +127,10 @@ palette):
 > restore the previous mode, preset, radius and font scale. Export from a
 > freshly loaded tab (reload first): the export snapshot shows what that
 > page is displaying, so a tab that has been open since before another
-> tab's save may show an older painted theme than storage holds.
+> tab's save may show an older painted theme than storage holds. If a
+> theme save *failed* (storage rejected the write), the choice lives only
+> in this session — export from the current tab **before** reloading,
+> because a reload discards it.
 
 The panel is styled entirely with semantic Tailwind tokens mapped to CSS
 custom properties (`surface`, `panel`, `muted`, `line`, `ink`, `subtle`,

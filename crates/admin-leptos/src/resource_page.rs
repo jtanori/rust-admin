@@ -641,8 +641,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             // exact (auto widths are unknowable to pure layout math).
             // Resolve it against the freshest stored layout first, so the
             // mounted grid and the saved layout agree on one value (a width
-            // another tab saved wins; a Reset's fallback is adopted).
-            let fresh_width = admin_ui::preferences::commit_base()
+            // another tab saved wins; a Reset's fallback is adopted). A
+            // non-reconciling read: choosing the width is not a write, so
+            // it must not retire a pending resize — reconciliation stays
+            // in the save path when the pin actually changes the record.
+            let fresh_width = admin_ui::preferences::observe_base()
                 .column_layout_for(T::RESOURCE_NAME)
                 .widths
                 .get(&key)

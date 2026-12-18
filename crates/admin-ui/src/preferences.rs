@@ -734,12 +734,20 @@ pub fn commit_base() -> WorkspacePreferences {
 /// is retired, no baseline is rebased, no working copy is advanced.
 /// Read-only consumers — the theme export, an import that may still fail
 /// validation — must not consume a pending resize just because they
-/// looked at the record; only a real save reconciles.
+/// looked at the record; only a real save reconciles. The one thing a
+/// read does record is the observation itself: seeing a valid record
+/// latches `record_seen`, so a later removal is recognised as an
+/// observed removal (and its deferred edits cancelled by the next
+/// save) rather than as a key that never existed.
 pub fn observe_base() -> WorkspacePreferences {
-    let state = session()
-        .read()
+    let mut state = session()
+        .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    observe_from(read_stored(), &state)
+    let stored = read_stored();
+    if let StoredState::Record(_) = &stored {
+        state.record_seen = true;
+    }
+    observe_from(stored, &state)
 }
 
 /// [`observe_base`] against an explicit storage read, kept separate so

@@ -1040,23 +1040,22 @@ fn preferences_section(
                                 // unrelated later save cannot persist it —
                                 // or clear a pending edit while adopting it.
                                 if provided.is_some_and(|controller| !controller.persists()) {
-                                    // Session-only: paint and mirror, never
-                                    // reconcile a pending grid edit.
-                                    let base = crate::preferences::observe_base();
-                                    let mut next = base.clone();
-                                    // Apply to the live controller (translations
-                                    // and `<html lang>`), storing only the id it
-                                    // accepted so the selector matches the
-                                    // active language — no storage write.
+                                    // Session-only: apply the language to the
+                                    // live controller (translations and
+                                    // `<html lang>`) and mirror only the
+                                    // accepted id into the panel signal's
+                                    // locale. No storage write, no theme
+                                    // repaint — another tab's saved theme
+                                    // and any session accent override stay
+                                    // untouched, and no pending edit is
+                                    // reconciled.
                                     let accepted = Locale::from_id_or_language(&locale)
                                         .filter(|parsed| i18n.set_locale_ephemeral(*parsed))
                                         .map(|parsed| parsed.id().to_string())
                                         .unwrap_or_else(|| {
                                             i18n.current_untracked().id().to_string()
                                         });
-                                    next.locale = accepted;
-                                    apply_preferences(&next);
-                                    preferences.set(next);
+                                    preferences.update(|prefs| prefs.locale = accepted);
                                     return;
                                 }
                                 explicit_locale.set(Some(locale.clone()));
