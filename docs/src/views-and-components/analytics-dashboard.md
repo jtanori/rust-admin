@@ -128,13 +128,16 @@ GET /api/{resource}/_meta/aggregate?group_by=status&date_field=placed_on&bucket=
   requires authentication in session mode.
 * Emits the existing per-resource `x-admin-backend-generation` header (just like
   `list`, `get_many`, and `get_one`). The header alone does not prevent a direct
-  HTTP client from combining responses across a backend swap: clients that batch
-  multiple requests must compare `x-admin-backend-generation` across responses
-  and discard or retry on mismatch (`RestDataProvider` advances `source_epoch()`
-  when a previously observed resource's generation changes). Router-wide atomic
-  profile activation, a cross-resource profile generation header, router-scoped
-  SSE invalidation, and generation-guarded writes are tracked separately in
-  issue `#63`.
+  HTTP client from combining responses across a backend swap: clients making
+  multiple requests to the **same resource** should compare
+  `x-admin-backend-generation` across those responses and discard or retry on
+  mismatch (`RestDataProvider` advances `source_epoch()` when a previously
+  observed resource's generation changes). Because each resource tracks its own
+  generation token independently, comparing tokens from *different* resources
+  will not match and cannot establish cross-resource consistency across a
+  profile switch; router-wide atomic profile activation, a cross-resource
+  profile generation header, router-scoped SSE invalidation, and
+  generation-guarded writes are tracked separately in issue `#63`.
 * Returns contiguous trailing `day`, `week` (Monday-anchored), or `month` buckets
   (default `30`, capped at `366`), top `50` groups sorted by count descending with
   `groups_truncated` for any remainder, and `unparsed_dates` for skipped rows.
