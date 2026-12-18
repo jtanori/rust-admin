@@ -18,8 +18,11 @@ jobs:
             const body = context.payload.pull_request.body || "";
             const missing = [];
 
-            if (!/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#\d+\b/i.test(body)) {
-              missing.push('a linked issue (for example "Closes #11")');
+            const linkedIssue =
+              /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+|(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+)\b/i;
+
+            if (!linkedIssue.test(body)) {
+              missing.push('a linked issue (for example "Closes #11", "Closes owner/repo#11", or an issue URL)');
             }
 
             const sections = [
