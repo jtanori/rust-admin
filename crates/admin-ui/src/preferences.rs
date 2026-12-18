@@ -101,6 +101,7 @@ enum PendingField {
     View(String),
 }
 
+#[derive(Clone)]
 struct SessionState {
     current: WorkspacePreferences,
     last_persisted: WorkspacePreferences,
@@ -648,7 +649,17 @@ pub fn commit_base() -> WorkspacePreferences {
     let mut state = session()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let stored = match read_stored() {
+    reconcile_into(&mut state, read_stored())
+}
+
+/// Reconcile `state` against one storage read: cancel an observed
+/// removal, retire superseded widths, rebase the baseline, advance the
+/// working copy — returning the record the session now builds on.
+/// Split out of [`commit_base`] so [`commit_base_if_changed`] can plan
+/// the same reconciliation on a clone and install it only when a write
+/// follows.
+fn reconcile_into(state: &mut SessionState, stored: StoredState) -> WorkspacePreferences {
+    let stored = match stored {
         // Unreadable storage: build on the session copy (round-2 finding)
         // rather than resetting to defaults.
         StoredState::Unavailable => return state.current.clone(),
@@ -728,6 +739,34 @@ pub fn commit_base() -> WorkspacePreferences {
     );
     state.current = merged.clone();
     merged
+}
+
+/// Reconcile against ONE storage read and build the candidate from that
+/// same snapshot: the reconciled session (retirements, rebases, the
+/// observation latch) is installed only when the candidate differs —
+/// only when the handler will actually attempt the write. A no-op
+/// action therefore reads storage without consuming a pending edit it
+/// did not write, and the probe/reconcile double-read race closes: one
+/// read serves both the decision and the write.
+///
+/// Returns `(base, next, extra)` when a write should be attempted;
+/// `extra` carries caller-side values the builder computed alongside
+/// the record (pin deltas, order flags).
+pub fn commit_base_if_changed<T>(
+    build: impl FnOnce(&WorkspacePreferences) -> (WorkspacePreferences, T),
+) -> Option<(WorkspacePreferences, WorkspacePreferences, T)> {
+    let mut state = session()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Plan on a clone: nothing is installed unless a write follows.
+    let mut planned = state.clone();
+    let base = reconcile_into(&mut planned, read_stored());
+    let (next, extra) = build(&base);
+    if next == base {
+        return None;
+    }
+    *state = planned;
+    Some((base, next, extra))
 }
 
 /// The freshest record WITHOUT reconciling the session: no deferred edit
@@ -1017,6 +1056,28 @@ mod tests {
     use super::*;
     use admin_core::config::GridDensity;
     use admin_core::theme::ThemeMode;
+
+    #[test]
+    fn an_unchanged_candidate_installs_no_reconciliation() {
+        // A no-op action must not consume a pending edit it did not
+        // write: an unchanged candidate returns None and installs
+        // nothing — the marker stays eligible for the real save.
+        let marker = HashSet::from([PendingField::ColumnWidth(
+            "customers".to_string(),
+            "email".to_string(),
+        )]);
+        with_session(|state| {
+            state.pending = marker.clone();
+            state.current = WorkspacePreferences::default();
+            state.last_persisted = WorkspacePreferences::default();
+            state.record_seen = false;
+        });
+
+        let planned = commit_base_if_changed(|base| (base.clone(), ()));
+
+        assert!(planned.is_none());
+        with_session(|state| assert_eq!(state.pending, marker));
+    }
 
     #[test]
     fn observe_from_never_reconciles_the_session() {

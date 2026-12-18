@@ -693,20 +693,20 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             density_hydrated = true;
             return;
         }
-        // Probe first: storage already holding this density means the
-        // click was a no-op — no write, so no reconciling read.
-        if admin_ui::preferences::observe_base().density == now {
+        // One storage read serves the decision and the write: a no-op
+        // click installs no reconciliation, so a pending edit it did not
+        // write stays eligible for retry.
+        let Some((base, next, ())) = admin_ui::preferences::commit_base_if_changed(|base| {
+            let mut next = base.clone();
+            next.density = now;
+            (next, ())
+        }) else {
             return;
-        }
-        let base = admin_ui::preferences::commit_base();
-        let mut next = base.clone();
-        next.density = now;
-        if next != base {
-            admin_ui::preferences::mark_pending(&base, &next);
-            if !persist_preferences(&next) {
-                // Storage can be unavailable (private mode); the UI keeps
-                // working, it just will not survive a reload.
-            }
+        };
+        admin_ui::preferences::mark_pending(&base, &next);
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
     let previous_hidden = RwSignal::new(hidden_columns.get_untracked());
@@ -739,20 +739,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             next.set_hidden_columns(T::RESOURCE_NAME, list);
             next
         };
-        // Probe first: if the store already holds this membership the
-        // change was a no-op — no write, so no reconciling read.
-        let observed = admin_ui::preferences::observe_base();
-        if apply_changed(&observed) == observed {
+        // One storage read for decision and write: a no-op membership
+        // change installs no reconciliation — a pending edit it did not
+        // write stays eligible.
+        let Some((base, next, ())) =
+            admin_ui::preferences::commit_base_if_changed(|base| (apply_changed(base), ()))
+        else {
             return;
-        }
-        let base = admin_ui::preferences::commit_base();
-        let next = apply_changed(&base);
-        if next != base {
-            admin_ui::preferences::mark_pending(&base, &next);
-            if !persist_preferences(&next) {
-                // Storage can be unavailable (private mode); the UI keeps
-                // working, it just will not survive a reload.
-            }
+        };
+        admin_ui::preferences::mark_pending(&base, &next);
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
     Effect::new(move |_| {
@@ -880,50 +878,47 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 .collect();
 
             next.set_column_layout(T::RESOURCE_NAME, merged_layout);
-            (next, newly_pinned, removed_pins, explicit_order_edit)
+            (next, (newly_pinned, removed_pins, explicit_order_edit))
         };
-        // Probe with a non-reconciling read: only an action whose result
-        // the store does not already hold is intent to write — a no-op
-        // click must not reconcile (and retire) anything.
-        let observed = admin_ui::preferences::observe_base();
-        let (probe, ..) = build(&observed);
-        if probe == observed {
+        // One storage read serves the decision and the write: the
+        // candidate is built from the same snapshot the reconciliation
+        // plans against, and a no-op click installs no reconciliation —
+        // a pending edit it did not write stays eligible.
+        let Some((base, next, (newly_pinned, removed_pins, explicit_order_edit))) =
+            admin_ui::preferences::commit_base_if_changed(build)
+        else {
             if let Some(mut slot) = previous_layout.try_write_value() {
                 *slot = layout;
             }
             return;
-        }
-        let base = admin_ui::preferences::commit_base();
-        let (next, newly_pinned, removed_pins, explicit_order_edit) = build(&base);
+        };
         if let Some(mut slot) = previous_layout.try_write_value() {
             *slot = layout;
         }
-        if next != base {
-            admin_ui::preferences::mark_pending(&base, &next);
-            // A pin's fallback width (the fresh layout had none) is written
-            // but never owned: an explicit resize marker predating the pin
-            // keeps retrying, while the fallback must not overwrite a width
-            // another tab saves later.
-            for pin in &newly_pinned {
-                admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
-                if !base
-                    .column_layout_for(T::RESOURCE_NAME)
-                    .widths
-                    .contains_key(pin)
-                {
-                    admin_ui::preferences::clear_column_width_marker(T::RESOURCE_NAME, pin);
-                }
+        admin_ui::preferences::mark_pending(&base, &next);
+        // A pin's fallback width (the fresh layout had none) is written
+        // but never owned: an explicit resize marker predating the pin
+        // keeps retrying, while the fallback must not overwrite a width
+        // another tab saves later.
+        for pin in &newly_pinned {
+            admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
+            if !base
+                .column_layout_for(T::RESOURCE_NAME)
+                .widths
+                .contains_key(pin)
+            {
+                admin_ui::preferences::clear_column_width_marker(T::RESOURCE_NAME, pin);
             }
-            for pin in &removed_pins {
-                admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
-            }
-            if explicit_order_edit {
-                admin_ui::preferences::mark_column_order_edit(T::RESOURCE_NAME);
-            }
-            if !persist_preferences(&next) {
-                // Storage can be unavailable (private mode); the UI keeps
-                // working, it just will not survive a reload.
-            }
+        }
+        for pin in &removed_pins {
+            admin_ui::preferences::mark_pin_edit(T::RESOURCE_NAME, pin);
+        }
+        if explicit_order_edit {
+            admin_ui::preferences::mark_column_order_edit(T::RESOURCE_NAME);
+        }
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
     let mut view_initialised = false;
@@ -936,26 +931,26 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             view_initialised = true;
             return;
         }
-        // Probe first: re-selecting the stored view is a no-op — no
-        // write, so no reconciling read.
-        let observed = admin_ui::preferences::observe_base();
-        let mut probe = observed.clone();
-        probe.set_view(T::RESOURCE_NAME, storage_key);
-        if probe == observed {
+        // One storage read for decision and write: re-selecting the
+        // stored view installs no reconciliation — nothing written,
+        // nothing retired.
+        let Some((base, next, ())) = admin_ui::preferences::commit_base_if_changed(|base| {
+            let mut next = base.clone();
+            next.set_view(T::RESOURCE_NAME, storage_key);
+            (next, ())
+        }) else {
             return;
-        }
-        let base = admin_ui::preferences::commit_base();
-        let mut next = base.clone();
-        next.set_view(T::RESOURCE_NAME, storage_key);
-        if next != base {
-            admin_ui::preferences::mark_pending(&base, &next);
-            if next.view_for(T::RESOURCE_NAME) != base.view_for(T::RESOURCE_NAME) {
-                admin_ui::preferences::mark_view_edit(T::RESOURCE_NAME);
-            }
-            if !persist_preferences(&next) {
-                // Storage can be unavailable (private mode); the UI keeps
-                // working, it just will not survive a reload.
-            }
+        };
+        admin_ui::preferences::mark_pending(&base, &next);
+        // The effect only writes on an explicit selection: mark it even
+        // when the resolved view equals the default — a missing entry
+        // being created resolves to `grid` on both sides — so a failed
+        // save can retry the choice instead of adopting another tab's
+        // later view.
+        admin_ui::preferences::mark_view_edit(T::RESOURCE_NAME);
+        if !persist_preferences(&next) {
+            // Storage can be unavailable (private mode); the UI keeps
+            // working, it just will not survive a reload.
         }
     });
     let revisions = RwSignal::new(Vec::<(u64, RecordRevision<T>)>::new());

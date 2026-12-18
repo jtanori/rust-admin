@@ -255,8 +255,17 @@ fn ensure_system_theme_watch() {
                     paint(&preferences);
                 }
             });
-        let _ = query.add_event_listener_with_callback("change", listener.as_ref().unchecked_ref());
-        listener.forget();
+        if query
+            .add_event_listener_with_callback("change", listener.as_ref().unchecked_ref())
+            .is_ok()
+        {
+            listener.forget();
+        } else {
+            // Registration failed: release the latch so a later apply
+            // retries instead of leaving System tracking dead for the
+            // session (an OS flip would go unapplied until reload).
+            WATCHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
