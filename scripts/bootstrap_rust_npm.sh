@@ -193,9 +193,14 @@ setup_branch_artifacts() {
     [ -f "$bin_marker" ] && have_bins=1
   fi
 
-  # Probe the branch without touching the working tree.
-  local branch_sha
-  branch_sha="$(git -C "$ROOT" ls-remote --heads "$remote" "$branch" 2>/dev/null | awk 'NR==1{print $1}')"
+  # Probe the branch without touching the working tree. This is an optional
+  # refresh: a network failure must not prevent the already-installed toolchain
+  # from being made available through the PATH export below.
+  local branch_sha="" branch_probe_failed=0
+  if ! branch_sha="$(git -C "$ROOT" ls-remote --heads "$remote" "$branch" 2>/dev/null | awk 'NR==1{print $1}')"; then
+    branch_sha=""
+    branch_probe_failed=1
+  fi
   if [ -z "$branch_sha" ]; then
     if [ "$have_vendor" = 1 ]; then
       write_cargo_config "$dest/vendor" "$dest/cargo-vendor-config.toml" || true
@@ -204,8 +209,13 @@ setup_branch_artifacts() {
     if [ "$have_bins" = 1 ]; then
       say "prebuilt tools already installed in $PREFIX/bin"
     fi
-    say "note: no '$branch' branch on '$remote' — workspace crates/tools unavailable"
-    say "      (crates.io and GitHub releases are blocked; see docs/src/recipes/agent-sandbox-toolchain.md)"
+    if [ "$branch_probe_failed" = 1 ]; then
+      say "note: could not query '$branch' on '$remote'; skipping optional branch-artifact refresh"
+      say "      (Rust itself remains usable; uncached vendor/add-on tools require a reachable branch)"
+    else
+      say "note: no '$branch' branch on '$remote' — workspace crates/tools unavailable"
+      say "      (crates.io and GitHub releases are blocked; see docs/src/recipes/agent-sandbox-toolchain.md)"
+    fi
     return 0
   fi
 

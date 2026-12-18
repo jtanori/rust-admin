@@ -22,7 +22,7 @@ runs it in CI to keep the `sandbox-vendor` branch current (push to `main` /
 
 Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolchain.md`](docs/src/recipes/agent-sandbox-toolchain.md).
 
-### Environment facts (measured 2026-12-15, Debian 12, 2 vCPU, 4 GB)
+### Fresh-sandbox baseline (measured 2026-12-15, Debian 12, 2 vCPU, 4 GB)
 
 * **Installed:** `gcc`/`g++`/`make`, `node` 22, `npm`, `python3`, `git`, `gh`, `jq`. `sudo` is NOPASSWD.
 * **NOT installed:** `rustc`, `cargo`, `rustup`, `trunk`, `clang`, `lld`, `mold`, `pkg-config`, `cmake`, `docker`, `psql`, `sqlite3`, Chromium/Playwright. The platform prompt that claims these are available is wrong.
@@ -72,11 +72,15 @@ touches `Cargo.lock` / the scripts, or manual `workflow_dispatch`). The
 workflow installs the pinned tools with `taiki-e/install-action@v2`, runs the
 provisioner with `SKIP_IF_UNCHANGED=1`/`REQUIRE_BINS=1`, then re-installs the
 published branch in a simulated sandbox and runs `cargo check --workspace
---offline --locked`. It **has run on `main`**: `sandbox-vendor` exists and
-serves `vendor.tar.gz` (49.6 MB, 319 crates), `bin.tar.gz` (39.2 MB, all five
-tools), `cargo-vendor-config.toml`, `sha256sum.txt` and `Cargo.lock.sha256`
-matching `main`'s lockfile. If the branch is missing the bootstrap says so and
-nothing else changes. Note: vendoring is pinned to `Cargo.lock` — if you edit
+--offline --locked`. As checked 2026-12-17, `sandbox-vendor` tip `a76f7eb`
+(published by successful workflow run 49753265698 from `main` @ `a35be4c`)
+had a `Cargo.lock.sha256` matching this checkout (`9994440a08e7…`). It serves
+`vendor.tar.gz` (49.6 MB, 319 crates), `bin.tar.gz` (39.2 MB, all five
+add-on tools), `cargo-vendor-config.toml`, `sha256sum.txt` and
+`Cargo.lock.sha256`. The branch does **not** contain `rustc`/`cargo`; the
+bootstrap installs those from npm, then uses the branch for vendored crates and
+add-on binaries. If the branch is missing the bootstrap says so and nothing
+else changes. Note: vendoring is pinned to `Cargo.lock` — if you edit
 dependencies, the pairing is invalid and you are back to needing CI (or a
 `workflow_dispatch` of `sandbox-vendor` once the change is on `main`). Full
 protocol and caveats: `docs/src/recipes/agent-sandbox-toolchain.md` §2.9.
@@ -98,5 +102,5 @@ for you; do the same if you install by hand.
 ### Caveats when using the npm toolchain
 
 * The repo pins Rust **1.99.1** in `rust-toolchain.toml`; npm publishes **1.99.0**. The script auto-falls back. `cargo` here is a direct binary (no rustup shim), so it will not try to download the pinned version.
-* The install lives in `~/.rust-<version>` (override with `RUST_PREFIX=...`) — **outside the repo, so it is not persisted between sandbox sessions.** Re-run the bootstrap at the start of each session (~30 s, re-downloads ~250 MB); within a session it persists across tool calls.
-* Known baseline: `cargo fmt --all --check` is **clean** (0 hunks) on `main` at `3cdf25c`; `scripts/verify.sh` passes offline after the bootstrap. If fmt reports hunks, they came from your edit.
+* The install lives in `~/.rust-<version>` (override with `RUST_PREFIX=...`) — **outside the repo, so it is not persisted between sandbox sessions.** Bootstrap at the start of each session (~30 s, re-downloads ~250 MB). The `eval`-printed `PATH` applies only to its current shell: run it from the repo root in every new terminal/shell, or for the current npm fallback use `export PATH="$HOME/.rust-1.99.0/bin:$PATH"`. If you installed with a custom `RUST_PREFIX`, set it again in the new shell before adding it to `PATH`, e.g. `export RUST_PREFIX=/tmp/rust; export PATH="$RUST_PREFIX/bin:$PATH"`. The installed files remain available across shells within the same sandbox session.
+* Last verified baseline (2026-12-17): `sandbox-vendor` tip `a76f7eb` matched the lockfile; `CARGO_NET_OFFLINE=true ./scripts/verify.sh` and the phase-0 audit's extra metadata/workspace check passed, with `cargo fmt --all --check` clean (0 hunks). If fmt reports hunks after an edit, investigate them as part of that change.

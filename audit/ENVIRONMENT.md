@@ -1,14 +1,10 @@
 # Baseline Verification Environment
-
-- Date (UTC): 2026-12-15 03:44:33Z
-- Git commit: 85873f7f5ff26ac5b306ce4b0fdb579460f38583
-- Working tree changes: 6
-- OS / arch: Darwin 24.6.0 x86_64
-- Rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
-- Cargo: cargo 1.99.1 (5f94df478 2026-08-27)
-- wasm32 target: 1 installed
-- Trunk: trunk 0.22.2
-- Node: v22.23.1
-- Docker: Docker version 25.0.5, build 5dc9bcc
-- CPUs: 4
-- Memory: 8 GB
+- Date (UTC): 2026-12-18 00:09:01Z
+- Git Branch: arena/657dd67a-rust-admin
+- Git Commit: b46b0d0f337e558708c5956f8ae995778134804b
+- Git Dirty Entries: 8
+- OS / Arch: Linux 6.1.158+ x86_64
+- Rustc Version: rustc 1.99.0 (b940084d7 2026-09-28)
+- Cargo Version: cargo 1.99.0 (5f94df478 2026-08-27)
+- Rust provisioning: npm components via scripts/bootstrap_rust_npm.sh; sandbox-vendor artifacts verified against Cargo.lock
+- GitHub CLI: gh version 2.23.0 (2023-02-27 Debian 2.23.0+dfsg1-1)
