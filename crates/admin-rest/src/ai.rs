@@ -109,7 +109,7 @@ impl RestAiProvider {
         });
 
         // Use a single async block for both error and success paths
-        let fut = async {
+        let fut = async move {
             let recv_result = rx.await;
             let response = match recv_result {
                 Ok(Ok(response)) => response,
