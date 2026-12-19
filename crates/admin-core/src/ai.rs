@@ -185,8 +185,10 @@ impl AiProvider for LocalDeterministicProvider {
         // Only return a suggestion when explicitly provided in context.
         let suggestion = params
             .context
-            .and_then(|ctx| ctx.get("suggestion").cloned())
-            .and_then(|v| v.as_str().map(str::to_owned))
+            .as_ref()
+            .and_then(|ctx| ctx.get("suggestion"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
             .unwrap_or_default();
 
         Ok(AiCompletionResult {
@@ -216,11 +218,12 @@ impl AiProvider for LocalDeterministicProvider {
 /// first letter of each sentence, ensure terminal punctuation.
 fn normalize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let chars = text.chars();
+    let mut chars = text.chars().peekable();
     let mut after_sentence_end = true;
     let mut last_was_space = false;
 
-    for ch in chars {
+    #[allow(clippy::while_let_on_iterator)]
+    while let Some(ch) = chars.next() {
         if ch.is_whitespace() {
             if !last_was_space && !out.is_empty() {
                 out.push(' ');
@@ -230,7 +233,20 @@ fn normalize_text(text: &str) -> String {
         }
 
         let ch = if after_sentence_end && ch.is_alphabetic() {
-            ch.to_uppercase().next().unwrap_or(ch)
+            // Use full uppercase mapping to preserve multi-char mappings (e.g., "ﬃ" -> "FFI")
+            let upper: String = ch.to_uppercase().collect();
+            if upper.len() > 1 {
+                // Push all characters from the uppercase mapping
+                for upper_ch in upper.chars() {
+                    out.push(upper_ch);
+                }
+                last_was_space = false;
+                // After pushing uppercase mapping, we're no longer at sentence start for subsequent chars
+                after_sentence_end = false;
+                continue;
+            } else {
+                upper.chars().next().unwrap_or(ch)
+            }
         } else {
             ch
         };

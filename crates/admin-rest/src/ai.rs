@@ -79,6 +79,8 @@ impl RestAiProvider {
     }
 
     fn url(&self, path: &str) -> String {
+        // Trim leading slash from path to avoid double slash in URL
+        let path = path.trim_start_matches('/');
         format!("{}/_admin/ai/{}", self.base_url, path)
     }
 
@@ -124,22 +126,39 @@ impl RestAiProvider {
                             result_tx.send(Err(AiError::InvalidRequest("forbidden".to_string())));
                         return;
                     }
-                    if response.status() == 503 {
-                        let _ = result_tx.send(Err(AiError::NotConfigured));
-                        return;
-                    }
-                    if response.status() == 502 {
-                        let _ = result_tx.send(Err(AiError::Upstream("bad gateway".to_string())));
-                        return;
-                    }
+
+                    // For other error statuses, try to parse error from response body first
                     if !response.ok() {
                         let status = response.status();
                         let text = response
                             .text()
                             .await
                             .unwrap_or_else(|_| "unknown error".to_string());
-                        let _ = result_tx
-                            .send(Err(AiError::Provider(format!("HTTP {status}: {text}"))));
+
+                        // Try to parse error code from response body (format: "CODE: message")
+                        let error = if let Some((code, msg)) = text.split_once(": ") {
+                            match code {
+                                "NOT_CONFIGURED" => AiError::NotConfigured,
+                                "RATE_LIMITED" => AiError::RateLimited,
+                                "TIMEOUT" => AiError::Timeout,
+                                "UPSTREAM_ERROR" => AiError::Upstream(msg.to_string()),
+                                "INVALID_REQUEST" => AiError::InvalidRequest(msg.to_string()),
+                                "UNAUTHORIZED" => AiError::Unauthorized,
+                                "PROVIDER_ERROR" => AiError::Provider(msg.to_string()),
+                                _ => AiError::Provider(format!("HTTP {status}: {text}")),
+                            }
+                        } else {
+                            // Fallback to status-based mapping
+                            match status {
+                                503 => AiError::NotConfigured,
+                                502 => AiError::Upstream("bad gateway".to_string()),
+                                429 => AiError::RateLimited,
+                                408 => AiError::Timeout,
+                                _ => AiError::Provider(format!("HTTP {status}: {text}")),
+                            }
+                        };
+
+                        let _ = result_tx.send(Err(error));
                         return;
                     }
 

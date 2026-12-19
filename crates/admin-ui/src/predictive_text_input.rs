@@ -172,6 +172,9 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         completion_error: RwSignal::new(None),
     };
 
+    // Track the last value we set ourselves to detect external changes
+    let last_known_value = RwSignal::new(String::new());
+
     // Generate a unique ID for the input if not provided
     let input_id = id.unwrap_or_else(|| {
         use crate::input::next_control_id;
@@ -182,12 +185,31 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     let error_id = format!("{}-error", input_id);
     let error_id_for_aria = error_id.clone();
 
+    // Effect: advance generation when value changes externally (parent updates)
+    // This discards any pending completions for stale values
+    Effect::watch(
+        move || value.get(),
+        move |new_value, _, _| {
+            if new_value != &last_known_value.get_untracked() {
+                // External change detected - advance generation to cancel pending requests
+                state.suggestion_generation.update(|g| *g += 1);
+                state.suggestion.set(String::new());
+                state.completion_error.set(None);
+                state.is_completing.set(false);
+            }
+            last_known_value.set(new_value.clone());
+        },
+        true, // defer to avoid triggering on initial render
+    );
+
     // Handle input changes
     let on_input_handler = {
         let state = state.clone();
         let provider = provider.clone();
 
         Callback::new(move |new_value: String| {
+            // Update last_known_value BEFORE setting value to prevent effect from treating this as external
+            last_known_value.set(new_value.clone());
             value.set(new_value.clone());
             on_input.run(new_value.clone());
             state.suggestion.set(String::new());
@@ -262,27 +284,36 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     let on_keydown = {
         let suggestion = state.suggestion;
         move |ev: web_sys::KeyboardEvent| {
-            if ev.key() == "Tab" && !suggestion.get_untracked().is_empty() {
+            if ev.key() == "Tab" && !ev.shift_key() && !suggestion.get_untracked().is_empty() {
                 ev.prevent_default();
                 let current = value.get_untracked();
                 let sugg = suggestion.get_untracked();
                 let new_value = format!("{}{}", current, sugg);
+                // Update last_known_value BEFORE setting value to prevent effect from treating this as external
+                last_known_value.set(new_value.clone());
                 value.set(new_value.clone());
                 on_input.run(new_value);
                 suggestion.set(String::new());
             } else if ev.key() == "Escape" {
                 suggestion.set(String::new());
+                // Advance generation to cancel any pending completion request
+                state.suggestion_generation.update(|g| *g += 1);
             }
         }
     };
 
-    // Handle explicit "Improve" action
+    // Handle explicit "Improve" action with generation tracking
     let provider_for_improve = provider.clone();
     let state_for_improve = state.clone();
+    let last_known_value_for_improve = last_known_value;
 
     let improve_action = leptos::prelude::Action::new(move |_: &()| {
         let provider = provider_for_improve.clone();
         let state = state_for_improve.clone();
+        let last_known_value = last_known_value_for_improve;
+        // Capture the generation at the time the improve action starts
+        let generation = state.suggestion_generation.get_untracked() + 1;
+        state.suggestion_generation.set(generation);
 
         async move {
             let current_value = value.get_untracked();
@@ -291,13 +322,19 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             let result =
                 request_improvement(provider, current_value, max_size, context, prompt_generator)
                     .await;
-            match result {
-                Ok(improved) => {
-                    value.set(improved.text.clone());
-                    on_input.run(improved.text);
-                }
-                Err(error) => {
-                    state.completion_error.set(Some(error.to_string()));
+
+            // Only apply if this is still the latest generation (no newer edits)
+            if state.suggestion_generation.get_untracked() == generation {
+                match result {
+                    Ok(improved) => {
+                        // Update last_known_value BEFORE setting value to prevent effect from treating this as external
+                        last_known_value.set(improved.text.clone());
+                        value.set(improved.text.clone());
+                        on_input.run(improved.text);
+                    }
+                    Err(error) => {
+                        state.completion_error.set(Some(error.to_string()));
+                    }
                 }
             }
             state.is_improving.set(false);
@@ -305,9 +342,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     });
 
     let provider_for_button = provider.clone();
-    let show_improve_button = move || {
-        provider_for_button.is_some() && !readonly && !disabled && !state.is_improving.get()
-    };
+    let show_improve_button = move || provider_for_button.is_some() && !readonly && !disabled;
 
     // Build described_by for ARIA
     let aria_described_by = move || {
