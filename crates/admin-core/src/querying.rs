@@ -7,7 +7,7 @@
 
 use crate::resource::AdminResource;
 use crate::trash::{is_soft_deleted, TrashFilter};
-use crate::types::{GetListResult, RestListQuery, Sort, SortOrder};
+use crate::types::{GetListResult, RecordId, RestListQuery, Sort, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 
@@ -28,6 +28,34 @@ pub fn smart_cmp(a: &str, b: &str) -> Ordering {
     match (normalize_number(a), normalize_number(b)) {
         (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
         _ => a.cmp(b),
+    }
+}
+
+/// Preserve numeric-aware ordering for existing string IDs while comparing
+/// integer identities exactly. If numeric-aware comparison ties, use exact
+/// `u64` values when available and `RecordId`'s total order as the final
+/// tie-break so distinct identities cannot collapse onto one sort key.
+fn compare_record_ids(left: &RecordId, right: &RecordId) -> Ordering {
+    let ordering = match (left, right) {
+        (RecordId::Number(left), RecordId::Number(right)) => left.cmp(right),
+        _ => {
+            let left_raw = left.to_string();
+            let right_raw = right.to_string();
+            let ordering = smart_cmp(&left_raw, &right_raw);
+            if ordering.is_eq() {
+                match (RecordId::parse(&left_raw), RecordId::parse(&right_raw)) {
+                    (RecordId::Number(left), RecordId::Number(right)) => left.cmp(&right),
+                    _ => Ordering::Equal,
+                }
+            } else {
+                ordering
+            }
+        }
+    };
+    if ordering.is_eq() {
+        left.cmp(right)
+    } else {
+        ordering
     }
 }
 
@@ -154,9 +182,7 @@ pub fn apply_list_query_refs<'a, T: AdminResource>(
         filtered.sort_by(|left, right| {
             for sort in &sort_chain {
                 let ordering = if sort.field.as_str() == id_field {
-                    // `RecordId` orders `u64` values exactly and provides a
-                    // deterministic tie-break for every distinct identity.
-                    left.record_id().cmp(&right.record_id())
+                    compare_record_ids(&left.record_id(), &right.record_id())
                 } else {
                     smart_cmp(
                         &left.field_value(&sort.field),
@@ -623,6 +649,22 @@ mod tests {
                 1_000_000_000_000_000_000,
             ]
         );
+
+        // Keep the existing numeric-aware ordering for string IDs, while
+        // resolving large and mixed numeric representations exactly.
+        assert!(compare_record_ids(
+            &RecordId::String("2".into()),
+            &RecordId::String("10".into()),
+        )
+        .is_lt());
+        let lower = RecordId::Number(base);
+        let higher = RecordId::String((base + 1).to_string());
+        assert!(compare_record_ids(&higher, &lower).is_gt());
+        assert!(!compare_record_ids(
+            &RecordId::String("01".into()),
+            &RecordId::String("1".into()),
+        )
+        .is_eq());
     }
 
     #[test]
