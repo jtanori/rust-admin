@@ -7,7 +7,7 @@
 
 use crate::resource::AdminResource;
 use crate::trash::{is_soft_deleted, TrashFilter};
-use crate::types::{GetListResult, RecordId, RestListQuery, Sort, SortOrder};
+use crate::types::{GetListResult, RestListQuery, Sort, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 
@@ -28,166 +28,6 @@ pub fn smart_cmp(a: &str, b: &str) -> Ordering {
     match (normalize_number(a), normalize_number(b)) {
         (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
         _ => a.cmp(b),
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DecimalSortKey {
-    negative: bool,
-    /// Significant digits with leading and trailing zeroes removed.
-    digits: String,
-    /// Base-10 magnitude of the normalized value.
-    magnitude: i64,
-}
-
-impl DecimalSortKey {
-    fn zero() -> Self {
-        Self {
-            negative: false,
-            digits: "0".to_string(),
-            magnitude: 0,
-        }
-    }
-
-    fn is_zero(&self) -> bool {
-        self.digits == "0"
-    }
-}
-
-/// Parse a finite decimal into a canonical, arbitrary-precision sort key.
-/// The represented value is `digits * 10^exponent`; `magnitude` is retained
-/// so comparison does not need to allocate or use floating point.
-fn parse_decimal_sort_key(raw: &str) -> Option<DecimalSortKey> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches(['$', '#', '€', '£'])
-        .replace(',', "");
-    let (negative, unsigned) = match cleaned.as_bytes().first() {
-        Some(b'-') => (true, &cleaned[1..]),
-        Some(b'+') => (false, &cleaned[1..]),
-        _ => (false, cleaned.as_str()),
-    };
-    let (mantissa, explicit_exponent) = match unsigned.find(['e', 'E']) {
-        Some(index) => (&unsigned[..index], Some(&unsigned[index + 1..])),
-        None => (unsigned, None),
-    };
-    let exponent = match explicit_exponent {
-        Some(raw) => raw.parse::<i64>().ok()?,
-        None => 0,
-    };
-    let mut parts = mantissa.split('.');
-    let whole = parts.next().unwrap_or_default();
-    let fraction = parts.next().unwrap_or_default();
-    if parts.next().is_some()
-        || (whole.is_empty() && fraction.is_empty())
-        || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-
-    let mut digits = String::with_capacity(whole.len() + fraction.len());
-    digits.push_str(whole);
-    digits.push_str(fraction);
-    let fractional_digits = i64::try_from(fraction.len()).ok()?;
-    let mut exponent = exponent.checked_sub(fractional_digits)?;
-    let Some(first_nonzero) = digits.find(|character| character != '0') else {
-        return Some(DecimalSortKey::zero());
-    };
-    digits.drain(..first_nonzero);
-    while digits.ends_with('0') {
-        digits.pop();
-        exponent = exponent.checked_add(1)?;
-    }
-    let magnitude = i64::try_from(digits.len()).ok()?.checked_add(exponent)?;
-    Some(DecimalSortKey {
-        negative,
-        digits,
-        magnitude,
-    })
-}
-
-fn compare_decimal_sort_keys(left: &DecimalSortKey, right: &DecimalSortKey) -> Ordering {
-    match (left.is_zero(), right.is_zero()) {
-        (true, true) => return Ordering::Equal,
-        (true, false) => {
-            return if right.negative {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
-        (false, true) => {
-            return if left.negative {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
-        }
-        (false, false) => {}
-    }
-    if left.negative != right.negative {
-        return if left.negative {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-    }
-
-    let mut ordering = left.magnitude.cmp(&right.magnitude);
-    if ordering.is_eq() {
-        let length = left.digits.len().max(right.digits.len());
-        for index in 0..length {
-            let left_digit = left.digits.as_bytes().get(index).copied().unwrap_or(b'0');
-            let right_digit = right.digits.as_bytes().get(index).copied().unwrap_or(b'0');
-            ordering = left_digit.cmp(&right_digit);
-            if !ordering.is_eq() {
-                break;
-            }
-        }
-    }
-    if left.negative {
-        ordering.reverse()
-    } else {
-        ordering
-    }
-}
-
-enum IdSortKey {
-    Number(DecimalSortKey),
-    Text(String),
-}
-
-fn id_sort_key(id: &RecordId) -> IdSortKey {
-    let raw = id.to_string();
-    match parse_decimal_sort_key(&raw) {
-        Some(number) => IdSortKey::Number(number),
-        None => IdSortKey::Text(raw),
-    }
-}
-
-fn compare_id_sort_keys(left: &IdSortKey, right: &IdSortKey) -> Ordering {
-    match (left, right) {
-        (IdSortKey::Number(left), IdSortKey::Number(right)) => {
-            compare_decimal_sort_keys(left, right)
-        }
-        (IdSortKey::Text(left), IdSortKey::Text(right)) => left.cmp(right),
-        // Numeric keys precede text keys, giving mixed representations one
-        // consistent order as well as numeric-aware ordering within numbers.
-        (IdSortKey::Number(_), IdSortKey::Text(_)) => Ordering::Less,
-        (IdSortKey::Text(_), IdSortKey::Number(_)) => Ordering::Greater,
-    }
-}
-
-/// Compare IDs through one canonical key per representation. Exact decimal
-/// comparison avoids `f64` ties; the original identity breaks ties between
-/// equivalent representations such as `"1"` and `"1.0"`.
-fn compare_record_ids(left: &RecordId, right: &RecordId) -> Ordering {
-    let ordering = compare_id_sort_keys(&id_sort_key(left), &id_sort_key(right));
-    if ordering.is_eq() {
-        left.cmp(right)
-    } else {
-        ordering
     }
 }
 
@@ -314,7 +154,9 @@ pub fn apply_list_query_refs<'a, T: AdminResource>(
         filtered.sort_by(|left, right| {
             for sort in &sort_chain {
                 let ordering = if sort.field.as_str() == id_field {
-                    compare_record_ids(&left.record_id(), &right.record_id())
+                    // `RecordId` orders `u64` values exactly and provides a
+                    // deterministic tie-break for every distinct identity.
+                    left.record_id().cmp(&right.record_id())
                 } else {
                     smart_cmp(
                         &left.field_value(&sort.field),
@@ -781,87 +623,6 @@ mod tests {
                 1_000_000_000_000_000_000,
             ]
         );
-
-        // Keep the existing numeric-aware ordering for string IDs, while
-        // resolving large and mixed numeric representations exactly.
-        assert!(compare_record_ids(
-            &RecordId::String("2".into()),
-            &RecordId::String("10".into()),
-        )
-        .is_lt());
-        assert!(compare_record_ids(
-            &RecordId::String("1.2".into()),
-            &RecordId::String("1.19".into()),
-        )
-        .is_gt());
-        assert!(compare_record_ids(
-            &RecordId::String("-10".into()),
-            &RecordId::String("-2".into()),
-        )
-        .is_lt());
-        let lower = RecordId::Number(base);
-        let higher = RecordId::String((base + 1).to_string());
-        assert!(compare_record_ids(&higher, &lower).is_gt());
-        assert!(!compare_record_ids(
-            &RecordId::String("01".into()),
-            &RecordId::String("1".into()),
-        )
-        .is_eq());
-
-        // These values all collapse to one f64. A canonical key must not
-        // choose different fallbacks for different pairs and create a cycle.
-        let a = RecordId::String("999999999999999999".into());
-        let b = RecordId::String("1000000000000000000".into());
-        let c = RecordId::String("1000000000000000000.0".into());
-        let mut ids = vec![c.clone(), a.clone(), b.clone()];
-        ids.sort_by(compare_record_ids);
-        assert_eq!(ids, vec![a, b, c]);
-    }
-
-    #[test]
-    fn id_ordering_is_transitive_for_mixed_representations() {
-        let ids = [
-            "2",
-            "10",
-            "1x",
-            "999999999999999999",
-            "1000000000000000000",
-            "1000000000000000000.0",
-            "1.2",
-            "1.19",
-            "-2",
-            "0",
-            "abc",
-        ]
-        .into_iter()
-        .map(|raw| RecordId::String(raw.into()))
-        .collect::<Vec<_>>();
-
-        for left in &ids {
-            for right in &ids {
-                assert_eq!(
-                    compare_record_ids(left, right),
-                    compare_record_ids(right, left).reverse()
-                );
-                for third in &ids {
-                    let left_right = compare_record_ids(left, right);
-                    let right_third = compare_record_ids(right, third);
-                    let left_third = compare_record_ids(left, third);
-                    if left_right != Ordering::Greater && right_third != Ordering::Greater {
-                        assert!(
-                            left_third != Ordering::Greater,
-                            "ordering cycle: {left} <= {right} <= {third}, but {left} > {third}"
-                        );
-                    }
-                    if left_right != Ordering::Less && right_third != Ordering::Less {
-                        assert!(
-                            left_third != Ordering::Less,
-                            "ordering cycle: {left} >= {right} >= {third}, but {left} < {third}"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]
