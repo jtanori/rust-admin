@@ -96,30 +96,29 @@ impl RestAiProvider {
             .json(body)
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
 
+        // Convert to a Result that we can handle uniformly in the async block
+        let request_or_error: Result<RequestBuilder, AiError> = request_result;
+
         let (tx, rx) = futures::channel::oneshot::channel();
 
-        let request = match request_result {
-            Ok(req) => req,
-            Err(e) => {
-                // For serialization errors, send error through channel to unify the return type
-                let (tx_err, rx_err) = futures::channel::oneshot::channel();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = tx_err.send(Err(e));
-                });
-                return Box::pin(async move {
-                    let _ = rx_err.await;
-                    Err(e)
-                });
-            }
-        };
+        // Spawn the send task only if we have a valid request
+        if let Ok(request) = &request_or_error {
+            let request = request.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = request.send().await;
+                let _ = tx.send(result);
+            });
+        }
 
-        wasm_bindgen_futures::spawn_local(async move {
-            let result = request.send().await;
-            let _ = tx.send(result);
-        });
-
-        // Single async block - no match at the end returning different types
+        // Single async block handles both serialization errors and network/response errors
         Box::pin(async move {
+            // If serialization failed, return the error immediately
+            let request = match request_or_error {
+                Ok(req) => req,
+                Err(e) => return Err(e),
+            };
+
+            // Wait for the response
             let recv_result = rx.await;
             let response = match recv_result {
                 Ok(Ok(response)) => response,
