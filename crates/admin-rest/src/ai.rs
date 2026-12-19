@@ -98,17 +98,15 @@ impl RestAiProvider {
 
         let (tx, rx) = futures::channel::oneshot::channel();
 
+        // Handle the request creation and error case in a single async block
         let request = match request_result {
             Ok(req) => req,
             Err(e) => {
-                let (tx_err, rx_err) = futures::channel::oneshot::channel();
+                // Send the error through the channel to unify the flow
                 wasm_bindgen_futures::spawn_local(async move {
-                    let _ = tx_err.send(Err(e));
+                    let _ = futures::channel::oneshot::channel::<Result<gloo_net::http::Response, gloo_net::Error>>().0.send(Err(e));
                 });
-                return Box::pin(async move {
-                    let _ = rx_err.await;
-                    Err(AiError::Provider("serialization failed".to_string()))
-                });
+                return Box::pin(async move { Err(e) });
             }
         };
 
@@ -117,7 +115,6 @@ impl RestAiProvider {
             let _ = tx.send(result);
         });
 
-        // Single async block that handles everything
         Box::pin(async move {
             let recv_result = rx.await;
             let response = match recv_result {
