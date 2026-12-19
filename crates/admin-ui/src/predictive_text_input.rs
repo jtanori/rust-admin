@@ -222,6 +222,11 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
 
             // Don't request completion for empty input
             if new_value.trim().is_empty() {
+                // Advance generation to cancel any pending completion for previous value
+                state.suggestion_generation.update(|g| *g += 1);
+                state.suggestion.set(String::new());
+                state.completion_error.set(None);
+                state.is_completing.set(false);
                 return;
             }
 
