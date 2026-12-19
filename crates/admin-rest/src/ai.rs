@@ -101,7 +101,7 @@ impl RestAiProvider {
         let request = match request_result {
             Ok(req) => req,
             Err(e) => {
-                // For serialization errors, create a completed future with the error
+                // For serialization errors, send error through channel to unify return type
                 let (tx_err, rx_err) = futures::channel::oneshot::channel();
                 wasm_bindgen_futures::spawn_local(async move {
                     let _ = tx_err.send(Err(e));
