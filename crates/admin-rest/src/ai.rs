@@ -118,7 +118,7 @@ impl RestAiProvider {
             let _ = tx.send(result);
         });
 
-        // Single async block - no match at the end
+        // Single async block - no match at the end returning different types
         Box::pin(async move {
             let recv_result = rx.await;
             let response = match recv_result {
