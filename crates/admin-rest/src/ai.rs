@@ -99,63 +99,60 @@ impl RestAiProvider {
         // Use a channel to return the final result from spawn_local (which doesn't require Send)
         let (result_tx, result_rx) = futures::channel::oneshot::channel();
 
-        // Handle serialization error case by sending error directly
-        let request = match request_result {
-            Ok(req) => req,
-            Err(e) => {
-                let _ = result_tx.send(Err(e));
-                // Return a future that just waits for the result
-                return Box::pin(async move {
-                    result_rx.await.unwrap_or_else(|_| Err(AiError::Provider("channel closed".to_string())))
+        // Handle serialization error case by sending error directly, then spawn work
+        match request_result {
+            Ok(request) => {
+                // Spawn the entire request/response handling in spawn_local (no Send required)
+                wasm_bindgen_futures::spawn_local(async move {
+                    let send_result = request.send().await;
+                    let response = match send_result {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            let _ = result_tx.send(Err(AiError::Provider(format!("network error: {e}"))));
+                            return;
+                        }
+                    };
+
+                    // Handle HTTP error statuses
+                    if response.status() == 401 {
+                        let _ = result_tx.send(Err(AiError::Unauthorized));
+                        return;
+                    }
+                    if response.status() == 403 {
+                        let _ = result_tx.send(Err(AiError::InvalidRequest("forbidden".to_string())));
+                        return;
+                    }
+                    if response.status() == 503 {
+                        let _ = result_tx.send(Err(AiError::NotConfigured));
+                        return;
+                    }
+                    if response.status() == 502 {
+                        let _ = result_tx.send(Err(AiError::Upstream("bad gateway".to_string())));
+                        return;
+                    }
+                    if !response.ok() {
+                        let status = response.status();
+                        let text = response
+                            .text()
+                            .await
+                            .unwrap_or_else(|_| "unknown error".to_string());
+                        let _ = result_tx.send(Err(AiError::Provider(format!("HTTP {status}: {text}"))));
+                        return;
+                    }
+
+                    // Parse JSON response (this is the non-Send part due to JsFuture)
+                    let json_result = response.json::<R>().await;
+                    let result = json_result.map_err(|error| AiError::Provider(format!("deserialization failed: {error}")));
+                    let _ = result_tx.send(result);
                 });
             }
-        };
+            Err(e) => {
+                // Serialization error - send error through channel
+                let _ = result_tx.send(Err(e));
+            }
+        }
 
-        // Spawn the entire request/response handling in spawn_local (no Send required)
-        wasm_bindgen_futures::spawn_local(async move {
-            let send_result = request.send().await;
-            let response = match send_result {
-                Ok(resp) => resp,
-                Err(e) => {
-                    let _ = result_tx.send(Err(AiError::Provider(format!("network error: {e}"))));
-                    return;
-                }
-            };
-
-            // Handle HTTP error statuses
-            if response.status() == 401 {
-                let _ = result_tx.send(Err(AiError::Unauthorized));
-                return;
-            }
-            if response.status() == 403 {
-                let _ = result_tx.send(Err(AiError::InvalidRequest("forbidden".to_string())));
-                return;
-            }
-            if response.status() == 503 {
-                let _ = result_tx.send(Err(AiError::NotConfigured));
-                return;
-            }
-            if response.status() == 502 {
-                let _ = result_tx.send(Err(AiError::Upstream("bad gateway".to_string())));
-                return;
-            }
-            if !response.ok() {
-                let status = response.status();
-                let text = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "unknown error".to_string());
-                let _ = result_tx.send(Err(AiError::Provider(format!("HTTP {status}: {text}"))));
-                return;
-            }
-
-            // Parse JSON response (this is the non-Send part due to JsFuture)
-            let json_result = response.json::<R>().await;
-            let result = json_result.map_err(|error| AiError::Provider(format!("deserialization failed: {error}")));
-            let _ = result_tx.send(result);
-        });
-
-        // Return a Send future that just waits for the result from the channel
+        // Single return point - always the same async block type
         Box::pin(async move {
             result_rx.await.unwrap_or_else(|_| Err(AiError::Provider("channel closed".to_string())))
         })
