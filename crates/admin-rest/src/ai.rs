@@ -100,7 +100,9 @@ impl RestAiProvider {
 
         let request = match request_result {
             Ok(req) => req,
-            Err(e) => return Box::pin(async move { Err(e) }),
+            Err(e) => {
+                return Box::pin(async move { Err(e) });
+            }
         };
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -108,7 +110,7 @@ impl RestAiProvider {
             let _ = tx.send(result);
         });
 
-        // Use a single async block for both error and success paths
+        // Single async block handles both success and error from the channel
         let fut = async move {
             let recv_result = rx.await;
             let response = match recv_result {
@@ -144,11 +146,7 @@ impl RestAiProvider {
                 .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
         };
 
-        // Both branches now return Box::pin(async { ... }) with the same type
-        match request_result {
-            Ok(_) => Box::pin(fut),
-            Err(e) => Box::pin(async move { Err(e) }),
-        }
+        Box::pin(fut)
     }
 }
 
