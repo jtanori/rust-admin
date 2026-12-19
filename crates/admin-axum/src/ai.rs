@@ -65,8 +65,8 @@ pub async fn complete(
                 AiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
                 AiError::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
                 AiError::NotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "NOT_CONFIGURED"),
-                AiError::Timeout => (StatusCode::BAD_GATEWAY, "TIMEOUT"),
-                AiError::RateLimited => (StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"),
+                AiError::Timeout => (StatusCode::REQUEST_TIMEOUT, "TIMEOUT"),
+                AiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
                 AiError::Upstream(_) => (StatusCode::BAD_GATEWAY, "UPSTREAM_ERROR"),
                 AiError::Provider(_) => (StatusCode::INTERNAL_SERVER_ERROR, "PROVIDER_ERROR"),
             };
@@ -98,8 +98,8 @@ pub async fn improve(
                 AiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
                 AiError::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
                 AiError::NotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "NOT_CONFIGURED"),
-                AiError::Timeout => (StatusCode::BAD_GATEWAY, "TIMEOUT"),
-                AiError::RateLimited => (StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"),
+                AiError::Timeout => (StatusCode::REQUEST_TIMEOUT, "TIMEOUT"),
+                AiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
                 AiError::Upstream(_) => (StatusCode::BAD_GATEWAY, "UPSTREAM_ERROR"),
                 AiError::Provider(_) => (StatusCode::INTERNAL_SERVER_ERROR, "PROVIDER_ERROR"),
             };
