@@ -7,7 +7,7 @@
 
 use crate::resource::AdminResource;
 use crate::trash::{is_soft_deleted, TrashFilter};
-use crate::types::{GetListResult, RestListQuery, Sort, SortOrder};
+use crate::types::{GetListResult, RecordId, RestListQuery, Sort, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 
@@ -28,6 +28,34 @@ pub fn smart_cmp(a: &str, b: &str) -> Ordering {
     match (normalize_number(a), normalize_number(b)) {
         (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
         _ => a.cmp(b),
+    }
+}
+
+/// Preserve numeric-aware ordering for existing string IDs while comparing
+/// integer identities exactly. If numeric-aware comparison ties, use exact
+/// `u64` values when available and `RecordId`'s total order as the final
+/// tie-break so distinct identities cannot collapse onto one sort key.
+fn compare_record_ids(left: &RecordId, right: &RecordId) -> Ordering {
+    let ordering = match (left, right) {
+        (RecordId::Number(left), RecordId::Number(right)) => left.cmp(right),
+        _ => {
+            let left_raw = left.to_string();
+            let right_raw = right.to_string();
+            let ordering = smart_cmp(&left_raw, &right_raw);
+            if ordering.is_eq() {
+                match (RecordId::parse(&left_raw), RecordId::parse(&right_raw)) {
+                    (RecordId::Number(left), RecordId::Number(right)) => left.cmp(&right),
+                    _ => Ordering::Equal,
+                }
+            } else {
+                ordering
+            }
+        }
+    };
+    if ordering.is_eq() {
+        left.cmp(right)
+    } else {
+        ordering
     }
 }
 
@@ -150,12 +178,17 @@ pub fn apply_list_query_refs<'a, T: AdminResource>(
     // so on down the chain. An empty chain leaves the provider order alone.
     let sort_chain = query.sort_chain();
     if !sort_chain.is_empty() {
+        let id_field = T::id_field();
         filtered.sort_by(|left, right| {
             for sort in &sort_chain {
-                let ordering = smart_cmp(
-                    &left.field_value(&sort.field),
-                    &right.field_value(&sort.field),
-                );
+                let ordering = if sort.field.as_str() == id_field {
+                    compare_record_ids(&left.record_id(), &right.record_id())
+                } else {
+                    smart_cmp(
+                        &left.field_value(&sort.field),
+                        &right.field_value(&sort.field),
+                    )
+                };
                 let ordering = if matches!(sort.order, SortOrder::Desc) {
                     ordering.reverse()
                 } else {
@@ -407,6 +440,38 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq)]
+    struct CustomIdItem {
+        sku: u64,
+        deleted_at: String,
+    }
+
+    impl AdminResource for CustomIdItem {
+        const RESOURCE_NAME: &'static str = "custom_id_items";
+        const RESOURCE_LABEL: &'static str = "Custom ID items";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.sku)
+        }
+
+        fn id_field() -> &'static str {
+            "sku"
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            Vec::new()
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "sku" => self.sku.to_string(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
     fn rows() -> Vec<Item> {
         vec![
             Item {
@@ -542,6 +607,64 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(ids, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn id_sorting_uses_custom_field_and_exact_large_ids() {
+        let base = 9_007_199_254_740_992u64;
+        let rows = vec![
+            CustomIdItem {
+                sku: base + 1,
+                deleted_at: String::new(),
+            },
+            CustomIdItem {
+                sku: base,
+                deleted_at: String::new(),
+            },
+            CustomIdItem {
+                sku: 1_000_000_000_000_000_000,
+                deleted_at: String::new(),
+            },
+            CustomIdItem {
+                sku: 999_999_999_999_999_999,
+                deleted_at: String::new(),
+            },
+        ];
+        let query = RestListQuery {
+            sort_field: Some("sku".into()),
+            sort_order: Some(SortOrder::Asc),
+            ..Default::default()
+        };
+        let ids: Vec<u64> = apply_list_query(&rows, &query)
+            .data
+            .into_iter()
+            .map(|row| row.sku)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                base,
+                base + 1,
+                999_999_999_999_999_999,
+                1_000_000_000_000_000_000,
+            ]
+        );
+
+        // Keep the existing numeric-aware ordering for string IDs, while
+        // resolving large and mixed numeric representations exactly.
+        assert!(compare_record_ids(
+            &RecordId::String("2".into()),
+            &RecordId::String("10".into()),
+        )
+        .is_lt());
+        let lower = RecordId::Number(base);
+        let higher = RecordId::String((base + 1).to_string());
+        assert!(compare_record_ids(&higher, &lower).is_gt());
+        assert!(!compare_record_ids(
+            &RecordId::String("01".into()),
+            &RecordId::String("1".into()),
+        )
+        .is_eq());
     }
 
     #[test]
