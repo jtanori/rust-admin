@@ -101,16 +101,8 @@ impl RestAiProvider {
         let request = match request_result {
             Ok(req) => req,
             Err(e) => {
-                // Send the error through the channel to unify the return type
-                let (tx_err, rx_err) = futures::channel::oneshot::channel();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = tx_err.send(Err(e));
-                });
-                // Return a future that will receive the error from the channel
-                return Box::pin(async move {
-                    let _ = rx_err.await;
-                    Err(e)
-                });
+                // For serialization errors, create a completed future with the error
+                return Box::pin(async move { Err(e) });
             }
         };
 
@@ -119,7 +111,7 @@ impl RestAiProvider {
             let _ = tx.send(result);
         });
 
-        // Single async block that handles everything - both success and error paths
+        // Single async block - no match at the end
         Box::pin(async move {
             let recv_result = rx.await;
             let response = match recv_result {
