@@ -323,8 +323,10 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         // Cancel any pending completion and capture the new generation
         cancel_pending_completion();
         let generation = state.suggestion_generation.get_untracked();
-        // Capture the text at dispatch time so the result is tied to this draft.
+        // Capture the text and context together at dispatch time so the
+        // request and the result are tied to this draft.
         let current_value = value.get_untracked();
+        let context_value = context.as_ref().map(|s| s.get_untracked());
 
         async move {
             state.is_improving.set(true);
@@ -333,7 +335,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                 provider,
                 current_value.clone(),
                 max_size,
-                context,
+                context_value,
                 prompt_generator,
             )
             .await;
@@ -570,14 +572,12 @@ async fn request_improvement(
     provider: Option<SharedAiProvider>,
     value: String,
     max_size: Option<u32>,
-    context: Option<RwSignal<serde_json::Value>>,
+    context_value: Option<serde_json::Value>,
     prompt_generator: Option<Callback<String, String>>,
 ) -> Result<AiImproveResult, AiError> {
     let Some(provider) = provider else {
         return Err(AiError::NotConfigured);
     };
-
-    let context_value = context.as_ref().map(|s| s.get_untracked());
 
     let mut params = AiImproveParams {
         text: value,
