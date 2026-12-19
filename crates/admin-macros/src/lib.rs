@@ -1443,6 +1443,10 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         }
     }
 
+    let id_field_name = id_ident
+        .as_ref()
+        .map(|ident| ident.to_string())
+        .unwrap_or_else(|| "id".to_string());
     let id_getter = match id_ident {
         Some(ident) => quote! { ::admin_core::RecordId::from(self.#ident.clone()) },
         None => quote! { ::admin_core::RecordId::from(0u64) },
@@ -1511,6 +1515,10 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
                 fn record_id(&self) -> ::admin_core::RecordId {
                     #id_getter
+                }
+
+                fn id_field() -> &'static str {
+                    #id_field_name
                 }
 
                 fn columns() -> ::std::vec::Vec<::admin_core::ColumnDef> {
@@ -1659,6 +1667,20 @@ mod tests {
         assert!(tokens.contains("fn parent_id"));
         assert!(tokens.contains("fn kanban_group_field"));
         assert!(tokens.contains("fn reference_fields"));
+    }
+
+    #[test]
+    fn generates_custom_id_field_metadata() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[admin(resource = "widgets")]
+            pub struct Widget {
+                #[admin(id)]
+                pub sku: String,
+            }
+        };
+        let tokens = expand(&input).expect("expansion failed").to_string();
+        assert!(tokens.contains("fn id_field"));
+        assert!(tokens.contains("\"sku\""));
     }
 
     #[test]

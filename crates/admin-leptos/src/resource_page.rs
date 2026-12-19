@@ -50,15 +50,27 @@ use crate::use_list::{use_list, ListGeneration};
 
 const RECYCLE_BIN_SEARCH_DEBOUNCE_MS: u32 = 120;
 
-fn recycle_bin_list_params(query: &RecycleBinQuery) -> GetListParams {
+fn recycle_bin_list_params_with_id_field(
+    query: &RecycleBinQuery,
+    id_field: &'static str,
+) -> GetListParams {
+    // A unique key keeps pages stable even when a provider's scan order changes.
     let mut params = GetListParams::new(query.page, query.per_page.max(1))
         .with_trash(TrashFilter::DeletedOnly)
-        // A unique key keeps pages stable even when a provider's scan order changes.
-        .with_sort(Some(Sort::asc("id")));
+        .with_sort(Some(Sort::asc(id_field)));
     if !query.search.trim().is_empty() {
         params = params.with_search(query.search.clone());
     }
     params
+}
+
+#[cfg(test)]
+fn recycle_bin_list_params(query: &RecycleBinQuery) -> GetListParams {
+    recycle_bin_list_params_with_id_field(query, "id")
+}
+
+fn recycle_bin_list_params_for<T: AdminResource>(query: &RecycleBinQuery) -> GetListParams {
+    recycle_bin_list_params_with_id_field(query, T::id_field())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1154,7 +1166,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let query_client = query_client.get_value();
         let seq_counter = trash_fetch_seq.get_value();
         leptos::task::spawn_local(async move {
-            let params = recycle_bin_list_params(&query);
+            let params = recycle_bin_list_params_for::<T>(&query);
             let result = provider.get_list::<T>(T::RESOURCE_NAME, params).await;
             if seq_counter.load(Ordering::SeqCst) != token {
                 return;
@@ -5238,9 +5250,9 @@ mod tests {
     use super::{
         can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
         next_status_on_change, purge_ids_are_current, purge_request_is_current,
-        recycle_bin_list_params, resolve_restore_generation, AutoSaveInputs, InFlightEdits,
-        ListGeneration, LoadedDraftAction, PendingDrawerAction, PendingPurge, PendingUndoQueue,
-        ViewMode,
+        recycle_bin_list_params, recycle_bin_list_params_with_id_field, resolve_restore_generation,
+        AutoSaveInputs, InFlightEdits, ListGeneration, LoadedDraftAction, PendingDrawerAction,
+        PendingPurge, PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
     use admin_ui::{RecycleBinPurgeScope, RecycleBinQuery};
@@ -5510,6 +5522,8 @@ mod tests {
         assert_eq!(params.pagination.page, 3);
         assert_eq!(params.pagination.per_page, 100);
         assert_eq!(params.sort_chain(), vec![admin_core::Sort::asc("id")]);
+        let custom_id = recycle_bin_list_params_with_id_field(&query, "sku");
+        assert_eq!(custom_id.sort_chain(), vec![admin_core::Sort::asc("sku")]);
         assert_eq!(params.filter.search.as_deref(), Some("alpha"));
         assert!(params
             .filter
