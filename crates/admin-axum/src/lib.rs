@@ -34,6 +34,7 @@
 pub mod ai;
 pub mod auth;
 pub mod connections;
+pub mod search;
 pub mod setup;
 pub mod switch;
 
@@ -1298,6 +1299,8 @@ pub struct AdminAxumRouter {
     rpc_allow_dev: bool,
     /// AI provider for `/api/_admin/ai/*` endpoints (see [`Self::with_ai_provider`]).
     ai_provider: Option<admin_core::SharedAiProvider>,
+    /// Search provider for `GET /api/_admin/search` endpoint (see [`Self::with_search_provider`]).
+    search_provider: Option<admin_core::SharedSearchProvider>,
 }
 
 impl Default for AdminAxumRouter {
@@ -1321,6 +1324,7 @@ impl AdminAxumRouter {
             rpc_provider: None,
             rpc_allow_dev: false,
             ai_provider: None,
+            search_provider: None,
         }
     }
 
@@ -1450,6 +1454,18 @@ impl AdminAxumRouter {
         self
     }
 
+    /// Sets the federated search provider for `GET /api/_admin/search`.
+    ///
+    /// The endpoint accepts query parameters `q` (query string), `resources`
+    /// (comma-separated list), and `limit` (max results). Returns grouped
+    /// results with RBAC filtering applied.
+    ///
+    /// Without a provider the route remains unclaimed (404).
+    pub fn with_search_provider(mut self, provider: admin_core::SharedSearchProvider) -> Self {
+        self.search_provider = Some(provider);
+        self
+    }
+
     /// Access the connection registry before mounting (e.g. to pre-register a
     /// profile supplied by the host application).
     pub fn connection_registry(&self) -> ConnectionRegistry {
@@ -1496,6 +1512,18 @@ impl AdminAxumRouter {
                     provider: ai_provider,
                 });
             router = router.nest("/api/_admin/ai", ai_router);
+        }
+
+        // Search proxy route (search) — mounted only when provider
+        // is configured. Auth follows the router's session/development policy.
+        if let Some(search_provider) = self.search_provider {
+            let search_router = Router::new()
+                .route("/search", get(crate::search::search))
+                .with_state(crate::search::SearchState {
+                    auth: self.auth.clone(),
+                    provider: search_provider,
+                });
+            router = router.nest("/api/_admin/search", search_router);
         }
 
         let switches = Arc::new(self.switches);
