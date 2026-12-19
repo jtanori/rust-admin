@@ -126,6 +126,8 @@ struct PredictiveTextInputState {
     is_completing: RwSignal<bool>,
     is_improving: RwSignal<bool>,
     completion_error: RwSignal<Option<String>>,
+    /// Text displaced by the last applied improvement, for user recovery.
+    improve_draft: RwSignal<Option<String>>,
 }
 
 /// Predictive text input with AI-powered completion and improvement.
@@ -170,6 +172,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         is_completing: RwSignal::new(false),
         is_improving: RwSignal::new(false),
         completion_error: RwSignal::new(None),
+        improve_draft: RwSignal::new(None),
     };
 
     // Track the last value we set ourselves to detect external changes
@@ -199,8 +202,10 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         move || value.get(),
         move |new_value, _, _| {
             if new_value != &last_known_value.get_untracked() {
-                // External change detected - cancel pending completions
+                // External change detected - cancel pending completions and
+                // drop any saved improve draft that this value replaces.
                 cancel_pending_completion();
+                state.improve_draft.set(None);
             }
             last_known_value.set(new_value.clone());
         },
@@ -219,6 +224,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             on_input.run(new_value.clone());
             state.suggestion.set(String::new());
             state.completion_error.set(None);
+            state.improve_draft.set(None);
 
             // Don't request completion if disabled, readonly, no provider, or
             // empty input, but still cancel any pending completion for the
@@ -297,6 +303,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                 value.set(new_value.clone());
                 on_input.run(new_value);
                 suggestion.set(String::new());
+                state.improve_draft.set(None);
             } else if ev.key() == "Escape" {
                 // Dismiss the suggestion and cancel any pending completion request
                 cancel_pending_completion();
@@ -316,22 +323,38 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         // Cancel any pending completion and capture the new generation
         cancel_pending_completion();
         let generation = state.suggestion_generation.get_untracked();
+        // Capture the text and context together at dispatch time so the
+        // request and the result are tied to this draft.
+        let current_value = value.get_untracked();
+        let context_value = context.as_ref().map(|s| s.get_untracked());
 
         async move {
-            let current_value = value.get_untracked();
             state.is_improving.set(true);
             state.completion_error.set(None);
-            let result =
-                request_improvement(provider, current_value, max_size, context, prompt_generator)
-                    .await;
+            let result = request_improvement(
+                provider,
+                current_value.clone(),
+                max_size,
+                context_value,
+                prompt_generator,
+            )
+            .await;
 
-            // Only apply if this is still the latest generation (no newer edits)
-            if state.suggestion_generation.get_untracked() == generation {
+            // Only apply if this is still the latest generation and the
+            // caller-owned value still matches the dispatched snapshot.
+            if should_apply_improve(
+                state.suggestion_generation.get_untracked(),
+                generation,
+                &value.get_untracked(),
+                &current_value,
+            ) {
                 match result {
                     Ok(improved) => {
                         // Update last_known_value BEFORE setting value to prevent effect from treating this as external
                         last_known_value.set(improved.text.clone());
                         value.set(improved.text.clone());
+                        // Keep the displaced text so the user can restore it.
+                        state.improve_draft.set(Some(current_value));
                         on_input.run(improved.text);
                     }
                     Err(error) => {
@@ -462,8 +485,30 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                             class="text-xs px-2 py-1 rounded border border-line hover:bg-surface transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             on:click=move |_| { improve_action.dispatch(()); }
                             disabled=move || state.is_improving.get()
+                            aria-busy=move || state.is_improving.get().then_some("true")
                         >
                             {move || if state.is_improving.get() { "Improving…" } else { "Improve" }}
+                        </button>
+                    })
+                }}
+
+                {move || {
+                    // Show recovery only when an applied improvement displaced
+                    // text and no new improvement is in flight.
+                    (!state.is_improving.get() && state.improve_draft.get().is_some()).then(|| view! {
+                        <button
+                            type="button"
+                            class="text-xs px-2 py-1 rounded border border-line hover:bg-surface transition-colors"
+                            on:click=move |_| {
+                                if let Some(draft) = state.improve_draft.get_untracked() {
+                                    last_known_value.set(draft.clone());
+                                    value.set(draft.clone());
+                                    on_input.run(draft);
+                                    state.improve_draft.set(None);
+                                }
+                            }
+                        >
+                            "Restore draft"
                         </button>
                     })
                 }}
@@ -476,6 +521,18 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             </div>
         </div>
     }
+}
+
+/// Returns `true` when an improvement result still applies to the current
+/// field state: no newer edit advanced the generation and the controlled value
+/// still matches the snapshot captured at dispatch.
+fn should_apply_improve(
+    current_generation: u64,
+    expected_generation: u64,
+    current_value: &str,
+    dispatch_value: &str,
+) -> bool {
+    current_generation == expected_generation && current_value == dispatch_value
 }
 
 /// Requests a completion from the AI provider.
@@ -515,14 +572,12 @@ async fn request_improvement(
     provider: Option<SharedAiProvider>,
     value: String,
     max_size: Option<u32>,
-    context: Option<RwSignal<serde_json::Value>>,
+    context_value: Option<serde_json::Value>,
     prompt_generator: Option<Callback<String, String>>,
 ) -> Result<AiImproveResult, AiError> {
     let Some(provider) = provider else {
         return Err(AiError::NotConfigured);
     };
-
-    let context_value = context.as_ref().map(|s| s.get_untracked());
 
     let mut params = AiImproveParams {
         text: value,
@@ -542,4 +597,24 @@ async fn request_improvement(
     }
 
     provider.improve(params).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_apply_improve;
+
+    #[test]
+    fn applies_when_generation_and_value_match() {
+        assert!(should_apply_improve(3, 3, "hello", "hello"));
+    }
+
+    #[test]
+    fn discards_when_parent_changed_value_in_dispatch_turn() {
+        assert!(!should_apply_improve(3, 3, "parent value", "hello"));
+    }
+
+    #[test]
+    fn discards_when_generation_advanced() {
+        assert!(!should_apply_improve(4, 3, "hello", "hello"));
+    }
 }
