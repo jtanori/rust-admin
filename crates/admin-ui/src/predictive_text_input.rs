@@ -175,6 +175,14 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     // Track the last value we set ourselves to detect external changes
     let last_known_value = RwSignal::new(String::new());
 
+    // Cancel any pending completion and clear derived completion state.
+    let cancel_pending_completion = move || {
+        state.suggestion_generation.update(|g| *g += 1);
+        state.suggestion.set(String::new());
+        state.completion_error.set(None);
+        state.is_completing.set(false);
+    };
+
     // Generate a unique ID for the input if not provided
     let input_id = id.unwrap_or_else(|| {
         use crate::input::next_control_id;
@@ -191,11 +199,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         move || value.get(),
         move |new_value, _, _| {
             if new_value != &last_known_value.get_untracked() {
-                // External change detected - advance generation to cancel pending requests
-                state.suggestion_generation.update(|g| *g += 1);
-                state.suggestion.set(String::new());
-                state.completion_error.set(None);
-                state.is_completing.set(false);
+                // External change detected - cancel pending completions
+                cancel_pending_completion();
             }
             last_known_value.set(new_value.clone());
         },
@@ -215,13 +220,11 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             state.suggestion.set(String::new());
             state.completion_error.set(None);
 
-            // Don't request completion if disabled, readonly, or no provider
-            if disabled || readonly || provider.is_none() {
-                return;
-            }
-
-            // Don't request completion for empty input
-            if new_value.trim().is_empty() {
+            // Don't request completion if disabled, readonly, no provider, or
+            // empty input, but still cancel any pending completion for the
+            // previous value so it cannot land later.
+            if disabled || readonly || provider.is_none() || new_value.trim().is_empty() {
+                cancel_pending_completion();
                 return;
             }
 
@@ -295,9 +298,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                 on_input.run(new_value);
                 suggestion.set(String::new());
             } else if ev.key() == "Escape" {
-                suggestion.set(String::new());
-                // Advance generation to cancel any pending completion request
-                state.suggestion_generation.update(|g| *g += 1);
+                // Dismiss the suggestion and cancel any pending completion request
+                cancel_pending_completion();
             }
         }
     };
@@ -311,9 +313,9 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         let provider = provider_for_improve.clone();
         let state = state_for_improve.clone();
         let last_known_value = last_known_value_for_improve;
-        // Capture the generation at the time the improve action starts
-        let generation = state.suggestion_generation.get_untracked() + 1;
-        state.suggestion_generation.set(generation);
+        // Cancel any pending completion and capture the new generation
+        cancel_pending_completion();
+        let generation = state.suggestion_generation.get_untracked();
 
         async move {
             let current_value = value.get_untracked();
