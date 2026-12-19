@@ -51,6 +51,21 @@ impl CacheSnapshot {
     }
 }
 
+/// Snapshot of cache statistics for telemetry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CacheStats {
+    /// Total number of cached entries across all resources.
+    pub entry_count: usize,
+    /// Total number of cache hits.
+    pub hits: u64,
+    /// Total number of cache misses.
+    pub misses: u64,
+    /// Total number of rollbacks.
+    pub rollbacks: u64,
+    /// Current invalidation revision.
+    pub invalidation_revision: u64,
+}
+
 #[derive(Clone)]
 pub struct QueryClient {
     entries: Arc<Mutex<HashMap<QueryKey, StoredEntry>>>,
@@ -440,6 +455,22 @@ impl QueryClient {
             .keys()
             .filter(|key| key.resource == resource)
             .count()
+    }
+
+    /// Returns total number of cached entries across all resources.
+    pub fn total_entry_count(&self) -> usize {
+        lock(&self.entries).len()
+    }
+
+    /// Returns a snapshot of all cache statistics for telemetry.
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            entry_count: self.total_entry_count(),
+            hits: self.hits.get_untracked(),
+            misses: self.misses.get_untracked(),
+            rollbacks: self.rollbacks.get_untracked(),
+            invalidation_revision: self.invalidation_revision.get_untracked(),
+        }
     }
 }
 
