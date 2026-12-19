@@ -9,8 +9,14 @@ license.workspace = true
 [dependencies]
 admin-core.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 gloo-net.workspace = true
 leptos.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { version = "1.40", features = ["full"], optional = true }
+wasm-bindgen-futures.workspace = true
 web-sys.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.40", features = ["full"] }
