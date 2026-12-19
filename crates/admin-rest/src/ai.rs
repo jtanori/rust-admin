@@ -1,7 +1,7 @@
 //! WASM HTTP AI provider built on `gloo-net`.
 use admin_core::{
-    AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult,
-    AiProvider, AiProviderInfo,
+    AiCompletionParams, AiCompletionResult, AiError, AiImproveParams, AiImproveResult, AiProvider,
+    AiProviderInfo,
 };
 #[cfg(target_arch = "wasm32")]
 use async_trait::async_trait;
@@ -108,7 +108,8 @@ impl RestAiProvider {
                     let response = match send_result {
                         Ok(resp) => resp,
                         Err(e) => {
-                            let _ = result_tx.send(Err(AiError::Provider(format!("network error: {e}"))));
+                            let _ = result_tx
+                                .send(Err(AiError::Provider(format!("network error: {e}"))));
                             return;
                         }
                     };
@@ -119,7 +120,8 @@ impl RestAiProvider {
                         return;
                     }
                     if response.status() == 403 {
-                        let _ = result_tx.send(Err(AiError::InvalidRequest("forbidden".to_string())));
+                        let _ =
+                            result_tx.send(Err(AiError::InvalidRequest("forbidden".to_string())));
                         return;
                     }
                     if response.status() == 503 {
@@ -136,13 +138,16 @@ impl RestAiProvider {
                             .text()
                             .await
                             .unwrap_or_else(|_| "unknown error".to_string());
-                        let _ = result_tx.send(Err(AiError::Provider(format!("HTTP {status}: {text}"))));
+                        let _ = result_tx
+                            .send(Err(AiError::Provider(format!("HTTP {status}: {text}"))));
                         return;
                     }
 
                     // Parse JSON response (this is the non-Send part due to JsFuture)
                     let json_result = response.json::<R>().await;
-                    let result = json_result.map_err(|error| AiError::Provider(format!("deserialization failed: {error}")));
+                    let result = json_result.map_err(|error| {
+                        AiError::Provider(format!("deserialization failed: {error}"))
+                    });
                     let _ = result_tx.send(result);
                 });
             }
@@ -154,7 +159,9 @@ impl RestAiProvider {
 
         // Single return point - always the same async block type
         Box::pin(async move {
-            result_rx.await.unwrap_or_else(|_| Err(AiError::Provider("channel closed".to_string())))
+            result_rx
+                .await
+                .unwrap_or_else(|_| Err(AiError::Provider("channel closed".to_string())))
         })
     }
 }
@@ -237,7 +244,10 @@ mod native_stub {
             }
         }
 
-        async fn complete(&self, _params: AiCompletionParams) -> Result<AiCompletionResult, AiError> {
+        async fn complete(
+            &self,
+            _params: AiCompletionParams,
+        ) -> Result<AiCompletionResult, AiError> {
             Ok(AiCompletionResult {
                 text: "native-stub-completion".to_string(),
                 metadata: None,
