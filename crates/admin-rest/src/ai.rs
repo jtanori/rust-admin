@@ -96,48 +96,48 @@ impl RestAiProvider {
             .json(body)
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
 
-        // Convert to a Result that we can handle uniformly in the async block
-        // Note: .json() returns Request, not RequestBuilder
-        let request_or_error: Result<Request, AiError> = request_result;
+        // Use a channel to return the final result from spawn_local (which doesn't require Send)
+        let (result_tx, result_rx) = futures::channel::oneshot::channel();
 
-        let (tx, rx) = futures::channel::oneshot::channel();
+        // Handle serialization error case by sending error directly
+        let request = match request_result {
+            Ok(req) => req,
+            Err(e) => {
+                let _ = result_tx.send(Err(e));
+                // Return a future that just waits for the result
+                return Box::pin(async move {
+                    result_rx.await.unwrap_or_else(|_| Err(AiError::Provider("channel closed".to_string())))
+                });
+            }
+        };
 
-        // Spawn the send task only if we have a valid request
-        if let Ok(request) = &request_or_error {
-            let request = request.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let result = request.send().await;
-                let _ = tx.send(result);
-            });
-        }
-
-        // Single async block handles both serialization errors and network/response errors
-        Box::pin(async move {
-            // If serialization failed, return the error immediately
-            let _request = match request_or_error {
-                Ok(req) => req,
-                Err(e) => return Err(e),
+        // Spawn the entire request/response handling in spawn_local (no Send required)
+        wasm_bindgen_futures::spawn_local(async move {
+            let send_result = request.send().await;
+            let response = match send_result {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let _ = result_tx.send(Err(AiError::Provider(format!("network error: {e}"))));
+                    return;
+                }
             };
 
-            // Wait for the response
-            let recv_result = rx.await;
-            let response = match recv_result {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => return Err(AiError::Provider(format!("network error: {e}"))),
-                Err(_) => return Err(AiError::Provider("channel closed".to_string())),
-            };
-
+            // Handle HTTP error statuses
             if response.status() == 401 {
-                return Err(AiError::Unauthorized);
+                let _ = result_tx.send(Err(AiError::Unauthorized));
+                return;
             }
             if response.status() == 403 {
-                return Err(AiError::InvalidRequest("forbidden".to_string()));
+                let _ = result_tx.send(Err(AiError::InvalidRequest("forbidden".to_string())));
+                return;
             }
             if response.status() == 503 {
-                return Err(AiError::NotConfigured);
+                let _ = result_tx.send(Err(AiError::NotConfigured));
+                return;
             }
             if response.status() == 502 {
-                return Err(AiError::Upstream("bad gateway".to_string()));
+                let _ = result_tx.send(Err(AiError::Upstream("bad gateway".to_string())));
+                return;
             }
             if !response.ok() {
                 let status = response.status();
@@ -145,13 +145,19 @@ impl RestAiProvider {
                     .text()
                     .await
                     .unwrap_or_else(|_| "unknown error".to_string());
-                return Err(AiError::Provider(format!("HTTP {status}: {text}")));
+                let _ = result_tx.send(Err(AiError::Provider(format!("HTTP {status}: {text}"))));
+                return;
             }
 
-            response
-                .json::<R>()
-                .await
-                .map_err(|error| AiError::Provider(format!("deserialization failed: {error}")))
+            // Parse JSON response (this is the non-Send part due to JsFuture)
+            let json_result = response.json::<R>().await;
+            let result = json_result.map_err(|error| AiError::Provider(format!("deserialization failed: {error}")));
+            let _ = result_tx.send(result);
+        });
+
+        // Return a Send future that just waits for the result from the channel
+        Box::pin(async move {
+            result_rx.await.unwrap_or_else(|_| Err(AiError::Provider("channel closed".to_string())))
         })
     }
 }
