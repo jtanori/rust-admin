@@ -338,8 +338,14 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             )
             .await;
 
-            // Only apply if this is still the latest generation (no newer edits)
-            if state.suggestion_generation.get_untracked() == generation {
+            // Only apply if this is still the latest generation and the
+            // caller-owned value still matches the dispatched snapshot.
+            if should_apply_improve(
+                state.suggestion_generation.get_untracked(),
+                generation,
+                &value.get_untracked(),
+                &current_value,
+            ) {
                 match result {
                     Ok(improved) => {
                         // Update last_known_value BEFORE setting value to prevent effect from treating this as external
@@ -515,6 +521,18 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     }
 }
 
+/// Returns `true` when an improvement result still applies to the current
+/// field state: no newer edit advanced the generation and the controlled value
+/// still matches the snapshot captured at dispatch.
+fn should_apply_improve(
+    current_generation: u64,
+    expected_generation: u64,
+    current_value: &str,
+    dispatch_value: &str,
+) -> bool {
+    current_generation == expected_generation && current_value == dispatch_value
+}
+
 /// Requests a completion from the AI provider.
 async fn request_completion(
     provider: Option<SharedAiProvider>,
@@ -579,4 +597,24 @@ async fn request_improvement(
     }
 
     provider.improve(params).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_apply_improve;
+
+    #[test]
+    fn applies_when_generation_and_value_match() {
+        assert!(should_apply_improve(3, 3, "hello", "hello"));
+    }
+
+    #[test]
+    fn discards_when_parent_changed_value_in_dispatch_turn() {
+        assert!(!should_apply_improve(3, 3, "parent value", "hello"));
+    }
+
+    #[test]
+    fn discards_when_generation_advanced() {
+        assert!(!should_apply_improve(4, 3, "hello", "hello"));
+    }
 }
