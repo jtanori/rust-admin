@@ -97,7 +97,8 @@ impl RestAiProvider {
             .map_err(|error| AiError::Provider(format!("serialization failed: {error}")));
 
         // Convert to a Result that we can handle uniformly in the async block
-        let request_or_error: Result<RequestBuilder, AiError> = request_result;
+        // Note: .json() returns Request, not RequestBuilder
+        let request_or_error: Result<Request, AiError> = request_result;
 
         let (tx, rx) = futures::channel::oneshot::channel();
 
@@ -113,7 +114,7 @@ impl RestAiProvider {
         // Single async block handles both serialization errors and network/response errors
         Box::pin(async move {
             // If serialization failed, return the error immediately
-            let request = match request_or_error {
+            let _request = match request_or_error {
                 Ok(req) => req,
                 Err(e) => return Err(e),
             };
