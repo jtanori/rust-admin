@@ -65,8 +65,8 @@ pub async fn complete(
                 AiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
                 AiError::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
                 AiError::NotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "NOT_CONFIGURED"),
-                AiError::Timeout => (StatusCode::BAD_GATEWAY, "TIMEOUT"),
-                AiError::RateLimited => (StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"),
+                AiError::Timeout => (StatusCode::REQUEST_TIMEOUT, "TIMEOUT"),
+                AiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
                 AiError::Upstream(_) => (StatusCode::BAD_GATEWAY, "UPSTREAM_ERROR"),
                 AiError::Provider(_) => (StatusCode::INTERNAL_SERVER_ERROR, "PROVIDER_ERROR"),
             };
@@ -98,8 +98,8 @@ pub async fn improve(
                 AiError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
                 AiError::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
                 AiError::NotConfigured => (StatusCode::SERVICE_UNAVAILABLE, "NOT_CONFIGURED"),
-                AiError::Timeout => (StatusCode::BAD_GATEWAY, "TIMEOUT"),
-                AiError::RateLimited => (StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"),
+                AiError::Timeout => (StatusCode::REQUEST_TIMEOUT, "TIMEOUT"),
+                AiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
                 AiError::Upstream(_) => (StatusCode::BAD_GATEWAY, "UPSTREAM_ERROR"),
                 AiError::Provider(_) => (StatusCode::INTERNAL_SERVER_ERROR, "PROVIDER_ERROR"),
             };
@@ -195,5 +195,66 @@ mod tests {
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Provider that always fails with a fixed [`AiError`], used to assert the
+    /// endpoint's status-code mapping without a live upstream.
+    struct FailingProvider(AiError);
+
+    #[async_trait::async_trait]
+    impl admin_core::AiProvider for FailingProvider {
+        fn info(&self) -> admin_core::AiProviderInfo {
+            admin_core::AiProviderInfo {
+                id: "failing".to_string(),
+                display_name: "Failing".to_string(),
+                is_llm: false,
+            }
+        }
+
+        async fn complete(
+            &self,
+            _params: AiCompletionParams,
+        ) -> Result<AiCompletionResult, AiError> {
+            Err(self.0.clone())
+        }
+
+        async fn improve(&self, _params: AiImproveParams) -> Result<AiImproveResult, AiError> {
+            Err(self.0.clone())
+        }
+    }
+
+    async fn status_for(error: AiError) -> StatusCode {
+        let app = ai_router(AuthGuard::development(), Arc::new(FailingProvider(error)));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/complete")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"value":"hello"}"#))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn rate_limited_maps_to_429_not_not_configured() {
+        assert_eq!(
+            status_for(AiError::RateLimited).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_maps_to_408() {
+        assert_eq!(
+            status_for(AiError::Timeout).await,
+            StatusCode::REQUEST_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn not_configured_still_maps_to_503() {
+        assert_eq!(
+            status_for(AiError::NotConfigured).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
