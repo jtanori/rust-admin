@@ -13,7 +13,7 @@ use admin_core::trash::{is_soft_deleted, iso_timestamp_now, soft_delete_in_place
 use admin_core::{
     compute_record_diff, AdminResource, AuditAction, AuditStatus, BatchDeleteRequest,
     BatchUpdateRequest, DataError, DataProviderExt, ExportFormat, GetListParams, ParsedSmartQuery,
-    RecordId, RecordRevision, SavedViewPreset, SharedProvider,
+    RecordId, RecordRevision, SavedViewPreset, SharedProvider, Sort,
 };
 use admin_forms::{
     decide_autosave, form_draft_key, use_form, AutoSaveConfig, AutoSaveDecision, AutoSaveMode,
@@ -51,8 +51,10 @@ use crate::use_list::{use_list, ListGeneration};
 const RECYCLE_BIN_SEARCH_DEBOUNCE_MS: u32 = 120;
 
 fn recycle_bin_list_params(query: &RecycleBinQuery) -> GetListParams {
-    let mut params =
-        GetListParams::new(query.page, query.per_page.max(1)).with_trash(TrashFilter::DeletedOnly);
+    let mut params = GetListParams::new(query.page, query.per_page.max(1))
+        .with_trash(TrashFilter::DeletedOnly)
+        // A unique key keeps pages stable even when a provider's scan order changes.
+        .with_sort(Some(Sort::asc("id")));
     if !query.search.trim().is_empty() {
         params = params.with_search(query.search.clone());
     }
@@ -1214,6 +1216,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         });
     });
 
+    // A mutation can change the deleted rows without advancing the global
+    // source revision. Invalidate the snapshot before re-reading so a failed
+    // refresh cannot leave the old rows eligible for destructive actions.
+    let invalidate_trash_after_mutation = move || {
+        let _ = trash_generation.try_set(None);
+        let _ = pending_purge.try_set(None);
+    };
+
     let on_trash_query_change = Callback::new(move |next: RecycleBinQuery| {
         let previous = trash_query.get_untracked();
         if next == previous {
@@ -1416,6 +1426,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if data_generation.try_get_untracked().is_some() {
                         refetch_for_commit.dispatch(());
                     }
+                    invalidate_trash_after_mutation();
                     if trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
@@ -1471,6 +1482,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
                 if data_generation.try_get_untracked().is_some() {
                     refetch_for_fail.dispatch(());
+                }
+                if matches!(
+                    transition,
+                    UndoTransition::SoftDelete | UndoTransition::Restore
+                ) {
+                    invalidate_trash_after_mutation();
                 }
                 if trash_open.try_get_untracked() == Some(true)
                     && can_delete.try_get_untracked().unwrap_or(false)
@@ -2249,6 +2266,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     let _ = trash_total
                                         .try_update(|n| *n = n.saturating_add(removed as u64));
                                 }
+                                invalidate_trash_after_mutation();
                                 if trash_open.try_get_untracked() == Some(true)
                                     && can_delete.try_get_untracked().unwrap_or(false)
                                 {
@@ -2338,6 +2356,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 refetch_list.dispatch(());
                             }
                             if soft_delete {
+                                invalidate_trash_after_mutation();
                                 if trash_open.try_get_untracked() == Some(true)
                                     && can_delete.try_get_untracked().unwrap_or(false)
                                 {
@@ -2494,6 +2513,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             if trash_generation.try_get_untracked() == Some(Some(expected_gen)) {
                                 let _ = trash_total.try_update(|n| *n = n.saturating_add(1));
                             }
+                            invalidate_trash_after_mutation();
                             if trash_open.try_get_untracked() == Some(true)
                                 && can_delete.try_get_untracked().unwrap_or(false)
                             {
@@ -2629,6 +2649,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         );
                     }
                     query_client.invalidate_resource(T::RESOURCE_NAME);
+                    invalidate_trash_after_mutation();
                     // Re-read the active page/search after a restore. The
                     // mutation may have finished after the operator changed
                     // pages, and the current page may now need clamping.
@@ -2672,6 +2693,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
+                        invalidate_trash_after_mutation();
                         let _ = fetch_trash.try_run(());
                         if matches!(error, DataError::Conflict(_))
                             && data_generation.try_get_untracked().is_some()
@@ -2848,6 +2870,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         });
                     }
                     query_client.invalidate_resource(T::RESOURCE_NAME);
+                    invalidate_trash_after_mutation();
                     // Always re-read the active query after a purge. This
                     // handles partial batches, page changes while in flight,
                     // and a page that becomes invalid after the last row is
@@ -2904,6 +2927,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         let missing: HashSet<RecordId> = ids.into_iter().collect();
                         undo_controller.drop_entries_touching(&missing);
                     }
+                    invalidate_trash_after_mutation();
                     if !same_source
                         && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
                         && provider.source_epoch() != expected_gen.source_epoch
@@ -5485,6 +5509,7 @@ mod tests {
         let params = recycle_bin_list_params(&query);
         assert_eq!(params.pagination.page, 3);
         assert_eq!(params.pagination.per_page, 100);
+        assert_eq!(params.sort_chain(), vec![admin_core::Sort::asc("id")]);
         assert_eq!(params.filter.search.as_deref(), Some("alpha"));
         assert!(params
             .filter
