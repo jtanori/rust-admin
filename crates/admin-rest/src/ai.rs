@@ -102,7 +102,14 @@ impl RestAiProvider {
             Ok(req) => req,
             Err(e) => {
                 // For serialization errors, create a completed future with the error
-                return Box::pin(async move { Err(e) });
+                let (tx_err, rx_err) = futures::channel::oneshot::channel();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = tx_err.send(Err(e));
+                });
+                return Box::pin(async move {
+                    let _ = rx_err.await;
+                    Err(e)
+                });
             }
         };
 
