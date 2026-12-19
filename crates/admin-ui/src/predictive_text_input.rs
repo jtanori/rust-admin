@@ -126,6 +126,8 @@ struct PredictiveTextInputState {
     is_completing: RwSignal<bool>,
     is_improving: RwSignal<bool>,
     completion_error: RwSignal<Option<String>>,
+    /// Stores the draft text when improve starts, for recovery if result is discarded
+    improve_draft: RwSignal<Option<String>>,
 }
 
 /// Predictive text input with AI-powered completion and improvement.
@@ -170,6 +172,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         is_completing: RwSignal::new(false),
         is_improving: RwSignal::new(false),
         completion_error: RwSignal::new(None),
+        improve_draft: RwSignal::new(None),
     };
 
     // Track the last value we set ourselves to detect external changes
@@ -307,7 +310,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         }
     };
 
-    // Handle explicit "Improve" action with generation tracking
+    // Handle explicit "Improve" action with generation tracking and draft recovery
     let provider_for_improve = provider.clone();
     let state_for_improve = state.clone();
     let last_known_value_for_improve = last_known_value;
@@ -319,6 +322,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         // Capture the generation at the time the improve action starts
         let generation = state.suggestion_generation.get_untracked() + 1;
         state.suggestion_generation.set(generation);
+        // Store the current draft for potential recovery if result is discarded
+        state.improve_draft.set(Some(value.get_untracked()));
 
         async move {
             let current_value = value.get_untracked();
@@ -336,11 +341,16 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                         last_known_value.set(improved.text.clone());
                         value.set(improved.text.clone());
                         on_input.run(improved.text);
+                        // Clear the stored draft since improvement was applied
+                        state.improve_draft.set(None);
                     }
                     Err(error) => {
                         state.completion_error.set(Some(error.to_string()));
                     }
                 }
+            } else {
+                // Generation stale - result discarded, but draft is preserved for recovery
+                // The improve_draft signal already holds the original draft
             }
             state.is_improving.set(false);
         }
@@ -389,7 +399,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                         )
                         placeholder=placeholder.unwrap_or_default()
                         prop:value=move || value.get()
-                        disabled=disabled || readonly
+                        disabled=disabled || readonly || state.is_improving.get()
                         readonly=readonly
                         aria-invalid=move || has_error.map(|s| s.get()).unwrap_or(false).then_some("true")
                         aria-describedby=aria_described_by
@@ -414,7 +424,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                         )
                         placeholder=placeholder.unwrap_or_default()
                         prop:value=move || value.get()
-                        disabled=disabled || readonly
+                        disabled=disabled || readonly || state.is_improving.get()
                         readonly=readonly
                         aria-invalid=move || has_error.map(|s| s.get()).unwrap_or(false).then_some("true")
                         aria-describedby=aria_described_by
@@ -467,6 +477,26 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                             disabled=move || state.is_improving.get()
                         >
                             {move || if state.is_improving.get() { "Improving…" } else { "Improve" }}
+                        </button>
+                    })
+                }}
+
+                {move || {
+                    // Show "Restore draft" button when improve was discarded but draft is preserved
+                    (!state.is_improving.get() && state.improve_draft.get().is_some()).then(|| view! {
+                        <button
+                            type="button"
+                            class="text-xs px-2 py-1 rounded border border-line hover:bg-surface transition-colors"
+                            on:click=move |_| {
+                                if let Some(draft) = state.improve_draft.get() {
+                                    last_known_value.set(draft.clone());
+                                    value.set(draft.clone());
+                                    on_input.run(draft);
+                                    state.improve_draft.set(None);
+                                }
+                            }
+                        >
+                            "Restore draft"
                         </button>
                     })
                 }}
