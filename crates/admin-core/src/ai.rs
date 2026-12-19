@@ -216,11 +216,11 @@ impl AiProvider for LocalDeterministicProvider {
 /// first letter of each sentence, ensure terminal punctuation.
 fn normalize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    let chars = text.chars();
     let mut after_sentence_end = true;
     let mut last_was_space = false;
 
-    while let Some(ch) = chars.next() {
+    for ch in chars {
         if ch.is_whitespace() {
             if !last_was_space && !out.is_empty() {
                 out.push(' ');
@@ -397,12 +397,11 @@ mod tests {
 
     // Simple future poller for sync tests
     fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
-        use std::future::Future;
         use std::pin::pin;
         use std::task::{Context, Poll, Waker};
         let mut future = pin!(future);
         let waker = Waker::noop();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(waker);
         loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(output) => return output,

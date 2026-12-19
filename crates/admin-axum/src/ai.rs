@@ -48,13 +48,11 @@ pub async fn complete(
     headers: HeaderMap,
     Json(request): Json<CompleteRequest>,
 ) -> Result<Json<AiCompletionResult>, (StatusCode, String)> {
-    if state.auth.is_session_mode() {
-        if state.auth.user(&headers).is_none() {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "authentication required".to_string(),
-            ));
-        }
+    if state.auth.is_session_mode() && state.auth.user(&headers).is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "authentication required".to_string(),
+        ));
     }
 
     state
@@ -83,13 +81,11 @@ pub async fn improve(
     headers: HeaderMap,
     Json(request): Json<ImproveRequest>,
 ) -> Result<Json<AiImproveResult>, (StatusCode, String)> {
-    if state.auth.is_session_mode() {
-        if state.auth.user(&headers).is_none() {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "authentication required".to_string(),
-            ));
-        }
+    if state.auth.is_session_mode() && state.auth.user(&headers).is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "authentication required".to_string(),
+        ));
     }
 
     state

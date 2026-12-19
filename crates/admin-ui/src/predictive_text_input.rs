@@ -184,14 +184,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
 
     // Handle input changes
     let on_input_handler = {
-        let value = value.clone();
-        let on_input = on_input.clone();
         let state = state.clone();
         let provider = provider.clone();
-        let max_size = max_size;
-        let context = context.clone();
-        let prompt_generator = prompt_generator.clone();
-        let debounce_ms = debounce_ms;
 
         Callback::new(move |new_value: String| {
             value.set(new_value.clone());
@@ -215,13 +209,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
 
             // Spawn debounced task
             leptos::task::spawn_local({
-                let value = value.clone();
                 let state = state.clone();
-                let provider = provider.clone();
-                let max_size = max_size;
-                let context = context.clone();
-                let prompt_generator = prompt_generator.clone();
-                let debounce_ms = debounce_ms;
+                let provider = provider;
 
                 async move {
                     // Debounce
@@ -263,20 +252,15 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     };
 
     // Handle blur
-    let on_blur_handler = {
-        let on_blur = on_blur.clone();
-        move |_| {
-            if let Some(cb) = &on_blur {
-                cb.run(());
-            }
+    let on_blur_handler = move |_| {
+        if let Some(cb) = &on_blur {
+            cb.run(());
         }
     };
 
     // Handle keydown for Tab (accept suggestion) and Escape (dismiss)
     let on_keydown = {
-        let suggestion = state.suggestion.clone();
-        let value = value.clone();
-        let on_input = on_input.clone();
+        let suggestion = state.suggestion;
         move |ev: web_sys::KeyboardEvent| {
             if ev.key() == "Tab" && !suggestion.get_untracked().is_empty() {
                 ev.prevent_default();
@@ -294,21 +278,11 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
 
     // Handle explicit "Improve" action
     let provider_for_improve = provider.clone();
-    let value_for_improve = value.clone();
-    let on_input_for_improve = on_input.clone();
     let state_for_improve = state.clone();
-    let max_size_for_improve = max_size;
-    let context_for_improve = context.clone();
-    let prompt_generator_for_improve = prompt_generator.clone();
 
     let improve_action = leptos::prelude::Action::new(move |_: &()| {
         let provider = provider_for_improve.clone();
-        let value = value_for_improve.clone();
-        let on_input = on_input_for_improve.clone();
         let state = state_for_improve.clone();
-        let max_size = max_size_for_improve;
-        let context = context_for_improve.clone();
-        let prompt_generator = prompt_generator_for_improve.clone();
 
         async move {
             let current_value = value.get_untracked();
