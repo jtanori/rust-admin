@@ -20,7 +20,7 @@ use admin_forms::{
     AutoSaveStatus, DecodedDraft, FieldErrors, FormContext, FormDraftEnvelope,
 };
 use admin_grid::{
-    virtual_data_grid, virtual_tree_grid, DetailRenderer, SelectionController,
+    virtual_data_grid, virtual_tree_grid, CellSaveRequest, DetailRenderer, SelectionController,
     PINNED_DEFAULT_WIDTH_PX,
 };
 use admin_query::QueryClient;
@@ -1836,132 +1836,162 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     );
 
     // ---- Inline cell / Kanban / Calendar commit -------------------------
-    let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
-        let expected_gen = current_source_generation();
-        let epoch = expected_gen.source_epoch;
-        if in_flight_edits.with_value(|edits| edits.contains(&id, epoch)) {
-            toaster.info(
-                format!("Update pending on #{id}"),
-                "Wait for the current change to finish before editing again.",
-            );
-            return;
-        }
-
-        let captured = RwSignal::new(Option::<(T, T)>::None);
-
-        set_data.update(|rows| {
-            if let Some(position) = rows.iter().position(|row| row.record_id() == id) {
-                let before = rows[position].clone();
-                if rows[position].set_field_value(&field, &value) {
-                    captured.set(Some((before, rows[position].clone())));
-                }
+    let commit_field_with_completion = Callback::new(
+        move |(id, field, value, complete): (
+            RecordId,
+            String,
+            String,
+            Callback<Result<(), String>>,
+        )| {
+            let finish = move |result: Result<(), String>| {
+                let _ = complete.try_run(result);
+            };
+            let expected_gen = current_source_generation();
+            let epoch = expected_gen.source_epoch;
+            if in_flight_edits.with_value(|edits| edits.contains(&id, epoch)) {
+                toaster.info(
+                    format!("Update pending on #{id}"),
+                    "Wait for the current change to finish before editing again.",
+                );
+                finish(Err(
+                    "Another update is already pending for this record.".to_string()
+                ));
+                return;
             }
-        });
 
-        let Some((before, after)) = captured.get_untracked() else {
-            return;
-        };
+            let captured = RwSignal::new(Option::<(T, T)>::None);
 
-        in_flight_edits.update_value(|edits| edits.insert(id.clone(), epoch));
-
-        let my_seq = next_mutation_seq();
-        reserve_undo(expected_gen, my_seq);
-        let _ =
-            query_client.with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
-        let actor = auth.current_or_viewer();
-
-        toaster.info(
-            format!("{} #{id} updated", T::RESOURCE_LABEL),
-            format!("{field} → {value} (0ms optimistic)"),
-        );
-
-        let provider = provider.get_value();
-        let query_client = query_client.get_value();
-        let id_for_task = id.clone();
-        let refetch_list = refetch;
-
-        leptos::task::spawn_local(async move {
-            let result = provider
-                .update::<T>(T::RESOURCE_NAME, &id_for_task, &after)
-                .await;
-            let _ = in_flight_edits.try_update_value(|edits| {
-                edits.remove(&id_for_task, epoch);
-            });
-            let same_source = invalidation_revision.try_get_untracked()
-                == Some(expected_gen.revision)
-                && provider.source_epoch() == expected_gen.source_epoch;
-
-            match result {
-                Ok(_) => {
-                    audit.log(
-                        &actor,
-                        AuditAction::InlineEdit,
-                        T::RESOURCE_NAME,
-                        id_for_task.to_string(),
-                        format!("Inline edit: {field} = '{value}'"),
-                        AuditStatus::Committed,
-                    );
-                    // Authoritative commit: bump again so derived caches
-                    // (reference sub-tables) that revalidated during the
-                    // optimistic window refetch against the committed store.
-                    query_client.bump_resource(T::RESOURCE_NAME);
-                    settle_undo(
-                        expected_gen,
-                        my_seq,
-                        same_source,
-                        Some(UndoCommand {
-                            label: format!("Inline edit {} #{}", T::RESOURCE_LABEL, id_for_task),
-                            before_rows: vec![before],
-                            after_rows: vec![after],
-                            affected_ids: vec![id_for_task],
-                        }),
-                    );
+            set_data.update(|rows| {
+                if let Some(position) = rows.iter().position(|row| row.record_id() == id) {
+                    let before = rows[position].clone();
+                    if rows[position].set_field_value(&field, &value) {
+                        captured.set(Some((before, rows[position].clone())));
+                    }
                 }
-                Err(error) => {
-                    if same_source {
-                        let mut restored = false;
-                        let _ = set_data.try_update(|rows| {
-                            if let Some(position) =
-                                rows.iter().position(|row| row.record_id() == id_for_task)
-                            {
-                                if rows[position] == after {
-                                    rows[position] = before.clone();
-                                    restored = true;
+            });
+
+            let Some((before, after)) = captured.get_untracked() else {
+                finish(Err(format!("Could not apply {field} to record #{id}.")));
+                return;
+            };
+
+            in_flight_edits.update_value(|edits| edits.insert(id.clone(), epoch));
+
+            let my_seq = next_mutation_seq();
+            reserve_undo(expected_gen, my_seq);
+            let _ = query_client
+                .with_value(|client| client.optimistic_update(T::RESOURCE_NAME, &after));
+            let actor = auth.current_or_viewer();
+
+            toaster.info(
+                format!("{} #{id} updated", T::RESOURCE_LABEL),
+                format!("{field} → {value} (0ms optimistic)"),
+            );
+
+            let provider = provider.get_value();
+            let query_client = query_client.get_value();
+            let id_for_task = id.clone();
+            let refetch_list = refetch;
+
+            leptos::task::spawn_local(async move {
+                let result = provider
+                    .update::<T>(T::RESOURCE_NAME, &id_for_task, &after)
+                    .await;
+                let _ = in_flight_edits.try_update_value(|edits| {
+                    edits.remove(&id_for_task, epoch);
+                });
+                let same_source = invalidation_revision.try_get_untracked()
+                    == Some(expected_gen.revision)
+                    && provider.source_epoch() == expected_gen.source_epoch;
+
+                match result {
+                    Ok(_) => {
+                        audit.log(
+                            &actor,
+                            AuditAction::InlineEdit,
+                            T::RESOURCE_NAME,
+                            id_for_task.to_string(),
+                            format!("Inline edit: {field} = '{value}'"),
+                            AuditStatus::Committed,
+                        );
+                        // Authoritative commit: bump again so derived caches
+                        // (reference sub-tables) that revalidated during the
+                        // optimistic window refetch against the committed store.
+                        query_client.bump_resource(T::RESOURCE_NAME);
+                        settle_undo(
+                            expected_gen,
+                            my_seq,
+                            same_source,
+                            Some(UndoCommand {
+                                label: format!(
+                                    "Inline edit {} #{}",
+                                    T::RESOURCE_LABEL,
+                                    id_for_task
+                                ),
+                                before_rows: vec![before],
+                                after_rows: vec![after],
+                                affected_ids: vec![id_for_task],
+                            }),
+                        );
+                        finish(Ok(()));
+                    }
+                    Err(error) => {
+                        if same_source {
+                            let mut restored = false;
+                            let _ = set_data.try_update(|rows| {
+                                if let Some(position) =
+                                    rows.iter().position(|row| row.record_id() == id_for_task)
+                                {
+                                    if rows[position] == after {
+                                        rows[position] = before.clone();
+                                        restored = true;
+                                    }
                                 }
+                            });
+                            if restored {
+                                let _ = query_client.rollback_row(
+                                    T::RESOURCE_NAME,
+                                    &before,
+                                    &after,
+                                    expected_gen.revision,
+                                    expected_gen.source_epoch,
+                                );
+                                toaster.error(
+                                    format!("Inline edit rolled back on #{id_for_task}"),
+                                    error.to_string(),
+                                );
+                            } else {
+                                query_client.invalidate_resource(T::RESOURCE_NAME);
+                                if data_generation.try_get_untracked().is_some() {
+                                    refetch_list.dispatch(());
+                                }
+                                toaster.error(
+                                    format!("Inline edit failed on #{id_for_task}"),
+                                    format!("{error} — refreshing view from the data source."),
+                                );
                             }
-                        });
-                        if restored {
-                            let _ = query_client.rollback_row(
-                                T::RESOURCE_NAME,
-                                &before,
-                                &after,
-                                expected_gen.revision,
-                                expected_gen.source_epoch,
-                            );
-                            toaster.error(
-                                format!("Inline edit rolled back on #{id_for_task}"),
-                                error.to_string(),
-                            );
                         } else {
-                            query_client.invalidate_resource(T::RESOURCE_NAME);
-                            if data_generation.try_get_untracked().is_some() {
-                                refetch_list.dispatch(());
-                            }
                             toaster.error(
                                 format!("Inline edit failed on #{id_for_task}"),
-                                format!("{error} — refreshing view from the data source."),
+                                format!(
+                                    "{error} — view kept in sync with the current data source."
+                                ),
                             );
                         }
-                    } else {
-                        toaster.error(
-                            format!("Inline edit failed on #{id_for_task}"),
-                            format!("{error} — view kept in sync with the current data source."),
-                        );
+                        settle_undo(expected_gen, my_seq, same_source, None);
+                        finish(Err(error.to_string()));
                     }
-                    settle_undo(expected_gen, my_seq, same_source, None);
                 }
-            }
-        });
+            });
+        },
+    );
+    let commit_field = Callback::new(move |(id, field, value): (RecordId, String, String)| {
+        commit_field_with_completion.run((
+            id,
+            field,
+            value,
+            Callback::new(|_: Result<(), String>| ()),
+        ));
     });
 
     // ---- Bulk field update ----------------------------------------------
@@ -4267,8 +4297,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             Signal::derive(move || loading.get()),
                             role,
                             selection,
-                            Callback::new(move |(id, field, value)| {
-                                commit_field.run((id, field, value));
+                            Callback::new(move |request: CellSaveRequest| {
+                                let complete = request.complete;
+                                commit_field_with_completion.run((
+                                    request.record_id,
+                                    request.column.to_string(),
+                                    request.value,
+                                    complete,
+                                ));
                             }),
                             540.0,
                             48.0,

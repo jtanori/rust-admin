@@ -1727,7 +1727,7 @@ mod tests {
             vec![admin_core::FieldSchema {
                 key: "id",
                 label: "ID",
-                kind: admin_core::FieldType::Integer,
+                kind: admin_core::SchemaFieldType::Integer,
                 required: false,
                 readonly: true,
                 format: None,
