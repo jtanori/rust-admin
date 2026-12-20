@@ -1266,21 +1266,30 @@ fn parse_shape(
                     )? {
                         ParsedStringEnum::Absent => {}
                         ParsedStringEnum::Values(options) => {
-                            shape.options = if shape.options.is_empty() {
-                                options.clone()
-                            } else {
+                            let outer_allows_null = object
+                                .get("enum")
+                                .and_then(Value::as_array)
+                                .is_some_and(|values| values.iter().any(Value::is_null));
+                            let branch_has_enum = branch.get("enum").is_some();
+                            shape.options = if branch_has_enum {
                                 shape
                                     .options
                                     .into_iter()
                                     .filter(|option| options.contains(option))
                                     .collect()
+                            } else {
+                                options
                             };
-                            if object.get("enum").is_some()
-                                && !object
-                                    .get("enum")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|values| values.iter().any(Value::is_null))
-                            {
+                            if branch_has_enum && shape.options.is_empty() && outer_allows_null {
+                                return Ok(ShapeInfo {
+                                    kind: FieldKind::Unknown,
+                                    format: None,
+                                    options: Vec::new(),
+                                    nullable: Some(true),
+                                    unsupported: false,
+                                });
+                            }
+                            if object.get("enum").is_some() && !outer_allows_null {
                                 shape.nullable = Some(false);
                             }
                         }
@@ -2062,7 +2071,8 @@ mod tests {
                 "nested_access":{"anyOf":[{"anyOf":[{"type":"string","readOnly":true},{"type":"null"}]},{"type":"null"}]},
                 "union_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused",null]},
                 "non_null_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused"]},
-                "intersected_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]}
+                "intersected_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]},
+                "null_only_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["paused",null]}
             }}))}),
             json!({"PrivateText":{"type":"string","readOnly":true}}),
         );
@@ -2094,6 +2104,14 @@ mod tests {
         assert_eq!(
             item.field("intersected_enum").unwrap().declarations.options,
             ["active"]
+        );
+        assert_eq!(
+            item.field("null_only_enum").unwrap().kind,
+            FieldKind::Unknown
+        );
+        assert_eq!(
+            item.field("null_only_enum").unwrap().declarations.nullable,
+            Some(true)
         );
     }
 
