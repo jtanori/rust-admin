@@ -133,6 +133,94 @@ Behaviour:
 * **Pagination** defaults to page 1 and up to 100,000 rows (the demo asks for one
   page of 100k and lets the grid virtualize).
 
+## Federated search
+
+Register a `SearchProvider` to mount the global federated search endpoint:
+
+```rust
+use admin_core::{RecordId, Role, RoleSearchPolicy, SearchResult, SharedSearchProvider};
+use admin_core::InMemorySearchProvider;
+
+let provider: SharedSearchProvider = std::sync::Arc::new(
+    InMemorySearchProvider::new()
+        .with_resource_label("customers", "Customers")
+        .with_result(SearchResult {
+            id: RecordId::Number(1),
+            resource: "customers".to_string(),
+            resource_label: Some("Customers".to_string()),
+            title: "Acme Corporation".to_string(),
+            description: None,
+            url: Some("/customers/1".to_string()),
+            score: None,
+        }),
+);
+
+let policy = std::sync::Arc::new(
+    RoleSearchPolicy::new()
+        .deny_resource(Role::Viewer, "internal_notes")
+        .deny_record(Role::Viewer, "customers", RecordId::Number(1)),
+);
+
+let app = AdminAxumRouter::new()
+    .with_search_provider(provider)
+    .with_search_policy(policy)
+    .into_router();
+```
+
+`GET /api/_admin/search` accepts:
+
+| Query parameter | Meaning |
+| :--- | :--- |
+| `q` | search query string |
+| `resources` | optional comma-separated resource filter |
+| `limit` | optional maximum results (`1..=100`, default `20`) |
+
+The response is JSON:
+
+```json
+{
+  "results": [
+    {
+      "id": 1,
+      "resource": "customers",
+      "resource_label": "Customers",
+      "title": "Acme Corporation",
+      "url": "/customers/1"
+    }
+  ],
+  "grouped": [
+    {
+      "resource": "customers",
+      "resource_label": "Customers",
+      "results": [ /* same result shape */ ]
+    }
+  ],
+  "total": 1
+}
+```
+
+* **Mounted only with a provider.** Without `with_search_provider`, the route is
+  unclaimed (`404`), matching `/api/_rpc` and `/api/_admin/ai/*`.
+* **Auth gate.** In session mode a valid signed session cookie is required
+  (`401` otherwise) and the caller role/subject comes from the session; the
+  client-supplied `x-admin-role` header is ignored. Development-header mode
+  follows the router's existing `x-admin-role` policy (default `Admin`).
+* **Server-side filtering.** Before serialization, the handler filters provider
+  results through `SearchAccessPolicy` for both
+  `can_list_resource(caller, resource)` and `can_show_record(caller, resource, id)`,
+  then clamps to the effective limit and groups results alphabetically by
+  resource. Default `RoleSearchPolicy` allows every role to read unless a
+  resource or record is explicitly denied; implement `SearchAccessPolicy`
+  directly for dynamic/attribute-based rules.
+* **Bounded/sanitized errors.** Errors map to `400` (`INVALID_REQUEST`), `401`
+  (`UNAUTHORIZED`), `408` (`TIMEOUT`), `429` (`RATE_LIMITED`), `502`
+  (`UPSTREAM_ERROR`), `503` (`NOT_CONFIGURED`), or `500` (`PROVIDER_ERROR`)
+  with a `CODE: message` body that never includes upstream details or stack
+  traces.
+
+The matching browser transport is `admin_rest::RestSearchProvider` (see
+[Command palette](../views-and-components/command-palette-and-ux.md)).
+
 ## RBAC headers
 
 ```http

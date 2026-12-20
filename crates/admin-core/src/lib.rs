@@ -36,6 +36,7 @@ pub mod rbac;
 pub mod realtime;
 pub mod resource;
 pub mod schema;
+pub mod search;
 pub mod theme;
 pub mod trash;
 pub mod tree;
@@ -60,6 +61,7 @@ pub use rbac::*;
 pub use realtime::*;
 pub use resource::*;
 pub use schema::*;
+pub use search::*;
 pub use theme::*;
 pub use trash::*;
 pub use tree::*;
@@ -81,6 +83,10 @@ pub mod prelude {
     pub use crate::rbac::{mask_sensitive_value, EnterprisePolicy, FieldPermission};
     pub use crate::resource::{
         AdminResource, ColumnDef, ReferenceFieldMeta, ResourceMeta, SelectFieldMeta,
+    };
+    pub use crate::search::{
+        SearchAccessPolicy, SearchCaller, SearchError, SearchGroup, SearchProvider, SearchRequest,
+        SearchResult, SharedSearchProvider,
     };
     pub use crate::tree::{flatten_visible_tree, FlattenedTreeNode, HierarchicalResource};
     pub use crate::types::{
