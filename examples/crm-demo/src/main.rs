@@ -14,7 +14,7 @@ use admin_ui::{
     apply_preferences, load_preferences, provide_i18n, settings_panel, setup_wizard,
     toggle_dark_mode, AdminClient, AppShell, AuditDrawer, CommandItem, CommandPalette,
     I18nController, LoginScreen, NotFoundState, OfflineBanner, SessionAuthScreen, SessionUser,
-    ToastController, Toaster,
+    TelemetryHud, TelemetrySources, ToastController, Toaster,
 };
 // Glob import so `cargo admin` can register new resources without also
 // patching the import list.
@@ -427,6 +427,25 @@ pub fn App() -> impl IntoView {
     let misses = query_client.misses;
     let rollbacks = query_client.rollbacks;
     let cache_for_retry = query_client.clone();
+
+    // Telemetry HUD sources: measured SWR cache stats and the shared SSE feed.
+    // Active driver / row counters have no real source in the demo and stay N/A.
+    let telemetry_cache_client = query_client.clone();
+    let telemetry_sources = TelemetrySources {
+        cache_stats: Some(Signal::derive(move || {
+            // Touch the reactive counters so the snapshot refreshes on cache
+            // activity; entry_count is read from the client's current state.
+            let _ = telemetry_cache_client.hits.get();
+            let _ = telemetry_cache_client.misses.get();
+            let _ = telemetry_cache_client.rollbacks.get();
+            let _ = telemetry_cache_client.invalidation_revision.get();
+            Some(telemetry_cache_client.cache_stats())
+        })),
+        sse_connected: Some(Signal::derive(move || live_feed.connected.get())),
+        sse_seq: Some(Signal::derive(move || live_feed.seq.get())),
+        sse_lagged: Some(Signal::derive(move || live_feed.lagged.get())),
+        ..TelemetrySources::default()
+    };
 
     // ---- Navigation state -------------------------------------------------
     // Path-based routes: `/`, `/customers`, `/products`, `/orders`,
@@ -964,6 +983,8 @@ pub fn App() -> impl IntoView {
                     guard=unsaved_guard
                     confirm_label=move || i18n.t("action.leave_without_saving")
                 />
+
+                <TelemetryHud sources=telemetry_sources />
 
                 <Toaster />
             }

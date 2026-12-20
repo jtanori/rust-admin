@@ -143,6 +143,11 @@ Trunk hashes filenames, so immutable caching is safe.
 * SSE reconnects automatically; monitor connection counts and `broadcast` lag.
 * The UI's telemetry bar already exposes SWR hits, fetches, rollbacks and SSE state;
   mirror those counters into your metrics backend by wrapping `QueryClient`.
+* The demo mounts `<TelemetryHud />` (toggle with `⌘.` / `Ctrl+.`). Every value is
+  measured: `requestAnimationFrame` frame time/FPS, `performance.memory` only where
+  the browser exposes it (otherwise `N/A`), SWR counters from
+  `QueryClient::cache_stats()`, and the shared SSE feed's connected/seq/lagged state.
+  Nothing shown by the HUD is hardcoded or synthetic.
 
 ## Scaling notes
 

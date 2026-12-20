@@ -51,6 +51,21 @@ impl CacheSnapshot {
     }
 }
 
+/// Snapshot of cache statistics for telemetry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStats {
+    /// Total number of cached entries across all resources.
+    pub entry_count: usize,
+    /// Total number of cache hits.
+    pub hits: u64,
+    /// Total number of cache misses.
+    pub misses: u64,
+    /// Total number of rollbacks.
+    pub rollbacks: u64,
+    /// Current invalidation revision.
+    pub invalidation_revision: u64,
+}
+
 #[derive(Clone)]
 pub struct QueryClient {
     entries: Arc<Mutex<HashMap<QueryKey, StoredEntry>>>,
@@ -441,6 +456,22 @@ impl QueryClient {
             .filter(|key| key.resource == resource)
             .count()
     }
+
+    /// Returns total number of cached entries across all resources.
+    pub fn total_entry_count(&self) -> usize {
+        lock(&self.entries).len()
+    }
+
+    /// Returns a snapshot of all cache statistics for telemetry.
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            entry_count: self.total_entry_count(),
+            hits: self.hits.get_untracked(),
+            misses: self.misses.get_untracked(),
+            rollbacks: self.rollbacks.get_untracked(),
+            invalidation_revision: self.invalidation_revision.get_untracked(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -790,5 +821,45 @@ mod tests {
                 .data,
             vec![initial]
         );
+    }
+
+    #[test]
+    fn cache_stats_tracks_entries_hits_misses_rollbacks_and_revision() {
+        let _owner = owner();
+        let client = QueryClient::new();
+        let params = GetListParams::default();
+        let key = QueryKey::new("items", &params);
+
+        assert_eq!(
+            client.cache_stats(),
+            CacheStats {
+                entry_count: 0,
+                hits: 0,
+                misses: 0,
+                rollbacks: 0,
+                invalidation_revision: 0,
+            }
+        );
+
+        // A miss on an empty cache, then one stored entry and a hit.
+        assert!(client.get_cached_list::<Item>(&key).is_none());
+        client.set_cached_list(key.clone(), &Vec::<Item>::new(), 0);
+        assert_eq!(client.total_entry_count(), 1);
+        assert!(client.get_cached_list::<Item>(&key).is_some());
+
+        let stats = client.cache_stats();
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.rollbacks, 0);
+        assert_eq!(stats.invalidation_revision, 0);
+
+        // Invalidating everything drops entries and bumps the revision.
+        client.invalidate_all();
+        let stats = client.cache_stats();
+        assert_eq!(stats.entry_count, 0);
+        assert_eq!(stats.invalidation_revision, 1);
+        // A snapshot is a point-in-time copy, not a live view.
+        assert_eq!(stats.hits, 1);
     }
 }
