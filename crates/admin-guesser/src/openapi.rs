@@ -1161,6 +1161,7 @@ struct ShapeInfo {
     format: Option<FieldFormat>,
     options: Vec<String>,
     nullable: Option<bool>,
+    enum_constrained: bool,
     unsupported: bool,
 }
 
@@ -1248,6 +1249,9 @@ fn parse_shape(
                     resolver,
                     depth + 1,
                 )?;
+                if composition == "oneOf" && shape.nullable == Some(true) {
+                    return Ok(unsupported_shape(Some(true)));
+                }
                 shape.nullable = Some(true);
                 if shape.kind == FieldKind::String {
                     if let Some(format) = object
@@ -1271,7 +1275,7 @@ fn parse_shape(
                                 .and_then(Value::as_array)
                                 .is_some_and(|values| values.iter().any(Value::is_null));
                             let branch_has_enum =
-                                branch.get("enum").is_some() || !shape.options.is_empty();
+                                branch.get("enum").is_some() || shape.enum_constrained;
                             shape.options = if branch_has_enum {
                                 shape
                                     .options
@@ -1281,14 +1285,18 @@ fn parse_shape(
                             } else {
                                 options
                             };
-                            if branch_has_enum && shape.options.is_empty() && outer_allows_null {
-                                return Ok(ShapeInfo {
-                                    kind: FieldKind::Unknown,
-                                    format: None,
-                                    options: Vec::new(),
-                                    nullable: Some(true),
-                                    unsupported: false,
-                                });
+                            if branch_has_enum && shape.options.is_empty() {
+                                if outer_allows_null {
+                                    return Ok(ShapeInfo {
+                                        kind: FieldKind::Unknown,
+                                        format: None,
+                                        options: Vec::new(),
+                                        nullable: Some(true),
+                                        enum_constrained: true,
+                                        unsupported: false,
+                                    });
+                                }
+                                return Ok(unsupported_shape(Some(false)));
                             }
                             if object.get("enum").is_some() && !outer_allows_null {
                                 shape.nullable = Some(false);
@@ -1330,6 +1338,7 @@ fn parse_shape(
                     format: None,
                     options: Vec::new(),
                     nullable: Some(true),
+                    enum_constrained: object.get("enum").is_some(),
                     unsupported: false,
                 });
             } else {
@@ -1352,6 +1361,7 @@ fn parse_shape(
             format: None,
             options: Vec::new(),
             nullable: Some(true),
+            enum_constrained: object.get("enum").is_some(),
             unsupported: false,
         });
     }
@@ -1398,6 +1408,7 @@ fn parse_shape(
             format: None,
             options,
             nullable,
+            enum_constrained: object.get("enum").is_some(),
             unsupported: false,
         });
     };
@@ -1450,6 +1461,7 @@ fn parse_shape(
         format,
         options,
         nullable,
+        enum_constrained: object.get("enum").is_some(),
         unsupported,
     })
 }
@@ -1460,6 +1472,7 @@ fn unsupported_shape(nullable: Option<bool>) -> ShapeInfo {
         format: None,
         options: Vec::new(),
         nullable,
+        enum_constrained: false,
         unsupported: true,
     }
 }
@@ -2086,8 +2099,10 @@ mod tests {
                 "intersected_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]},
                 "null_only_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["paused",null]},
                 "nested_enum":{"anyOf":[{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["active","paused",null]},
-                "nested_one_enum":{"oneOf":[{"oneOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["active","paused",null]},
-                "null_enum":{"enum":[null]}
+                "nested_one_enum":{"oneOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]},
+                "null_enum":{"enum":[null]},
+                "overlapping_one_of":{"oneOf":[{"enum":["active",null]},{"type":"null"}]},
+                "empty_nested_enum":{"anyOf":[{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["paused"]}
             }}))}),
             json!({"PrivateText":{"type":"string","readOnly":true}}),
         );
@@ -2140,6 +2155,22 @@ mod tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.field == "null_enum"));
+        assert_eq!(
+            item.field("overlapping_one_of").unwrap().kind,
+            FieldKind::Json
+        );
+        assert!(item.diagnostics.iter().any(|diagnostic| {
+            diagnostic.field == "overlapping_one_of"
+                && diagnostic.code == DiagnosticCode::UnsupportedShape
+        }));
+        assert_eq!(
+            item.field("empty_nested_enum").unwrap().kind,
+            FieldKind::Json
+        );
+        assert!(item.diagnostics.iter().any(|diagnostic| {
+            diagnostic.field == "empty_nested_enum"
+                && diagnostic.code == DiagnosticCode::UnsupportedShape
+        }));
     }
 
     #[test]
