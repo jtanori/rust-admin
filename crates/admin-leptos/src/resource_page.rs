@@ -148,6 +148,65 @@ impl PendingPurge {
             }
         }
     }
+
+    fn overlaps(&self, ids: &[RecordId]) -> bool {
+        match self {
+            Self::Single { id, .. } => ids.contains(id),
+            Self::Many { ids: requested, .. } => requested.iter().any(|id| ids.contains(id)),
+        }
+    }
+}
+
+/// Recover an epoch drift only while the published drawer snapshot still needs
+/// revalidation. A snapshot already loaded at the live epoch owns its own
+/// confirmations and must not be invalidated by an older mutation failure.
+fn epoch_drift_needs_invalidation(
+    expected: ListGeneration,
+    current: Option<ListGeneration>,
+    current_trash: Option<ListGeneration>,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    current.revision == expected.revision
+        && current.source_epoch != expected.source_epoch
+        && current_trash != Some(current)
+}
+
+/// Return only exact IDs whose single-row operation definitively reported a
+/// missing/conflicting recycle-bin row. A newer snapshot must already match the
+/// live source, and an epoch switch is not treated as the same source. Bulk
+/// errors do not identify which individual rows failed, so they return no IDs.
+fn definite_missing_ids(
+    is_single: bool,
+    error: &DataError,
+    expected: ListGeneration,
+    current: Option<ListGeneration>,
+    current_trash: Option<ListGeneration>,
+    requested: &[RecordId],
+    loaded: &[RecordId],
+) -> Vec<RecordId> {
+    if !is_single || !matches!(error, DataError::NotFound(_) | DataError::Conflict(_)) {
+        return Vec::new();
+    }
+    let Some(current) = current else {
+        return Vec::new();
+    };
+    if current_trash != Some(current) || current.source_epoch != expected.source_epoch {
+        return Vec::new();
+    }
+    requested
+        .iter()
+        .filter(|id| loaded.contains(id))
+        .cloned()
+        .collect()
+}
+
+/// Sequence numbers wrap in the existing fetch counter. This comparison keeps
+/// the high-water mark useful across that wrap without treating an older read
+/// as a newer revalidation.
+fn is_newer_fetch_token(token: u64, marker: u64) -> bool {
+    token != marker && token.wrapping_sub(marker) < (1u64 << 63)
 }
 
 fn purge_request_is_current(
@@ -670,6 +729,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let trash_generation = RwSignal::new(Option::<ListGeneration>::None);
     let trash_snapshot_token = RwSignal::new(0u64);
     let trash_busy_ids = RwSignal::new(HashSet::<RecordId>::new());
+    let trash_unavailable_ids = RwSignal::new(HashSet::<RecordId>::new());
+    // High-water fetch token for row-level reconciliation. A read that started
+    // before a definite failure cannot clear the block it observed too early.
+    let trash_unavailable_fetch_token = RwSignal::new(0u64);
     let trash_fetch_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let trash_search_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let trash_refresh_tick = RwSignal::new(0u64);
@@ -1253,6 +1316,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let _ = trash_rows.try_set(page.data);
                     let _ = trash_total.try_set(page.total);
                     let _ = trash_generation.try_set(Some(target_gen));
+                    if is_newer_fetch_token(token, trash_unavailable_fetch_token.get_untracked()) {
+                        // Only a refresh started after the failure revalidates
+                        // the blocked rows; an older in-flight read may not.
+                        let _ = trash_unavailable_ids.try_set(HashSet::new());
+                    }
                 }
                 Err(error) => {
                     let _ = trash_error.try_set(Some(error.to_string()));
@@ -1284,6 +1352,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         trash_generation.set(None);
         trash_rows.set(Vec::new());
         trash_total.set(0);
+        trash_unavailable_ids.set(HashSet::new());
         trash_error.set(None);
         trash_loading.set(true);
         // Invalidate both the in-flight request and a pending search timer.
@@ -2629,6 +2698,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             fetch_trash.run(());
             return;
         }
+        if trash_unavailable_ids.with_untracked(|ids| ids.contains(&id)) {
+            fetch_trash.run(());
+            return;
+        }
         if trash_busy_ids.with_untracked(|ids| ids.contains(&id)) {
             return;
         }
@@ -2771,6 +2844,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             fetch_trash.run(());
             return;
         }
+        if trash_unavailable_ids.with_untracked(|ids| ids.contains(&id)) {
+            fetch_trash.run(());
+            return;
+        }
         pending_purge.set(Some(PendingPurge::Single {
             generation: current,
             query_generation,
@@ -2792,6 +2869,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let ids: Vec<RecordId> =
             trash_rows.with_untracked(|rows| rows.iter().map(AdminResource::record_id).collect());
         if ids.is_empty() {
+            return;
+        }
+        if trash_unavailable_ids.with_untracked(|blocked| ids.iter().any(|id| blocked.contains(id)))
+        {
+            fetch_trash.run(());
             return;
         }
         let query = trash_query.get_untracked();
@@ -2836,12 +2918,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             );
             return;
         }
-        let failure_request = request.clone();
-        let (expected_gen, ids, is_single) = match request {
-            PendingPurge::Single { generation, id, .. } => (generation, vec![id], true),
-            PendingPurge::Many {
-                generation, ids, ..
-            } => (generation, ids, false),
+        let expected_gen = request.generation();
+        let (ids, is_single) = match &request {
+            PendingPurge::Single { id, .. } => (vec![id.clone()], true),
+            PendingPurge::Many { ids, .. } => (ids.clone(), false),
         };
         let loaded_ids: Vec<RecordId> =
             trash_rows.with_untracked(|rows| rows.iter().map(AdminResource::record_id).collect());
@@ -2850,6 +2930,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 "Purge cancelled",
                 "The recycle bin rows changed — please review the current page and try again.",
             );
+            fetch_trash.run(());
+            return;
+        }
+        if trash_unavailable_ids.with_untracked(|blocked| ids.iter().any(|id| blocked.contains(id)))
+        {
             fetch_trash.run(());
             return;
         }
@@ -2899,7 +2984,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         source_epoch: provider.source_epoch(),
                         revision,
                     });
-            let same_source = current_generation == Some(expected_gen);
             let action = if is_single {
                 AuditAction::Purge
             } else {
@@ -2983,6 +3067,54 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
+                    // The initiating confirmation was cleared before the
+                    // request started. Any confirmation visible now is newer;
+                    // preserve it unless this definite error affects its row.
+                    let newer_confirmation_is_open =
+                        pending_purge.try_get_untracked().flatten().is_some();
+                    let current_trash_generation = trash_generation.try_get_untracked().flatten();
+                    let missing_ids = if is_single
+                        && matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    {
+                        let loaded_ids = trash_rows
+                            .try_with_untracked(|rows| {
+                                rows.iter()
+                                    .map(AdminResource::record_id)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        definite_missing_ids(
+                            is_single,
+                            &error,
+                            expected_gen,
+                            current_generation,
+                            current_trash_generation,
+                            &ids,
+                            &loaded_ids,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if !missing_ids.is_empty() {
+                        // Do not let a read that started before this failure
+                        // clear the new block when it eventually publishes.
+                        let fetch_token =
+                            trash_fetch_seq.with_value(|seq| seq.load(Ordering::SeqCst));
+                        let _ = trash_unavailable_fetch_token.try_set(fetch_token);
+                        let _ = trash_unavailable_ids.try_update(|blocked| {
+                            blocked.extend(missing_ids.iter().cloned());
+                        });
+                        let cancel_confirmation = pending_purge
+                            .try_with_untracked(|pending| {
+                                pending
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.overlaps(&missing_ids))
+                            })
+                            .unwrap_or(false);
+                        if cancel_confirmation {
+                            let _ = pending_purge.try_set(None);
+                        }
+                    }
                     if matches!(error, DataError::NotFound(_))
                         && undo_generation.try_get_untracked() == Some(Some(expected_gen))
                     {
@@ -3001,13 +3133,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         Some(current_snapshot_token),
                     ) = (
                         current_generation,
-                        trash_generation.try_get_untracked().flatten(),
+                        current_trash_generation,
                         trash_query.try_get_untracked(),
                         trash_query_generation.try_get_untracked(),
                         trash_snapshot_token.try_get_untracked(),
                     ) {
                         purge_failure_invalidates_snapshot(
-                            &failure_request,
+                            &request,
                             current_generation,
                             current_trash_generation,
                             current_query_generation,
@@ -3017,15 +3149,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     } else {
                         false
                     };
-                    if authorizing_snapshot_is_current {
+                    if authorizing_snapshot_is_current && !newer_confirmation_is_open {
                         invalidate_trash_after_mutation();
                     }
-                    if !same_source
-                        && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
-                        && provider.source_epoch() != expected_gen.source_epoch
-                    {
+                    if epoch_drift_needs_invalidation(
+                        expected_gen,
+                        current_generation,
+                        current_trash_generation,
+                    ) {
                         query_client.invalidate_all();
                     } else if authorizing_snapshot_is_current
+                        && !newer_confirmation_is_open
                         && matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
@@ -3586,6 +3720,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 trash_generation.set(None);
                 trash_rows.set(Vec::new());
                 trash_total.set(0);
+                trash_unavailable_ids.set(HashSet::new());
                 trash_error.set(None);
                 trash_loading.set(false);
                 if trash_open.get_untracked() && can_delete.get_untracked() {
@@ -3622,6 +3757,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 trash_rows.set(Vec::new());
                 trash_total.set(0);
                 trash_generation.set(None);
+                trash_unavailable_ids.set(HashSet::new());
                 trash_error.set(None);
                 trash_loading.set(false);
                 if pending_delete.with_untracked(Option::is_some) {
@@ -5193,6 +5329,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             trash_generation.set(None);
                             trash_rows.set(Vec::new());
                             trash_total.set(0);
+                            trash_unavailable_ids.set(HashSet::new());
                             trash_loading.set(false);
                         })
                         rows=Signal::derive(move || trash_rows.get())
@@ -5202,6 +5339,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         loading=Signal::derive(move || trash_loading.get())
                         error=Signal::derive(move || trash_error.get())
                         busy_ids=Signal::derive(move || trash_busy_ids.get())
+                        unavailable_ids=Signal::derive(move || trash_unavailable_ids.get())
                         can_manage=can_delete
                         actions_blocked=Signal::derive(move || {
                             let _ = invalidation_revision.get();
@@ -5329,11 +5467,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
-        next_status_on_change, purge_failure_invalidates_snapshot, purge_ids_are_current,
-        purge_request_is_current, recycle_bin_list_params, recycle_bin_list_params_with_id_field,
-        resolve_restore_generation, AutoSaveInputs, InFlightEdits, ListGeneration,
-        LoadedDraftAction, PendingDrawerAction, PendingPurge, PendingUndoQueue, ViewMode,
+        can_start_calendar_drag, classify_loaded_draft, definite_missing_ids,
+        epoch_drift_needs_invalidation, is_dirty_or_diverged, is_newer_fetch_token,
+        next_needs_autosave, next_status_on_change, purge_failure_invalidates_snapshot,
+        purge_ids_are_current, purge_request_is_current, recycle_bin_list_params,
+        recycle_bin_list_params_with_id_field, resolve_restore_generation, AutoSaveInputs,
+        InFlightEdits, ListGeneration, LoadedDraftAction, PendingDrawerAction, PendingPurge,
+        PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
     use admin_ui::{RecycleBinPurgeScope, RecycleBinQuery};
@@ -5729,6 +5869,165 @@ mod tests {
         ));
         assert!(purge_ids_are_current(true, &ids, &ids[..1]));
         assert!(!purge_ids_are_current(false, &ids, &[]));
+    }
+
+    #[test]
+    fn epoch_recovery_preserves_an_already_revalidated_drawer_snapshot() {
+        let old = ListGeneration {
+            source_epoch: 1,
+            revision: 7,
+        };
+        let new = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+
+        assert!(epoch_drift_needs_invalidation(old, Some(new), Some(old)));
+        assert!(epoch_drift_needs_invalidation(old, Some(new), None));
+        assert!(!epoch_drift_needs_invalidation(old, Some(new), Some(new)));
+        assert!(!epoch_drift_needs_invalidation(old, Some(old), Some(old)));
+        assert!(!epoch_drift_needs_invalidation(
+            old,
+            Some(ListGeneration {
+                source_epoch: 2,
+                revision: 8,
+            }),
+            None,
+        ));
+    }
+
+    #[test]
+    fn definite_missing_rows_are_exact_single_ids_on_the_same_epoch() {
+        use admin_core::{DataError, RecordId};
+
+        let expected = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+        let current = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+        let string_id = RecordId::String("1".into());
+        let other_id = RecordId::Number(2);
+        let requested = [string_id.clone()];
+        let loaded = [string_id.clone(), other_id.clone()];
+
+        for error in [
+            DataError::NotFound("missing".into()),
+            DataError::Conflict("active".into()),
+        ] {
+            assert_eq!(
+                definite_missing_ids(
+                    true,
+                    &error,
+                    expected,
+                    Some(current),
+                    Some(current),
+                    &requested,
+                    &loaded,
+                ),
+                requested
+            );
+        }
+        assert!(definite_missing_ids(
+            true,
+            &DataError::Network("offline".into()),
+            expected,
+            Some(current),
+            Some(current),
+            &requested,
+            &loaded,
+        )
+        .is_empty());
+        assert!(definite_missing_ids(
+            false,
+            &DataError::NotFound("missing".into()),
+            expected,
+            Some(current),
+            Some(current),
+            &requested,
+            &loaded,
+        )
+        .is_empty());
+
+        // Identity is not coerced: a numeric ID is not the string ID "1".
+        assert!(definite_missing_ids(
+            true,
+            &DataError::NotFound("missing".into()),
+            expected,
+            Some(current),
+            Some(current),
+            &requested,
+            &[RecordId::Number(1)],
+        )
+        .is_empty());
+        assert!(definite_missing_ids(
+            true,
+            &DataError::NotFound("missing".into()),
+            ListGeneration {
+                source_epoch: 1,
+                revision: 7,
+            },
+            Some(ListGeneration {
+                source_epoch: 2,
+                revision: 7,
+            }),
+            Some(current),
+            &requested,
+            &loaded,
+        )
+        .is_empty());
+        assert!(definite_missing_ids(
+            true,
+            &DataError::NotFound("missing".into()),
+            expected,
+            Some(ListGeneration {
+                source_epoch: 2,
+                revision: 8,
+            }),
+            Some(expected),
+            &requested,
+            &loaded,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn purge_confirmation_overlap_and_fetch_tokens_are_stale_safe() {
+        use admin_core::RecordId;
+
+        let generation = ListGeneration {
+            source_epoch: 1,
+            revision: 1,
+        };
+        let query = RecycleBinQuery::default();
+        let first = RecordId::Number(1);
+        let second = RecordId::Number(2);
+        let single = PendingPurge::Single {
+            generation,
+            query_generation: 1,
+            query: query.clone(),
+            snapshot_token: 1,
+            id: first.clone(),
+        };
+        let many = PendingPurge::Many {
+            generation,
+            query_generation: 1,
+            query,
+            snapshot_token: 1,
+            ids: vec![second.clone()],
+            scope: RecycleBinPurgeScope::CurrentPage,
+        };
+        assert!(single.overlaps(std::slice::from_ref(&first)));
+        assert!(!single.overlaps(std::slice::from_ref(&second)));
+        assert!(many.overlaps(&[first.clone(), second.clone()]));
+        assert!(!many.overlaps(&[first]));
+
+        assert!(is_newer_fetch_token(11, 10));
+        assert!(!is_newer_fetch_token(10, 11));
+        assert!(is_newer_fetch_token(0, u64::MAX));
+        assert!(!is_newer_fetch_token(u64::MAX, 0));
     }
 
     #[test]

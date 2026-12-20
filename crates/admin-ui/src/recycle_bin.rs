@@ -149,6 +149,7 @@ pub fn RecycleBinDrawer<T>(
     #[prop(into)] loading: Signal<bool>,
     #[prop(into)] error: Signal<Option<String>>,
     #[prop(into)] busy_ids: Signal<HashSet<RecordId>>,
+    #[prop(into)] unavailable_ids: Signal<HashSet<RecordId>>,
     #[prop(into)] can_manage: Signal<bool>,
     #[prop(optional, into)] actions_blocked: Option<Signal<Option<&'static str>>>,
     on_refresh: Callback<()>,
@@ -239,6 +240,7 @@ where
                                     || loading.get()
                                     || rows.with(Vec::is_empty)
                                     || busy_ids.with(|ids| !ids.is_empty())
+                                    || unavailable_ids.with(|ids| !ids.is_empty())
                                     || actions_blocked.and_then(|signal| signal.get()).is_some()
                             })
                             on_click=Callback::new(move |_| on_purge_all.run(()))
@@ -346,6 +348,7 @@ where
                                 children=move |item| {
                                     let id = item.record_id();
                                     let id_for_busy = id.clone();
+                                    let id_for_unavailable = id.clone();
                                     let id_for_restore = id.clone();
                                     let id_for_purge = id.clone();
                                     let id_label = id.to_string();
@@ -354,9 +357,14 @@ where
                                     let is_busy = Signal::derive(move || {
                                         busy_ids.with(|ids| ids.contains(&id_for_busy))
                                     });
+                                    let is_unavailable = Signal::derive(move || {
+                                        unavailable_ids
+                                            .with(|ids| ids.contains(&id_for_unavailable))
+                                    });
                                     let is_disabled = Signal::derive(move || {
                                         !can_manage.get()
                                             || is_busy.get()
+                                            || is_unavailable.get()
                                             || actions_blocked
                                                 .and_then(|signal| signal.get())
                                                 .is_some()

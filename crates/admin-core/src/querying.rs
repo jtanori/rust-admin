@@ -72,17 +72,9 @@ impl SignedInteger {
     }
 
     fn from_usize(value: usize) -> Self {
-        Self::parse(&value.to_string()).expect("a usize is a valid decimal integer")
-    }
-
-    fn negated(&self) -> Self {
-        if self.is_zero() {
-            self.clone()
-        } else {
-            Self {
-                negative: !self.negative,
-                digits: self.digits.clone(),
-            }
+        Self {
+            negative: false,
+            digits: value.to_string(),
         }
     }
 
@@ -109,34 +101,41 @@ impl SignedInteger {
         }
     }
 
-    fn add(&self, other: &Self) -> Self {
-        if self.is_zero() {
-            return other.clone();
-        }
-        if other.is_zero() {
-            return self.clone();
-        }
-        if self.negative == other.negative {
-            return Self {
-                negative: self.negative,
-                digits: add_magnitudes(&self.digits, &other.digits),
-            };
-        }
-        match self.compare_magnitude(other) {
-            Ordering::Equal => Self::zero(),
-            Ordering::Greater => Self {
-                negative: self.negative,
-                digits: subtract_magnitudes(&self.digits, &other.digits),
-            },
-            Ordering::Less => Self {
-                negative: other.negative,
-                digits: subtract_magnitudes(&other.digits, &self.digits),
-            },
-        }
+    fn add(self, other: Self) -> Self {
+        let other_negative = other.negative;
+        self.add_with_sign(other, other_negative)
     }
 
-    fn sub(&self, other: &Self) -> Self {
-        self.add(&other.negated())
+    fn sub(self, other: Self) -> Self {
+        let other_negative = !other.negative;
+        self.add_with_sign(other, other_negative)
+    }
+
+    fn add_with_sign(mut self, other: Self, other_negative: bool) -> Self {
+        if other.is_zero() {
+            return self;
+        }
+        if self.is_zero() {
+            self.negative = other_negative;
+            self.digits = other.digits;
+            return self;
+        }
+        if self.negative == other_negative {
+            self.digits = add_magnitudes(&self.digits, &other.digits);
+            return self;
+        }
+        match self.compare_magnitude(&other) {
+            Ordering::Equal => Self::zero(),
+            Ordering::Greater => {
+                self.digits = subtract_magnitudes(&self.digits, &other.digits);
+                self
+            }
+            Ordering::Less => {
+                self.negative = other_negative;
+                self.digits = subtract_magnitudes(&other.digits, &self.digits);
+                self
+            }
+        }
     }
 }
 
@@ -163,7 +162,7 @@ fn add_magnitudes(left: &str, right: &str) -> String {
         return "0".to_string();
     }
     reversed.reverse();
-    String::from_utf8(reversed).expect("decimal addition emits ASCII digits")
+    reversed.into_iter().map(char::from).collect()
 }
 
 /// Subtract `right` from `left`, where `left >= right`.
@@ -196,7 +195,7 @@ fn subtract_magnitudes(left: &str, right: &str) -> String {
         return "0".to_string();
     }
     reversed.reverse();
-    String::from_utf8(reversed).expect("decimal subtraction emits ASCII digits")
+    reversed.into_iter().map(char::from).collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -269,9 +268,9 @@ fn parse_decimal_sort_key(raw: &str) -> Option<DecimalSortKey> {
     // magnitude = exponent + significant_len. Apply each input-length
     // adjustment with the same arbitrary-precision signed integer type.
     let exponent = exponent
-        .sub(&SignedInteger::from_usize(fraction.len()))
-        .add(&SignedInteger::from_usize(trailing_zeroes));
-    let magnitude = exponent.add(&SignedInteger::from_usize(significant_len));
+        .sub(SignedInteger::from_usize(fraction.len()))
+        .add(SignedInteger::from_usize(trailing_zeroes));
+    let magnitude = exponent.add(SignedInteger::from_usize(significant_len));
     Some(DecimalSortKey {
         negative,
         digits,
@@ -351,16 +350,75 @@ fn compare_id_sort_keys(left: &IdSortKey, right: &IdSortKey) -> Ordering {
     }
 }
 
-/// Compare IDs through one canonical key per representation. Exact decimal
-/// comparison avoids `f64` ties; the original identity breaks ties between
-/// equivalent representations such as `"1"` and `"1.0"`.
-fn compare_record_ids(left: &RecordId, right: &RecordId) -> Ordering {
-    let ordering = compare_id_sort_keys(&id_sort_key(left), &id_sort_key(right));
+struct RecordIdSortKey {
+    id: RecordId,
+    key: IdSortKey,
+}
+
+impl RecordIdSortKey {
+    fn new(id: RecordId) -> Self {
+        let key = id_sort_key(&id);
+        Self { id, key }
+    }
+
+    fn compare(&self, other: &Self) -> Ordering {
+        compare_record_id_keys(&self.id, &self.key, &other.id, &other.key)
+    }
+}
+
+fn compare_record_id_keys(
+    left: &RecordId,
+    left_key: &IdSortKey,
+    right: &RecordId,
+    right_key: &IdSortKey,
+) -> Ordering {
+    let ordering = compare_id_sort_keys(left_key, right_key);
     if ordering.is_eq() {
         left.cmp(right)
     } else {
         ordering
     }
+}
+
+/// Compare IDs through one canonical key per representation. Exact decimal
+/// comparison avoids `f64` ties; the original identity breaks ties between
+/// equivalent representations such as `"1"` and `"1.0"`.
+fn compare_record_ids(left: &RecordId, right: &RecordId) -> Ordering {
+    let left_key = id_sort_key(left);
+    let right_key = id_sort_key(right);
+    compare_record_id_keys(left, &left_key, right, &right_key)
+}
+
+fn compare_rows<T: AdminResource>(
+    left: &T,
+    right: &T,
+    sort_chain: &[Sort],
+    id_field: &str,
+    left_id: Option<&RecordIdSortKey>,
+    right_id: Option<&RecordIdSortKey>,
+) -> Ordering {
+    for sort in sort_chain {
+        let ordering = if sort.field.as_str() == id_field {
+            match (left_id, right_id) {
+                (Some(left), Some(right)) => left.compare(right),
+                _ => compare_record_ids(&left.record_id(), &right.record_id()),
+            }
+        } else {
+            smart_cmp(
+                &left.field_value(&sort.field),
+                &right.field_value(&sort.field),
+            )
+        };
+        let ordering = if matches!(sort.order, SortOrder::Desc) {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        if !ordering.is_eq() {
+            return ordering;
+        }
+    }
+    Ordering::Equal
 }
 
 /// Evaluates one structured filter value against a field's string projection.
@@ -483,27 +541,33 @@ pub fn apply_list_query_refs<'a, T: AdminResource>(
     let sort_chain = query.sort_chain();
     if !sort_chain.is_empty() {
         let id_field = T::id_field();
-        filtered.sort_by(|left, right| {
-            for sort in &sort_chain {
-                let ordering = if sort.field.as_str() == id_field {
-                    compare_record_ids(&left.record_id(), &right.record_id())
-                } else {
-                    smart_cmp(
-                        &left.field_value(&sort.field),
-                        &right.field_value(&sort.field),
-                    )
-                };
-                let ordering = if matches!(sort.order, SortOrder::Desc) {
-                    ordering.reverse()
-                } else {
-                    ordering
-                };
-                if !ordering.is_eq() {
-                    return ordering;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
+        if sort_chain
+            .iter()
+            .any(|sort| sort.field.as_str() == id_field)
+        {
+            // ID keys are comparatively expensive to parse. Build each row's
+            // original identity and canonical key once, then reuse them for
+            // every comparison in this query.
+            let mut keyed: Vec<(&T, RecordIdSortKey)> = filtered
+                .into_iter()
+                .map(|row| (row, RecordIdSortKey::new(row.record_id())))
+                .collect();
+            keyed.sort_by(|(left, left_key), (right, right_key)| {
+                compare_rows(
+                    *left,
+                    *right,
+                    &sort_chain,
+                    id_field,
+                    Some(left_key),
+                    Some(right_key),
+                )
+            });
+            filtered = keyed.into_iter().map(|(row, _)| row).collect();
+        } else {
+            filtered.sort_by(|left, right| {
+                compare_rows(*left, *right, &sort_chain, id_field, None, None)
+            });
+        }
     }
 
     let total = filtered.len() as u64;
@@ -1047,23 +1111,23 @@ mod tests {
     fn signed_integer_arithmetic_handles_unbounded_exponents() {
         let huge = SignedInteger::parse("99999999999999999999").unwrap();
         assert_eq!(
-            huge.add(&SignedInteger::from_usize(1)).digits,
+            huge.add(SignedInteger::from_usize(1)).digits,
             "100000000000000000000"
         );
 
         let negative = SignedInteger::parse("-99999999999999999999").unwrap();
-        let incremented = negative.add(&SignedInteger::from_usize(1));
+        let incremented = negative.add(SignedInteger::from_usize(1));
         assert!(incremented.negative);
         assert_eq!(incremented.digits, "99999999999999999998");
 
         let crossed_zero = SignedInteger::parse("-5")
             .unwrap()
-            .add(&SignedInteger::from_usize(10));
+            .add(SignedInteger::from_usize(10));
         assert!(!crossed_zero.negative);
         assert_eq!(crossed_zero.digits, "5");
         let crossed_zero = SignedInteger::parse("5")
             .unwrap()
-            .add(&SignedInteger::from_usize(10).negated());
+            .sub(SignedInteger::from_usize(10));
         assert!(crossed_zero.negative);
         assert_eq!(crossed_zero.digits, "5");
     }
