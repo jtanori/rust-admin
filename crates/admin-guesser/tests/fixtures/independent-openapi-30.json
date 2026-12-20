@@ -1,0 +1,18 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Independent service", "version": "2.4"},
+  "paths": {
+    "/api/invoices": {
+      "get": {"responses": {"200": {"description": "Page", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "total"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Invoice"}}, "total": {"type": "integer"}}}}}}}}
+    }
+  },
+  "components": {"schemas": {"Invoice": {
+    "type": "object",
+    "properties": {
+      "invoice-id": {"type": "integer", "readOnly": true},
+      "memo": {"type": "string", "nullable": true, "writeOnly": true, "description": "Optional note"},
+      "state": {"type": "string", "enum": ["open", "paid"]}
+    },
+    "required": ["invoice-id"]
+  }}}
+}

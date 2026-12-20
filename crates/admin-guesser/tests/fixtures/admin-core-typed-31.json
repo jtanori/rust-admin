@@ -1,0 +1,27 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "AdminCore fixture", "version": "1.0.0"},
+  "paths": {
+    "/api/widgets": {
+      "get": {"responses": {"200": {"description": "Page", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "total"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Widgets"}}, "total": {"type": "integer"}}}}}}}},
+      "post": {"requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Widgets"}}}}, "responses": {"201": {"description": "Created"}}}
+    },
+    "/api/widgets/{id}": {
+      "get": {"responses": {"200": {"description": "Record", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Widgets"}}}}}}
+    }
+  },
+  "components": {"schemas": {"Widgets": {
+    "type": "object",
+    "description": "Widgets records; column hints are in x-rust-admin-columns.",
+    "additionalProperties": true,
+    "properties": {
+      "id": {"type": "integer", "title": "ID", "readOnly": true},
+      "name": {"type": "string", "title": "Name", "format": "email"}
+    },
+    "required": ["id", "name"],
+    "x-rust-admin-columns": [
+      {"key": "id", "label": "ID", "sortable": true, "searchable": false, "readonly": true},
+      {"key": "name", "label": "Name", "sortable": true, "searchable": true, "readonly": false}
+    ]
+  }}}
+}
