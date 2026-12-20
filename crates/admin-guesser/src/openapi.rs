@@ -1270,7 +1270,8 @@ fn parse_shape(
                                 .get("enum")
                                 .and_then(Value::as_array)
                                 .is_some_and(|values| values.iter().any(Value::is_null));
-                            let branch_has_enum = branch.get("enum").is_some();
+                            let branch_has_enum =
+                                branch.get("enum").is_some() || !shape.options.is_empty();
                             shape.options = if branch_has_enum {
                                 shape
                                     .options
@@ -1353,6 +1354,17 @@ fn parse_shape(
             nullable: Some(true),
             unsupported: false,
         });
+    }
+
+    if base_type.is_none()
+        && object.get("type").is_none()
+        && resolver.version == OpenApiVersion::V31
+        && object
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(Value::is_null))
+    {
+        nullable = Some(true);
     }
 
     let options = match parse_string_enum(
@@ -2072,7 +2084,10 @@ mod tests {
                 "union_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused",null]},
                 "non_null_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused"]},
                 "intersected_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]},
-                "null_only_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["paused",null]}
+                "null_only_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["paused",null]},
+                "nested_enum":{"anyOf":[{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["active","paused",null]},
+                "nested_one_enum":{"oneOf":[{"oneOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["active","paused",null]},
+                "null_enum":{"enum":[null]}
             }}))}),
             json!({"PrivateText":{"type":"string","readOnly":true}}),
         );
@@ -2113,6 +2128,18 @@ mod tests {
             item.field("null_only_enum").unwrap().declarations.nullable,
             Some(true)
         );
+        for key in ["nested_enum", "nested_one_enum"] {
+            assert_eq!(item.field(key).unwrap().declarations.options, ["active"]);
+        }
+        assert_eq!(item.field("null_enum").unwrap().kind, FieldKind::Unknown);
+        assert_eq!(
+            item.field("null_enum").unwrap().declarations.nullable,
+            Some(true)
+        );
+        assert!(!item
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.field == "null_enum"));
     }
 
     #[test]
