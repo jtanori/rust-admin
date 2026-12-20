@@ -330,3 +330,33 @@ or mount the generic router behind a database-backed `DataProvider`-shaped servi
 ---
 
 Next: [The SQLx adapter →](sqlx-database-adapter.md)
+
+## OpenAPI catalog
+
+`GET /api/_admin/openapi.json` returns an OpenAPI 3.1 JSON document for the
+resources registered on that `AdminAxumRouter`. Use `with_openapi_info(title,
+version)` to override the default title and crate version. No provider or
+storage access is needed to serve the catalog.
+
+Session mode requires a valid session cookie and otherwise returns `401`.
+Development-header mode follows the router's development policy. The catalog
+is router-wide, not filtered by role; its presence does not grant access to
+any resource operation. It contains schema and column metadata, not records
+or connection settings. Responses use `Cache-Control: no-store`.
+
+Derived resources publish known JSON wire types, declared requiredness, and
+applicable format, option, and reference hints. Nullable fields allow JSON
+`null` independently of whether the field must be present. Hidden fields and
+fields with unknown wire types or Serde overrides are not declared as typed
+properties. Untyped manual resources continue to publish `x-rust-admin-columns`
+without guessed properties. Objects remain open; the catalog is not an
+exhaustive validation schema. Manual resources can opt in via
+`AdminResource::field_schemas()`. To document the framework's mixed
+string/integer ID type on a derived field, spell it `::admin_core::RecordId`;
+the derive cannot resolve whether a bare `RecordId` names that type.
+
+`_admin` is reserved for control-plane routes, including resource names under
+`_admin/`. Rename any resource using that namespace before registering it.
+Declared select options describe the intended values in the admin UI; the
+catalog does not add validation to the CRUD handlers or prove that stored data
+conforms to those options.

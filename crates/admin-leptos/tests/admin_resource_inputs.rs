@@ -30,7 +30,7 @@ pub struct Ticket {
     pub org_id: Option<String>,
 
     #[admin(label = "Parent Ticket", reference = "tickets")]
-    pub parent_ticket: Option<RecordId>,
+    pub parent_ticket: Option<::admin_core::RecordId>,
 
     #[admin(label = "Escalated")]
     pub escalated: bool,
@@ -58,6 +58,28 @@ pub struct Ticket {
 
     #[admin(label = "Badge Color", input = "color")]
     pub badge_color: String,
+}
+
+#[test]
+fn derived_openapi_keeps_wire_types_separate_from_admin_hints() {
+    let document = admin_core::typed_openapi_document(
+        "Tests",
+        "1",
+        &[admin_core::typed_resource_documentation::<Ticket>()],
+    );
+    let schema = &document["components"]["schemas"]["Tickets"];
+    let fields = &schema["properties"];
+    assert_eq!(fields["id"]["readOnly"], true);
+    assert_eq!(fields["customer_id"]["type"], "integer");
+    assert_eq!(fields["customer_id"]["x-rust-admin-reference"], "customers");
+    assert_eq!(fields["parent_ticket"]["anyOf"][1]["type"], "null");
+    assert_eq!(fields["approved"]["anyOf"][0]["type"], "boolean");
+    assert_eq!(fields["due_date"]["format"], "date");
+    assert_eq!(fields["channels"]["items"]["enum"][0], "email");
+    assert_eq!(
+        schema["required"],
+        serde_json::json!(["title", "customer_id", "tags"])
+    );
 }
 
 #[test]

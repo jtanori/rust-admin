@@ -1284,6 +1284,9 @@ async fn live_event_stream_guarded(
 /// Builder that mounts one router per resource and owns the connection
 /// registry used to switch storage drivers at runtime.
 pub struct AdminAxumRouter {
+    openapi_resources: Vec<admin_core::TypedResourceDocumentation>,
+    openapi_title: String,
+    openapi_version: String,
     router: Router,
     live_stream: bool,
     registry: ConnectionRegistry,
@@ -1318,6 +1321,9 @@ impl AdminAxumRouter {
         // Default: development header. Call `secure_auth`/`with_auth_service` to
         // require signed session cookies instead.
         Self {
+            openapi_resources: Vec::new(),
+            openapi_title: "Rust-Admin API".into(),
+            openapi_version: env!("CARGO_PKG_VERSION").into(),
             router: Router::new(),
             live_stream: false,
             registry: ConnectionRegistry::new_with_defaults(),
@@ -1331,6 +1337,17 @@ impl AdminAxumRouter {
             search_provider: None,
             search_policy: None,
         }
+    }
+
+    /// Overrides the catalog's OpenAPI `info.title` and `info.version`.
+    pub fn with_openapi_info(
+        mut self,
+        title: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Self {
+        self.openapi_title = title.into();
+        self.openapi_version = version.into();
+        self
     }
 
     /// Overrides the CORS layer applied by [`Self::into_router`].
@@ -1394,6 +1411,13 @@ impl AdminAxumRouter {
             "`_rpc` is reserved for custom-action dispatch (POST /api/_rpc); \
              rename the resource before registering it"
         );
+        assert_ne!(
+            T::RESOURCE_NAME.split('/').next(),
+            Some("_admin"),
+            "`_admin` is reserved for control-plane routes"
+        );
+        self.openapi_resources
+            .push(admin_core::typed_resource_documentation::<T>());
         let path = format!("/api/{}", T::RESOURCE_NAME);
         let switchable = Arc::new(switch::SwitchableBackend::<T>::new(Arc::new(
             InMemoryBackend::new(seed.clone()),
@@ -1493,6 +1517,35 @@ impl AdminAxumRouter {
 
     pub fn into_router(self) -> Router {
         let mut router = self.router;
+
+        let document = axum::body::Bytes::from(
+            admin_core::typed_openapi_document(
+                &self.openapi_title,
+                &self.openapi_version,
+                &self.openapi_resources,
+            )
+            .to_string(),
+        );
+        let auth = self.auth.clone();
+        router = router.route(
+            "/api/_admin/openapi.json",
+            get(move |headers: axum::http::HeaderMap| async move {
+                use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+                use axum::response::IntoResponse;
+                if auth.role(&headers).is_none() {
+                    return (StatusCode::UNAUTHORIZED, [(CACHE_CONTROL, "no-store")])
+                        .into_response();
+                }
+                (
+                    [
+                        (CONTENT_TYPE, "application/json"),
+                        (CACHE_CONTROL, "no-store"),
+                    ],
+                    document,
+                )
+                    .into_response()
+            }),
+        );
 
         if self.live_stream {
             let live_router = Router::new()
@@ -1668,6 +1721,19 @@ mod tests {
                     readonly: false,
                 },
             ]
+        }
+
+        fn field_schemas() -> Vec<admin_core::FieldSchema> {
+            vec![admin_core::FieldSchema {
+                key: "id",
+                label: "ID",
+                kind: admin_core::FieldType::Integer,
+                required: false,
+                readonly: true,
+                format: None,
+                reference: None,
+                options: vec![],
+            }]
         }
 
         fn field_value(&self, key: &str) -> String {
@@ -2361,6 +2427,63 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let json = body_json(response).await;
         assert_eq!(json, 2);
+    }
+
+    #[tokio::test]
+    async fn openapi_catalog_contains_only_registered_resources() {
+        let app = AdminAxumRouter::new()
+            .with_openapi_info("Example", "test")
+            .register_resource::<Widget>(vec![])
+            .into_router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = body_json(response).await;
+        assert_eq!(body["openapi"], "3.1.0");
+        assert_eq!(body["info"]["title"], "Example");
+        assert_eq!(body["info"]["version"], "test");
+        assert_eq!(body["components"]["schemas"].as_object().unwrap().len(), 1);
+        assert!(body["paths"]["/api/widgets"]["get"].is_object());
+        let fields = &body["components"]["schemas"]["Widgets"]["properties"];
+        assert_eq!(fields["id"]["type"], "integer");
+        assert_eq!(fields["id"]["readOnly"], true);
+        assert!(fields.get("name").is_none());
+    }
+
+    #[tokio::test]
+    async fn openapi_catalog_requires_session_when_configured() {
+        let app = session_app();
+        let request = || {
+            Request::builder()
+                .uri("/api/_admin/openapi.json")
+                .header("x-admin-role", "Admin")
+        };
+        let anonymous = app
+            .clone()
+            .oneshot(request().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let cookie = bootstrap_admin(&app).await;
+        let response = app
+            .oneshot(
+                request()
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
     }
 
     // --- session-mode authentication ------------------------------------

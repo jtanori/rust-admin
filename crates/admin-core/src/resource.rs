@@ -15,6 +15,32 @@ pub struct ColumnDef {
     pub readonly: bool,
 }
 
+/// Known JSON wire shapes, independent of display and reference hints.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    RecordId,
+    Array(Box<FieldType>),
+    Nullable(Box<FieldType>),
+}
+
+/// Static documentation for a field with a known wire shape.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FieldSchema {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: FieldType,
+    pub required: bool,
+    pub readonly: bool,
+    pub format: Option<&'static str>,
+    pub reference: Option<&'static str>,
+    pub options: Vec<&'static str>,
+}
+
 /// Metadata for a `#[admin(select = "...")]` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectFieldMeta {
@@ -81,6 +107,11 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
     }
 
     fn columns() -> Vec<ColumnDef>;
+
+    /// Known wire fields for schema generation. Unknown or hidden fields are omitted.
+    fn field_schemas() -> Vec<FieldSchema> {
+        Vec::new()
+    }
 
     /// Column the calendar view buckets on, if the resource has a date.
     ///
