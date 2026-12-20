@@ -1316,7 +1316,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let _ = trash_rows.try_set(page.data);
                     let _ = trash_total.try_set(page.total);
                     let _ = trash_generation.try_set(Some(target_gen));
-                    if is_newer_fetch_token(token, trash_unavailable_fetch_token.get_untracked()) {
+                    if is_newer_fetch_token(
+                        token,
+                        trash_unavailable_fetch_token
+                            .try_get_untracked()
+                            .unwrap_or(0),
+                    ) {
                         // Only a refresh started after the failure revalidates
                         // the blocked rows; an older in-flight read may not.
                         let _ = trash_unavailable_ids.try_set(HashSet::new());
@@ -3098,8 +3103,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if !missing_ids.is_empty() {
                         // Do not let a read that started before this failure
                         // clear the new block when it eventually publishes.
-                        let fetch_token =
-                            trash_fetch_seq.with_value(|seq| seq.load(Ordering::SeqCst));
+                        let fetch_token = trash_fetch_seq
+                            .try_with_value(|seq| seq.load(Ordering::SeqCst))
+                            .unwrap_or(0);
                         let _ = trash_unavailable_fetch_token.try_set(fetch_token);
                         let _ = trash_unavailable_ids.try_update(|blocked| {
                             blocked.extend(missing_ids.iter().cloned());
