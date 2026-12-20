@@ -1,5 +1,5 @@
 use admin_core::{
-    typed_openapi_document, AdminResource, ColumnDef, FieldSchema, SchemaFieldType, RecordId,
+    typed_openapi_document, AdminResource, ColumnDef, FieldSchema, RecordId, SchemaFieldType,
     TypedResourceDocumentation,
 };
 use admin_guesser::{import_openapi, Evidence, FieldFormat, FieldKind};
