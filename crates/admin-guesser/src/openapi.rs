@@ -1289,14 +1289,14 @@ fn parse_shape(
                                     .filter(|option| options.contains(option))
                                     .collect()
                             } else {
-                                options
+                                options.clone()
                             };
                             if branch_has_enum && shape.options.is_empty() {
                                 if outer_allows_null {
                                     return Ok(ShapeInfo {
                                         kind: FieldKind::Unknown,
                                         format: None,
-                                        options: Vec::new(),
+                                        options: options.clone(),
                                         nullable: Some(true),
                                         enum_constrained: true,
                                         unsupported: false,
@@ -1339,10 +1339,21 @@ fn parse_shape(
             if non_null.len() == 1 {
                 Some(non_null[0])
             } else if non_null.is_empty() {
+                let options = match parse_string_enum(
+                    object.get("enum"),
+                    nullable,
+                    resolver.version,
+                    resource,
+                    pointer,
+                )? {
+                    ParsedStringEnum::Absent => Vec::new(),
+                    ParsedStringEnum::Values(opts) => opts,
+                    ParsedStringEnum::Unsupported => return Ok(unsupported_shape(nullable)),
+                };
                 return Ok(ShapeInfo {
                     kind: FieldKind::Unknown,
                     format: None,
-                    options: Vec::new(),
+                    options,
                     nullable: Some(true),
                     enum_constrained: object.get("enum").is_some(),
                     unsupported: false,
@@ -1362,10 +1373,21 @@ fn parse_shape(
     };
 
     if base_type == Some("null") {
+        let options = match parse_string_enum(
+            object.get("enum"),
+            nullable,
+            resolver.version,
+            resource,
+            pointer,
+        )? {
+            ParsedStringEnum::Absent => Vec::new(),
+            ParsedStringEnum::Values(opts) => opts,
+            ParsedStringEnum::Unsupported => return Ok(unsupported_shape(nullable)),
+        };
         return Ok(ShapeInfo {
             kind: FieldKind::Unknown,
             format: None,
-            options: Vec::new(),
+            options,
             nullable: Some(true),
             enum_constrained: object.get("enum").is_some(),
             unsupported: false,
