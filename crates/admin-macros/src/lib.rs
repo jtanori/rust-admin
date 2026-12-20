@@ -254,24 +254,50 @@ fn single_generic_arg<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
     }
 }
 
+fn wire_type_ident(ty: &Type) -> Option<String> {
+    let Type::Path(ty) = ty else { return None };
+    if ty.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<_> = ty
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    let path: Vec<_> = segments.iter().map(String::as_str).collect();
+    match path.as_slice() {
+        [_] if ty.path.leading_colon.is_none() => {}
+        ["std" | "core", "primitive", _]
+        | ["std" | "alloc", "string", "String"]
+        | ["std" | "alloc", "vec", "Vec"]
+        | ["std" | "core", "option", "Option"]
+        | ["admin_core", "RecordId"]
+        | ["admin_core", "types", "RecordId"] => {}
+        _ => return None,
+    }
+    segments.last().cloned()
+}
+
 // Only describe syntax whose wire shape is known. Bound recursion through
 // nested containers by the syntax tree, and leave custom types unspecified.
 fn wire_field_type(ty: &Type) -> Option<TokenStream2> {
-    if let Some(inner) = single_generic_arg(ty, "Option") {
+    if let Some(inner) = single_generic_arg(ty, "Option").filter(|_| wire_type_ident(ty).is_some())
+    {
         let inner = wire_field_type(inner)?;
         return Some(quote!(::admin_core::FieldType::Nullable(::std::boxed::Box::new(#inner))));
     }
-    if let Some(inner) = single_generic_arg(ty, "Vec") {
+    if let Some(inner) = single_generic_arg(ty, "Vec").filter(|_| wire_type_ident(ty).is_some()) {
         let inner = wire_field_type(inner)?;
         return Some(quote!(::admin_core::FieldType::Array(::std::boxed::Box::new(#inner))));
     }
     let scalar = if let Type::Reference(reference) = ty {
-        if type_ident(&reference.elem).as_deref() != Some("str") {
+        if wire_type_ident(&reference.elem).as_deref() != Some("str") {
             return None;
         }
         "str".to_owned()
     } else {
-        type_ident(ty)?
+        wire_type_ident(ty)?
     };
     Some(match scalar.as_str() {
         "String" | "str" => quote!(::admin_core::FieldType::String),
@@ -1964,6 +1990,29 @@ mod wire_schema_tests {
         }
         for omitted in ["secret", "custom_wire", "unknown"] {
             assert!(!fields.contains(omitted), "unexpected {omitted}: {fields}");
+        }
+    }
+
+    #[test]
+    fn qualified_wire_types_must_use_known_paths() {
+        for ty in [
+            "domain::RecordId",
+            "domain::Option<String>",
+            "Vec<domain::String>",
+        ] {
+            assert!(
+                wire_field_type(&syn::parse_str(ty).unwrap()).is_none(),
+                "{ty}"
+            );
+        }
+        for ty in [
+            "::admin_core::RecordId",
+            "std::vec::Vec<core::option::Option<alloc::string::String>>",
+        ] {
+            assert!(
+                wire_field_type(&syn::parse_str(ty).unwrap()).is_some(),
+                "{ty}"
+            );
         }
     }
 

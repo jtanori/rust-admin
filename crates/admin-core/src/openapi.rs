@@ -3,6 +3,7 @@
 
 use crate::resource::{AdminResource, ColumnDef, FieldSchema, FieldType};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceDocumentation {
@@ -69,10 +70,12 @@ fn wire_schema(kind: &FieldType) -> Value {
 }
 
 fn field_schema(field: &FieldSchema) -> Value {
-    let (kind, nullable) = match &field.kind {
-        FieldType::Nullable(inner) => (inner.as_ref(), true),
-        kind => (kind, false),
-    };
+    let mut kind = &field.kind;
+    let mut nullable = false;
+    while let FieldType::Nullable(inner) = kind {
+        nullable = true;
+        kind = inner;
+    }
     let mut schema = wire_schema(kind);
     if *kind == FieldType::String {
         if let Some(format) = field.format {
@@ -107,10 +110,23 @@ fn build_document<'a>(
     let mut paths: Map<String, Value> = Map::new();
     let mut schemas: Map<String, Value> = Map::new();
 
+    let resources: Vec<_> = resources.into_iter().collect();
+    let reserved: HashSet<_> = resources.iter().map(|(r, _)| pascal_case(r.name)).collect();
+    let mut used = HashSet::new();
     for (resource, fields) in resources {
         let collection = format!("/api/{}", resource.name);
         let item = format!("/api/{}/{{id}}", resource.name);
-        let schema_ref = format!("#/components/schemas/{}", pascal_case(resource.name));
+        let base = pascal_case(resource.name);
+        let component = if used.insert(base.clone()) {
+            base
+        } else {
+            (2..)
+                .map(|suffix| format!("{base}_{suffix}"))
+                .find(|key| !reserved.contains(key) && used.insert(key.clone()))
+                .expect("component suffix space exhausted")
+        };
+        let pointer_key = component.replace('~', "~0").replace('/', "~1");
+        let schema_ref = format!("#/components/schemas/{pointer_key}");
 
         paths.insert(
             collection.clone(),
@@ -223,7 +239,7 @@ fn build_document<'a>(
                 schema["required"] = json!(required);
             }
         }
-        schemas.insert(pascal_case(resource.name), schema);
+        schemas.insert(component, schema);
     }
 
     json!({
@@ -326,7 +342,7 @@ mod tests {
         let mut choice = FieldSchema {
             key: "choice",
             label: "Choice",
-            kind: FieldType::Nullable(Box::new(FieldType::String)),
+            kind: FieldType::Nullable(Box::new(FieldType::Nullable(Box::new(FieldType::String)))),
             required: true,
             readonly: false,
             format: Some("email"),
@@ -355,6 +371,31 @@ mod tests {
         assert_eq!(properties["owner"]["x-rust-admin-reference"], "users");
         assert_eq!(properties["owner"]["readOnly"], true);
         assert!(properties["owner"].get("format").is_none());
+    }
+
+    #[test]
+    fn colliding_component_names_keep_distinct_paths_and_schemas() {
+        let mut first = resource_documentation::<Widget>();
+        first.name = "audit_log";
+        first.label = "First";
+        let mut second = first.clone();
+        second.name = "audit-log";
+        second.label = "Second";
+        let document = openapi_document("Test", "1", &[first, second]);
+        for (path, key, label) in [
+            ("/api/audit_log/{id}", "AuditLog", "First"),
+            ("/api/audit-log/{id}", "AuditLog_2", "Second"),
+        ] {
+            assert_eq!(
+                document["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]
+                    ["schema"]["$ref"],
+                format!("#/components/schemas/{key}")
+            );
+            assert!(document["components"]["schemas"][key]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with(label));
+        }
     }
 
     #[test]
