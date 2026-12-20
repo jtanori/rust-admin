@@ -15,7 +15,9 @@ use wasm_bindgen::closure::Closure;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 
-/// Default storage key for guided-tour progress.
+/// Default storage key for guided-tour progress. Progress is scoped to the
+/// storage key rather than the step list, so hosts mounting multiple
+/// independent tours should pass a distinct `storage_key` per tour.
 pub const DEFAULT_TOUR_STORAGE_KEY: &str = "rust-admin:guided-tour:v1";
 /// Current persisted progress schema version.
 pub const TOUR_PROGRESS_VERSION: u8 = 1;
@@ -164,13 +166,6 @@ pub fn deserialize_tour_progress(raw: &str) -> DecodedTourProgress {
     DecodedTourProgress::Invalid
 }
 
-fn has_unsupported_progress_version(raw: &str) -> bool {
-    matches!(
-        deserialize_tour_progress(raw),
-        DecodedTourProgress::UnsupportedVersion(_)
-    )
-}
-
 fn local_storage() -> Option<web_sys::Storage> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -199,20 +194,50 @@ pub fn load_tour_progress(storage_key: &str) -> TourProgress {
     }
 }
 
+/// Merges incoming progress with a snapshot already stored under the same key.
+///
+/// Completion is monotonic: completed step ids are unioned (preserving the
+/// stored order first) and terminal `finished`/`skipped` flags are only ever
+/// turned on. A stale tab saving earlier progress therefore cannot erase a
+/// peer tab's completion. This is still best-effort because `localStorage`
+/// offers no atomic read-modify-write across tabs.
+pub fn merge_tour_progress(stored: &TourProgress, incoming: &TourProgress) -> TourProgress {
+    let mut completed_steps = stored.completed_steps.clone();
+    for id in &incoming.completed_steps {
+        if !completed_steps.iter().any(|existing| existing == id) {
+            completed_steps.push(id.clone());
+        }
+    }
+    TourProgress {
+        completed_steps,
+        finished: stored.finished || incoming.finished,
+        skipped: stored.skipped || incoming.skipped,
+    }
+}
+
 /// Persists progress best-effort. Refuses to overwrite a newer/unsupported
-/// schema version and returns `false` when storage is unavailable or fails.
+/// schema version, reconciles with any current same-key snapshot via
+/// [`merge_tour_progress`], and returns `false` when storage is unavailable or
+/// fails.
 pub fn persist_tour_progress(storage_key: &str, progress: &TourProgress) -> bool {
-    let (Some(storage), Some(json)) = (local_storage(), serialize_tour_progress(progress)) else {
+    let Some(storage) = local_storage() else {
         return false;
     };
-    if storage
-        .get_item(storage_key)
-        .ok()
-        .flatten()
-        .is_some_and(|raw| has_unsupported_progress_version(&raw))
-    {
+    let stored = match storage.get_item(storage_key).ok().flatten() {
+        Some(raw) => match deserialize_tour_progress(&raw) {
+            DecodedTourProgress::Loaded(existing) => Some(existing),
+            DecodedTourProgress::UnsupportedVersion(_) => return false,
+            DecodedTourProgress::Invalid => None,
+        },
+        None => None,
+    };
+    let merged = stored
+        .as_ref()
+        .map(|existing| merge_tour_progress(existing, progress))
+        .unwrap_or_else(|| progress.clone());
+    let Some(json) = serialize_tour_progress(&merged) else {
         return false;
-    }
+    };
     storage.set_item(storage_key, &json).is_ok()
 }
 
@@ -509,13 +534,27 @@ fn measure_target(
     target_rect: RwSignal<Option<TargetRect>>,
     viewport: RwSignal<Viewport>,
 ) {
+    let next_viewport = current_viewport();
+    if viewport
+        .try_get_untracked()
+        .is_some_and(|current| current != next_viewport)
+    {
+        let _ = viewport.try_set(next_viewport);
+    }
+    let clear_target = || {
+        if target_rect
+            .try_get_untracked()
+            .is_some_and(|current| current.is_some())
+        {
+            let _ = target_rect.try_set(None);
+        }
+    };
     let Some(window) = web_sys::window() else {
-        target_rect.set(None);
+        clear_target();
         return;
     };
-    viewport.set(current_viewport());
     let Some(document) = window.document() else {
-        target_rect.set(None);
+        clear_target();
         return;
     };
     let element = if selector.trim().is_empty() {
@@ -524,7 +563,7 @@ fn measure_target(
         document.query_selector(selector).ok().flatten()
     };
     let Some(element) = element else {
-        target_rect.set(None);
+        clear_target();
         return;
     };
     if scroll_into_view {
@@ -537,7 +576,13 @@ fn measure_target(
         width: rect.width(),
         height: rect.height(),
     };
-    target_rect.set(measured.is_usable().then_some(measured));
+    let next = measured.is_usable().then_some(measured);
+    if target_rect
+        .try_get_untracked()
+        .is_some_and(|current| current != next)
+    {
+        let _ = target_rect.try_set(next);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -607,6 +652,35 @@ impl Drop for TourListeners {
 fn active_html_element() -> Option<web_sys::HtmlElement> {
     let active = web_sys::window()?.document()?.active_element()?;
     active.dyn_into::<web_sys::HtmlElement>().ok()
+}
+
+/// Restores the previously focused element when dropped. Stored in a local
+/// `StoredValue` owner slot so both normal deactivation and component disposal
+/// run the restore; `restore` consumes the element so focus is restored once.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct FocusRestoreGuard {
+    element: Option<web_sys::HtmlElement>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl FocusRestoreGuard {
+    fn capture(&mut self) {
+        self.element = active_html_element();
+    }
+
+    fn restore(&mut self) {
+        if let Some(element) = self.element.take() {
+            let _ = element.focus();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for FocusRestoreGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -686,7 +760,10 @@ pub fn GuidedTourOverlay(
     #[prop(into)] steps: Vec<TourStep>,
     #[prop(into)] is_open: Signal<bool>,
     on_close: Callback<TourCloseReason>,
-    #[prop(into, optional)] storage_key: Option<String>,
+    /// Overrides the versioned `localStorage` record key. Progress is scoped to
+    /// this key; pass a distinct key for each independent tour.
+    #[prop(into, optional)]
+    storage_key: Option<String>,
     #[prop(optional)] start_step: Option<usize>,
     #[prop(into, optional)] disabled: Option<Signal<bool>>,
     #[prop(into, optional)] labels: Option<TourLabels>,
@@ -725,7 +802,7 @@ pub fn GuidedTourOverlay(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let previous_focus = StoredValue::new_local(Option::<web_sys::HtmlElement>::None);
+        let focus_restore = StoredValue::new_local(FocusRestoreGuard::default());
         let key_listener = StoredValue::new_local(Option::<WindowKeyListener>::None);
         let listeners = StoredValue::new_local(Option::<TourListeners>::None);
 
@@ -736,8 +813,8 @@ pub fn GuidedTourOverlay(
 
             if active {
                 if !was_active {
-                    if let Some(mut slot) = previous_focus.try_write_value() {
-                        *slot = active_html_element();
+                    if let Some(mut slot) = focus_restore.try_write_value() {
+                        slot.capture();
                     }
                     let listener = WindowKeyListener::new(move |event: web_sys::KeyboardEvent| {
                         if event.default_prevented() || event.is_composing() {
@@ -790,10 +867,16 @@ pub fn GuidedTourOverlay(
                             let width = container.offset_width();
                             let height = container.offset_height();
                             if width > 0 && height > 0 {
-                                let _ = tooltip_size.try_set(TooltipSize {
+                                let next = TooltipSize {
                                     width: f64::from(width),
                                     height: f64::from(height),
-                                });
+                                };
+                                if tooltip_size
+                                    .try_get_untracked()
+                                    .is_some_and(|current| current != next)
+                                {
+                                    let _ = tooltip_size.try_set(next);
+                                }
                             }
                             let _ = container.focus();
                         }
@@ -806,15 +889,45 @@ pub fn GuidedTourOverlay(
                 if let Some(mut slot) = listeners.try_write_value() {
                     *slot = None;
                 }
-                let prior = previous_focus
-                    .try_write_value()
-                    .and_then(|mut slot| slot.take());
-                if let Some(element) = prior {
-                    let _ = element.focus();
+                if let Some(mut slot) = focus_restore.try_write_value() {
+                    slot.restore();
                 }
             }
 
             (active, index)
+        });
+
+        // Re-measure only the tooltip when the viewport or step changes so a
+        // narrowed viewport's wrapped body updates placement without moving
+        // focus (focus movement stays tied to open/step transitions above).
+        Effect::new(move |_| {
+            let active = is_active.get();
+            let _step = step_index.get();
+            let _viewport = viewport.get();
+            if !active {
+                return;
+            }
+            request_animation_frame(move || {
+                if !is_active.try_get_untracked().unwrap_or(false) {
+                    return;
+                }
+                if let Some(container) = tooltip_ref.get_untracked() {
+                    let width = container.offset_width();
+                    let height = container.offset_height();
+                    if width > 0 && height > 0 {
+                        let next = TooltipSize {
+                            width: f64::from(width),
+                            height: f64::from(height),
+                        };
+                        if tooltip_size
+                            .try_get_untracked()
+                            .is_some_and(|current| current != next)
+                        {
+                            let _ = tooltip_size.try_set(next);
+                        }
+                    }
+                }
+            });
         });
     }
 
@@ -902,8 +1015,10 @@ pub fn GuidedTourOverlay(
                         data-guided-tour-tooltip="true"
                         class="pointer-events-auto fixed z-[81] w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-2xl focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                         style=format!(
-                            "left: {}px; top: {}px;",
-                            layout.tooltip_left, layout.tooltip_top
+                            "left: {}px; top: {}px; max-height: calc(100vh - {}px); overflow-y: auto;",
+                            layout.tooltip_left,
+                            layout.tooltip_top,
+                            TOUR_VIEWPORT_MARGIN * 2.0,
                         )
                     >
                         <p class="font-mono text-[10px] font-semibold uppercase tracking-wider text-indigo-500 dark:text-indigo-400">
@@ -1249,8 +1364,34 @@ mod tests {
             deserialize_tour_progress(&bad_current),
             DecodedTourProgress::Invalid
         );
-        assert!(has_unsupported_progress_version(r#"{"version":2}"#));
-        assert!(!has_unsupported_progress_version(&raw));
+    }
+
+    #[test]
+    fn merge_tour_progress_is_monotonic_and_deduplicates_steps() {
+        let stored = TourProgress {
+            completed_steps: vec!["welcome".into(), "grid".into()],
+            finished: true,
+            skipped: false,
+        };
+        let stale = TourProgress {
+            completed_steps: vec!["welcome".into()],
+            finished: false,
+            skipped: false,
+        };
+        let merged = merge_tour_progress(&stored, &stale);
+        assert_eq!(merged.completed_steps, vec!["welcome", "grid"]);
+        assert!(merged.finished);
+        assert!(!merged.skipped);
+
+        let newer = TourProgress {
+            completed_steps: vec!["grid".into(), "done".into()],
+            finished: false,
+            skipped: true,
+        };
+        let merged = merge_tour_progress(&stored, &newer);
+        assert_eq!(merged.completed_steps, vec!["welcome", "grid", "done"]);
+        assert!(merged.finished);
+        assert!(merged.skipped);
     }
 
     #[test]

@@ -186,6 +186,7 @@ persistence. No third-party tour library is required.
 
 ```rust
 use admin_ui::{GuidedTourOverlay, TourCloseReason, TourPlacement, TourStep};
+use leptos::prelude::Callback;
 
 let steps = vec![
     TourStep::new("nav", "[data-tour=\"nav\"]", "Navigate", "Switch resources here.")
@@ -197,12 +198,12 @@ view! {
     <GuidedTourOverlay
         steps=steps
         is_open=move || tour_open.get()
-        on_close=move |reason: TourCloseReason| {
+        on_close=Callback::new(move |reason: TourCloseReason| {
             if reason == TourCloseReason::Completed {
                 // Show a completion toast or update onboarding state.
             }
             set_tour_open.set(false);
-        }
+        })
     />
 }
 ```
@@ -214,18 +215,28 @@ view! {
   resize events (capture phase) keep the spotlight aligned.
 - **Placement:** `TourPlacement::Auto` tries bottom, top, right, then left.
   Explicit placements flip to the opposite side when clipped, and the tooltip is
-  always clamped inside the viewport margins (`12px`).
+  always clamped inside the viewport margins (`12px`). The tooltip is capped to
+  the viewport height (`calc(100vh - 24px)`) and scrolls internally so long
+  steps never push Back/Skip/Next/Finish out of reach; rendered size is
+  re-measured on resize without moving focus.
 - **Focus and keyboard:** the overlay is modal (`role="dialog"`,
   `aria-modal="true"`), marks itself with `data-dialog-open="true"` and
-  `data-guided-tour="open"` so existing sheets/menus treat it as a higher
-  overlay, traps `Tab`/`Shift+Tab` inside the tooltip, closes with `Skipped` on
-  `Escape` or Skip, and restores focus to the previously focused element on
-  close.
+  `data-guided-tour="open"` so existing sheets, dialogs, and the command palette
+  treat it as a higher overlay (palette shortcuts including `Cmd/Ctrl+K` are
+  ignored while the tour is open, and `ConfirmDialog` defers `Escape`/`Tab`),
+  traps `Tab`/`Shift+Tab` inside the tooltip, closes with `Skipped` on `Escape`
+  or Skip, and restores focus to the previously focused element on close or
+  component disposal.
 - **Persistence:** completed steps, finished, and skipped flags are stored
   best-effort under `rust-admin:guided-tour:v1` (override with `storage_key`).
-  Progress is decoded with a version probe; malformed/unsupported entries do
-  not trap the user, and an unsupported newer version is never overwritten.
-  `is_tour_completed(key)` reports whether the tour finished or was skipped.
+  Progress is scoped to the storage key, not the step list, so hosts mounting
+  multiple independent tours should pass a distinct `storage_key` for each one.
+  Writes merge monotonically with the stored snapshot (completed step ids are
+  unioned and `finished`/`skipped` are never cleared), so a stale tab cannot
+  erase a peer tab's completion. Progress is decoded with a version probe;
+  malformed/unsupported entries do not trap the user, and an unsupported newer
+  version is never overwritten. `is_tour_completed(key)` reports whether the
+  tour finished or was skipped.
 - **Labels:** default labels resolve through `I18nController` (`action.back`,
   `action.next`, `action.skip`, `action.finish`, `tour.step_progress`,
   `tour.target_missing`); override any of them via `labels=TourLabels { .. }`.
