@@ -170,6 +170,24 @@ fn purge_request_is_current(
         && request.snapshot_token() == current_snapshot_token
 }
 
+/// Returns whether an unhooked provider epoch change still requires global
+/// recovery. Once the recycle-bin drawer has published rows at the live
+/// generation, that snapshot (and any confirmation it owns) must not be
+/// invalidated by an older mutation failure.
+fn epoch_drift_needs_invalidation(
+    expected: ListGeneration,
+    current: Option<ListGeneration>,
+    current_trash: Option<ListGeneration>,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+
+    current.revision == expected.revision
+        && current.source_epoch != expected.source_epoch
+        && current_trash != Some(current)
+}
+
 fn purge_failure_invalidates_snapshot(
     request: &PendingPurge,
     current_generation: ListGeneration,
@@ -2928,7 +2946,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         source_epoch: provider.source_epoch(),
                         revision,
                     });
-            let same_source = current_generation == Some(expected_gen);
             let action = if is_single {
                 AuditAction::Purge
             } else {
@@ -3066,10 +3083,11 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if authorizing_snapshot_is_current && !newer_confirmation_is_open {
                         invalidate_trash_after_mutation();
                     }
-                    if !same_source
-                        && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
-                        && provider.source_epoch() != expected_gen.source_epoch
-                    {
+                    if epoch_drift_needs_invalidation(
+                        expected_gen,
+                        current_generation,
+                        current_trash_generation,
+                    ) {
                         query_client.invalidate_all();
                     } else if authorizing_snapshot_is_current
                         && !newer_confirmation_is_open
@@ -5376,11 +5394,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
-        next_status_on_change, purge_failure_invalidates_snapshot, purge_ids_are_current,
-        purge_request_is_current, recycle_bin_list_params, recycle_bin_list_params_with_id_field,
-        resolve_restore_generation, AutoSaveInputs, InFlightEdits, ListGeneration,
-        LoadedDraftAction, PendingDrawerAction, PendingPurge, PendingUndoQueue, ViewMode,
+        can_start_calendar_drag, classify_loaded_draft, epoch_drift_needs_invalidation,
+        is_dirty_or_diverged, next_needs_autosave, next_status_on_change,
+        purge_failure_invalidates_snapshot, purge_ids_are_current, purge_request_is_current,
+        recycle_bin_list_params, recycle_bin_list_params_with_id_field, resolve_restore_generation,
+        AutoSaveInputs, InFlightEdits, ListGeneration, LoadedDraftAction, PendingDrawerAction,
+        PendingPurge, PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
     use admin_ui::{RecycleBinPurgeScope, RecycleBinQuery};
@@ -5661,6 +5680,49 @@ mod tests {
         let empty_search = recycle_bin_list_params(&RecycleBinQuery::default().with_search("  "));
         assert!(empty_search.filter.search.is_none());
         assert_eq!(empty_search.pagination.page, 1);
+    }
+
+    #[test]
+    fn epoch_drift_invalidates_only_until_trash_snapshot_matches_live_generation() {
+        let old = ListGeneration {
+            source_epoch: 1,
+            revision: 7,
+        };
+        let live = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+        let newer_revision = ListGeneration {
+            source_epoch: 2,
+            revision: 8,
+        };
+
+        // An old or not-yet-published drawer snapshot still needs recovery.
+        assert!(epoch_drift_needs_invalidation(old, Some(live), Some(old)));
+        assert!(epoch_drift_needs_invalidation(old, Some(live), None));
+        // A snapshot published at the live generation owns its confirmations.
+        assert!(!epoch_drift_needs_invalidation(old, Some(live), Some(live)));
+        // No drift, a newer revision, or no valid current generation is a no-op.
+        assert!(!epoch_drift_needs_invalidation(old, Some(old), Some(old)));
+        assert!(!epoch_drift_needs_invalidation(
+            old,
+            Some(newer_revision),
+            Some(old)
+        ));
+        assert!(!epoch_drift_needs_invalidation(old, None, Some(old)));
+
+        // A current-epoch confirmation for an unrelated record is unaffected
+        // when the late failure no longer requests global invalidation.
+        let pending = PendingPurge::Single {
+            generation: live,
+            query_generation: 12,
+            query: RecycleBinQuery::default(),
+            snapshot_token: 24,
+            id: admin_core::RecordId::Number(2),
+        };
+        let failed_ids = [admin_core::RecordId::Number(1)];
+        assert!(!pending.overlaps(&failed_ids));
+        assert!(!epoch_drift_needs_invalidation(old, Some(live), Some(live)));
     }
 
     #[test]

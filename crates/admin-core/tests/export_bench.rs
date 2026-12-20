@@ -98,6 +98,12 @@ fn dataset(count: usize) -> Vec<BenchRow> {
 
 #[test]
 fn csv_serialization_throughput() {
+    // Compare per-row cost instead of imposing a machine-dependent wall-clock
+    // ceiling. The 20x size increase would make quadratic work grow ~20x per
+    // row; an 8x allowance leaves room for CI noise and allocator/cache effects.
+    const MAX_PER_ROW_SCALING: f64 = 8.0;
+    let mut per_row_times = Vec::new();
+
     for count in [5_000usize, 100_000] {
         let rows = dataset(count);
 
@@ -118,11 +124,13 @@ fn csv_serialization_throughput() {
 
         assert!(csv.starts_with('\u{FEFF}'));
         assert_eq!(csv.lines().count(), count + 1);
-        // Generous ceiling: catches accidental quadratic behavior without
-        // being flaky on slow CI machines.
-        assert!(
-            elapsed.as_secs_f64() < 2.0,
-            "serializing {count} rows took {elapsed:?}"
-        );
+        per_row_times.push((count, per_row));
     }
+
+    let (small_count, small_per_row) = per_row_times[0];
+    let (large_count, large_per_row) = per_row_times[1];
+    assert!(
+        large_per_row <= small_per_row * MAX_PER_ROW_SCALING,
+        "CSV serialization scaled unexpectedly: {small_count} rows took {small_per_row:.4} ms/row, while {large_count} rows took {large_per_row:.4} ms/row (limit: {MAX_PER_ROW_SCALING:.1}x)"
+    );
 }
