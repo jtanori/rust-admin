@@ -197,9 +197,13 @@ fn find_source(
         }
     };
     let collection_path = format!("/api/{resource}");
-    let item_path = format!("/api/{resource}/{{id}}");
-    let collection_path = get_route_path(paths, collection_path);
-    let item_path = get_route_path(paths, item_path);
+    let route_selector_is_valid = api_resource_name(&collection_path) == Some(resource);
+    let collection_path = route_selector_is_valid
+        .then(|| get_route_path(paths, collection_path))
+        .flatten();
+    let item_path = route_selector_is_valid
+        .then(|| get_route_path(paths, format!("/api/{resource}/{{id}}")))
+        .flatten();
     if collection_path.is_some() || item_path.is_some() {
         return Ok(ResourceSource {
             item_path,
@@ -1270,12 +1274,14 @@ fn parse_shape(
                     )? {
                         ParsedStringEnum::Absent => {}
                         ParsedStringEnum::Values(options) => {
+                            let outer_has_enum = object.get("enum").is_some();
                             let outer_allows_null = object
                                 .get("enum")
                                 .and_then(Value::as_array)
                                 .is_some_and(|values| values.iter().any(Value::is_null));
                             let branch_has_enum =
                                 branch.get("enum").is_some() || shape.enum_constrained;
+                            shape.enum_constrained |= outer_has_enum;
                             shape.options = if branch_has_enum {
                                 shape
                                     .options
@@ -1947,6 +1953,33 @@ mod tests {
     }
 
     #[test]
+    fn explicit_selection_uses_bulk_route_grammar_before_component_fallback() {
+        let doc = document(
+            "3.1.0",
+            json!({"/api/items/extra":get_route(json!({
+                "type":"object","properties":{"route_field":{"type":"string"}}
+            }))}),
+            json!({"items/extra":{"type":"object","properties":{"component_field":{"type":"boolean"}}}}),
+        );
+        let selected = import_openapi_resource(&doc, "items/extra").unwrap();
+        assert!(selected.field("route_field").is_none());
+        assert_eq!(
+            selected.field("component_field").unwrap().kind,
+            FieldKind::Boolean
+        );
+
+        let no_component = document(
+            "3.1.0",
+            json!({"/api/items/extra":get_route(json!({"type":"object"}))}),
+            json!({"Other":{"type":"object"}}),
+        );
+        assert!(matches!(
+            import_openapi_resource(&no_component, "items/extra"),
+            Err(OpenApiImportError::ResourceNotFound { .. })
+        ));
+    }
+
+    #[test]
     fn direct_collection_object_with_data_property_is_not_mistaken_for_an_envelope() {
         let doc = document(
             "3.1.0",
@@ -2100,6 +2133,8 @@ mod tests {
                 "null_only_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["paused",null]},
                 "nested_enum":{"anyOf":[{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["active","paused",null]},
                 "nested_one_enum":{"oneOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]},
+                "triple_nested_enum":{"anyOf":[{"anyOf":[{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active",null]},{"type":"null"}]},{"type":"null"}],"enum":["active","paused",null]},
+                "empty_nested_constraint":{"anyOf":[{"anyOf":[{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active",null]},{"type":"null"}]},{"type":"null"}],"enum":["paused",null]},
                 "null_enum":{"enum":[null]},
                 "overlapping_one_of":{"oneOf":[{"enum":["active",null]},{"type":"null"}]},
                 "empty_nested_enum":{"anyOf":[{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}]},{"type":"null"}],"enum":["paused"]}
@@ -2143,9 +2178,13 @@ mod tests {
             item.field("null_only_enum").unwrap().declarations.nullable,
             Some(true)
         );
-        for key in ["nested_enum", "nested_one_enum"] {
+        for key in ["nested_enum", "nested_one_enum", "triple_nested_enum"] {
             assert_eq!(item.field(key).unwrap().declarations.options, ["active"]);
         }
+        assert_eq!(
+            item.field("empty_nested_constraint").unwrap().kind,
+            FieldKind::Unknown
+        );
         assert_eq!(item.field("null_enum").unwrap().kind, FieldKind::Unknown);
         assert_eq!(
             item.field("null_enum").unwrap().declarations.nullable,
