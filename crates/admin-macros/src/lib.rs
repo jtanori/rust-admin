@@ -1679,8 +1679,10 @@ mod tests {
             }
         };
         let tokens = expand(&input).expect("expansion failed").to_string();
-        assert!(tokens.contains("fn id_field"));
-        assert!(tokens.contains("\"sku\""));
+        assert!(
+            tokens.contains("fn id_field () -> & 'static str { \"sku\" }"),
+            "generated id_field must return the custom ID: {tokens}"
+        );
     }
 
     #[test]
