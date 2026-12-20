@@ -71,8 +71,19 @@ impl SignedInteger {
         }
     }
 
-    fn from_i128(value: i128) -> Self {
-        Self::parse(&value.to_string()).expect("an i128 is a valid decimal integer")
+    fn from_usize(value: usize) -> Self {
+        Self::parse(&value.to_string()).expect("a usize is a valid decimal integer")
+    }
+
+    fn negated(&self) -> Self {
+        if self.is_zero() {
+            self.clone()
+        } else {
+            Self {
+                negative: !self.negative,
+                digits: self.digits.clone(),
+            }
+        }
     }
 
     fn compare_magnitude(&self, other: &Self) -> Ordering {
@@ -122,6 +133,10 @@ impl SignedInteger {
                 digits: subtract_magnitudes(&other.digits, &self.digits),
             },
         }
+    }
+
+    fn sub(&self, other: &Self) -> Self {
+        self.add(&other.negated())
     }
 }
 
@@ -251,11 +266,12 @@ fn parse_decimal_sort_key(raw: &str) -> Option<DecimalSortKey> {
     digits.truncate(significant_len);
 
     // value = digits * 10^(explicit_exponent - fraction_len + trailing_zeroes)
-    // magnitude = exponent + significant_len. All adjustments are bounded by
-    // the input length; the explicit exponent itself remains arbitrary precision.
-    let adjustment = trailing_zeroes as i128 - fraction.len() as i128;
-    let exponent = exponent.add(&SignedInteger::from_i128(adjustment));
-    let magnitude = exponent.add(&SignedInteger::from_i128(significant_len as i128));
+    // magnitude = exponent + significant_len. Apply each input-length
+    // adjustment with the same arbitrary-precision signed integer type.
+    let exponent = exponent
+        .sub(&SignedInteger::from_usize(fraction.len()))
+        .add(&SignedInteger::from_usize(trailing_zeroes));
+    let magnitude = exponent.add(&SignedInteger::from_usize(significant_len));
     Some(DecimalSortKey {
         negative,
         digits,
@@ -1031,23 +1047,23 @@ mod tests {
     fn signed_integer_arithmetic_handles_unbounded_exponents() {
         let huge = SignedInteger::parse("99999999999999999999").unwrap();
         assert_eq!(
-            huge.add(&SignedInteger::from_i128(1)).digits,
+            huge.add(&SignedInteger::from_usize(1)).digits,
             "100000000000000000000"
         );
 
         let negative = SignedInteger::parse("-99999999999999999999").unwrap();
-        let incremented = negative.add(&SignedInteger::from_i128(1));
+        let incremented = negative.add(&SignedInteger::from_usize(1));
         assert!(incremented.negative);
         assert_eq!(incremented.digits, "99999999999999999998");
 
         let crossed_zero = SignedInteger::parse("-5")
             .unwrap()
-            .add(&SignedInteger::from_i128(10));
+            .add(&SignedInteger::from_usize(10));
         assert!(!crossed_zero.negative);
         assert_eq!(crossed_zero.digits, "5");
         let crossed_zero = SignedInteger::parse("5")
             .unwrap()
-            .add(&SignedInteger::from_i128(-10));
+            .add(&SignedInteger::from_usize(10).negated());
         assert!(crossed_zero.negative);
         assert_eq!(crossed_zero.digits, "5");
     }
