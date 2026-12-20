@@ -244,6 +244,15 @@ fn has_open_alert_dialog() -> bool {
         .is_some()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn has_open_guided_tour() -> bool {
+    web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| doc.query_selector(r#"[data-guided-tour="open"]"#).ok())
+        .flatten()
+        .is_some()
+}
+
 #[component]
 pub fn CommandPalette(
     #[prop(into)] is_open: Signal<bool>,
@@ -388,6 +397,9 @@ pub fn CommandPalette(
                 let Ok(event) = raw.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
+                if event.default_prevented() || has_open_guided_tour() {
+                    return;
+                }
                 let key = event.key();
                 let command = is_command_key(&event);
 

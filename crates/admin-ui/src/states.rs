@@ -649,7 +649,10 @@ fn should_focus_cancel(is_cancel: bool, is_confirm: bool, shift: bool) -> bool {
 fn has_higher_overlay() -> bool {
     web_sys::window()
         .and_then(|win| win.document())
-        .and_then(|doc| doc.query_selector(r#"[data-command-palette="open"]"#).ok())
+        .and_then(|doc| {
+            doc.query_selector(r#"[data-command-palette="open"], [data-guided-tour="open"]"#)
+                .ok()
+        })
         .flatten()
         .is_some()
 }
