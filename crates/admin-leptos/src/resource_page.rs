@@ -2739,22 +2739,42 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
+                    let definite_restore_failure = same_source
+                        && matches!(error, DataError::NotFound(_) | DataError::Conflict(_));
+                    let mut unrelated_confirmation_is_open = false;
+                    if definite_restore_failure {
+                        // Cancel only a confirmation for the refused row. An
+                        // unrelated confirmation must survive a late failure.
+                        let overlaps = pending_purge
+                            .try_with_untracked(|pending| {
+                                pending.as_ref().is_some_and(|pending| {
+                                    pending.overlaps(std::slice::from_ref(&id))
+                                })
+                            })
+                            .unwrap_or(false);
+                        if overlaps {
+                            let _ = pending_purge.try_set(None);
+                        }
+                        unrelated_confirmation_is_open =
+                            pending_purge.try_get_untracked().flatten().is_some();
+                    }
                     if !same_source
                         && invalidation_revision.try_get_untracked() == Some(current.revision)
                         && provider.source_epoch() != current.source_epoch
                     {
                         query_client.invalidate_all();
-                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    } else if definite_restore_failure
+                        && !unrelated_confirmation_is_open
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
                         invalidate_trash_after_mutation();
                         let _ = fetch_trash.try_run(());
-                        if matches!(error, DataError::Conflict(_))
-                            && data_generation.try_get_untracked().is_some()
-                        {
-                            refetch_list.dispatch(());
-                        }
+                    }
+                    if matches!(error, DataError::Conflict(_))
+                        && data_generation.try_get_untracked().is_some()
+                    {
+                        refetch_list.dispatch(());
                     }
                     toaster.error("Restore failed", error.to_string());
                 }
