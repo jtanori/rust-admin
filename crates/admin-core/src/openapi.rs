@@ -65,7 +65,9 @@ fn wire_schema(kind: &SchemaFieldType) -> Value {
             json!({"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]})
         }
         SchemaFieldType::Array(item) => json!({"type": "array", "items": wire_schema(item)}),
-        SchemaFieldType::Nullable(inner) => json!({"anyOf": [wire_schema(inner), {"type": "null"}]}),
+        SchemaFieldType::Nullable(inner) => {
+            json!({"anyOf": [wire_schema(inner), {"type": "null"}]})
+        }
     }
 }
 
@@ -342,7 +344,9 @@ mod tests {
         let mut choice = FieldSchema {
             key: "choice",
             label: "Choice",
-            kind: SchemaFieldType::Nullable(Box::new(SchemaFieldType::Nullable(Box::new(SchemaFieldType::String)))),
+            kind: SchemaFieldType::Nullable(Box::new(SchemaFieldType::Nullable(Box::new(
+                SchemaFieldType::String,
+            )))),
             required: true,
             readonly: false,
             format: Some("email"),

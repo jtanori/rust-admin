@@ -286,7 +286,9 @@ fn wire_field_type(ty: &Type) -> Option<TokenStream2> {
     if let Some(inner) = single_generic_arg(ty, "Option").filter(|_| wire_type_ident(ty).is_some())
     {
         let inner = wire_field_type(inner)?;
-        return Some(quote!(::admin_core::SchemaFieldType::Nullable(::std::boxed::Box::new(#inner))));
+        return Some(
+            quote!(::admin_core::SchemaFieldType::Nullable(::std::boxed::Box::new(#inner))),
+        );
     }
     if let Some(inner) = single_generic_arg(ty, "Vec").filter(|_| wire_type_ident(ty).is_some()) {
         let inner = wire_field_type(inner)?;
@@ -634,7 +636,7 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             });
         }
 
-// ---- field_types() / validate_field_value() -----------------------
+        // ---- field_types() / validate_field_value() -----------------------
         let is_date = ref_type.is_none()
             && kind == FieldKind::Text
             && spec.input_type.as_deref() == Some("date");
@@ -828,7 +830,6 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         };
         validate_field_arms.push(validate_arm);
-
 
         // ---- editable_select_fields() -------------------------------------
         if kind != FieldKind::StringList {
