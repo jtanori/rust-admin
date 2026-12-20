@@ -266,6 +266,53 @@ Remounting the component per record (for example with a keyed view or
 conditionally replacing it) is an equivalent alternative when no identity
 signal is available.
 
+## Markdown and JSON editors
+
+`admin-ui` exports controlled `MarkdownEditor`, `JsonEditor`, and `CodeJsonInput`
+components. They take a `Signal<String>` and `Callback<String>`, so bind the value
+to your form state and route changes through the same update path as other
+fields:
+
+```rust,ignore
+// `form` is the FormContext returned by `use_form`.
+let markdown_form = form.clone();
+let markdown_value = Signal::derive({
+    let form = form.clone();
+    move || form.values.with(|values| values.description.clone())
+});
+let markdown_on_input = Callback::new(move |value: String| {
+    markdown_form.set_values.update(|values| values.description = value);
+    markdown_form.validate_field("description");
+});
+
+view! {
+    <FormItem>
+        <Label for_id="description">"Description"</Label>
+        <MarkdownEditor
+            id="description"
+            value=markdown_value
+            on_input=markdown_on_input
+        />
+    </FormItem>
+}
+```
+
+Use the same controlled-value pattern for `JsonEditor`/`CodeJsonInput`. The form
+callback is responsible for updating the relevant value and calling
+`form.validate_field("field_name")`; `FormItem` and `FormMessage` can then
+present the field's touched validation error. This keeps submission, dirty
+tracking, and validation in the ordinary `FormContext` lifecycle.
+
+Markdown supports headings, paragraphs, unordered lists, emphasis, inline code,
+and links. `Edit`, `Preview`, and `Split` switch the editor layout; toolbar
+buttons append useful starter syntax at the current end of the value. Preview
+escapes raw HTML and only creates links for `http`, `https`, `mailto`, and
+fragment destinations. JSON keeps invalid intermediate text intact and shows
+live parse feedback; validate again at submission using your form's validation
+rules. These are lightweight editors, not a WYSIWYG or syntax-highlighted editor.
+
+---
+
 ## Validation checklist
 
 * **Pure functions only.** Validators must not read signals; they receive `&T`.
