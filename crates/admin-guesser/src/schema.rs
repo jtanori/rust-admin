@@ -72,6 +72,18 @@ pub struct FieldDescriptor {
     pub observations: Option<SampleObservations>,
     pub declarations: FieldDeclarations,
     pub name_hint: Option<NameHint>,
+    /// Optional display metadata declared by an OpenAPI vendor extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<ColumnMetadata>,
+}
+
+/// Presentation hints from `x-rust-admin-columns`; these are not access
+/// grants and do not replace standard schema declarations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnMetadata {
+    pub sortable: Option<bool>,
+    pub searchable: Option<bool>,
+    pub readonly: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -81,6 +93,8 @@ pub enum DiagnosticCode {
     EmptyArrays,
     MixedTypes,
     UnsupportedShape,
+    SchemaMismatch,
+    ExtensionConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

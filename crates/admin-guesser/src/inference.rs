@@ -175,6 +175,7 @@ pub fn infer_resource(
                 evidence,
                 declarations: FieldDeclarations::default(),
                 name_hint,
+                column: None,
                 observations: Some(SampleObservations {
                     missing: records.len() - observed.null - observed.non_null,
                     null: observed.null,

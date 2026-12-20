@@ -15,9 +15,11 @@
 
 mod formats;
 mod inference;
+mod openapi;
 mod projection;
 mod schema;
 
 pub use inference::{infer_resource, FieldOverride, FieldOverrides, InferenceError};
+pub use openapi::{import_openapi, import_openapi_resource, OpenApiImportError};
 pub use projection::*;
 pub use schema::*;
