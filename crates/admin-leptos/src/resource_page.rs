@@ -3079,6 +3079,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
+                    // Report and prune the refused operation's existing undo
+                    // entries before awaiting reconciliation. A newer restore
+                    // completed during that read must not be erased by this
+                    // late NotFound.
+                    if matches!(error, DataError::NotFound(_))
+                        && undo_generation.try_get_untracked() == Some(Some(expected_gen))
+                    {
+                        let missing: HashSet<RecordId> = ids.iter().cloned().collect();
+                        undo_controller.drop_entries_touching(&missing);
+                    }
+                    toaster.error("Purge failed", error.to_string());
+
                     // A definite single-row refusal is evidence for its exact
                     // typed ID even if a replacement query has cleared the
                     // published generation. Keep the ID and fetch marker until
@@ -3182,12 +3194,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     let current_trash_generation = trash_generation.try_get_untracked().flatten();
                     let newer_confirmation_is_open =
                         pending_purge.try_get_untracked().flatten().is_some();
-                    if matches!(error, DataError::NotFound(_))
-                        && undo_generation.try_get_untracked() == Some(Some(expected_gen))
-                    {
-                        let missing: HashSet<RecordId> = ids.into_iter().collect();
-                        undo_controller.drop_entries_touching(&missing);
-                    }
                     // A newer page or search may have opened another
                     // confirmation while this request was in flight. Only the
                     // snapshot that authorized the purge may be invalidated or
@@ -3242,7 +3248,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     {
                         let _ = fetch_trash.try_run(());
                     }
-                    toaster.error("Purge failed", error.to_string());
                 }
             }
         });
