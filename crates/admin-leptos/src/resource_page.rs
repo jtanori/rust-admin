@@ -157,73 +157,6 @@ impl PendingPurge {
     }
 }
 
-/// Recover an epoch drift only while the published drawer snapshot still needs
-/// revalidation. A snapshot already loaded at the live epoch owns its own
-/// confirmations and must not be invalidated by an older mutation failure.
-fn epoch_drift_needs_invalidation(
-    expected: ListGeneration,
-    current: Option<ListGeneration>,
-    current_trash: Option<ListGeneration>,
-) -> bool {
-    let Some(current) = current else {
-        return false;
-    };
-    current.revision == expected.revision
-        && current.source_epoch != expected.source_epoch
-        && current_trash != Some(current)
-}
-
-/// Return the exact ID for a definite single-row failure while the live source
-/// generation still matches the request. The published drawer generation may
-/// be absent during a replacement query; the failed ID must be retained until
-/// a read started after the failure revalidates it. Bulk errors do not identify
-/// which individual rows failed.
-fn definite_failed_id(
-    is_single: bool,
-    error: &DataError,
-    expected: ListGeneration,
-    current: Option<ListGeneration>,
-    requested: &[RecordId],
-) -> Option<RecordId> {
-    if !is_single
-        || requested.len() != 1
-        || !matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
-        || current != Some(expected)
-    {
-        return None;
-    }
-    requested.first().cloned()
-}
-
-/// A current read clears a failure block only when it returns the exact typed
-/// ID and a record that is still soft-deleted. In particular, a numeric ID must
-/// not be treated as the string ID `"1"` while REST identity handling is
-/// deferred.
-fn current_read_confirms_deleted(actual: &RecordId, expected: &RecordId, deleted: bool) -> bool {
-    actual == expected && deleted
-}
-
-/// Sequence numbers wrap in the existing fetch counter. This comparison keeps
-/// the high-water mark useful across that wrap without treating an older read
-/// as a newer revalidation.
-fn is_newer_fetch_token(token: u64, marker: u64) -> bool {
-    token != marker && token.wrapping_sub(marker) < (1u64 << 63)
-}
-
-fn retain_revalidated_unavailable_ids(
-    blocked: &mut HashSet<RecordId>,
-    markers: &HashMap<RecordId, u64>,
-    token: u64,
-    revalidated_ids: &HashSet<RecordId>,
-) {
-    blocked.retain(|id| {
-        let revalidated = markers.get(id).is_some_and(|failure_token| {
-            is_newer_fetch_token(token, *failure_token) && revalidated_ids.contains(id)
-        });
-        !revalidated
-    });
-}
-
 fn purge_request_is_current(
     request: &PendingPurge,
     current_generation: ListGeneration,
@@ -746,17 +679,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let trash_generation = RwSignal::new(Option::<ListGeneration>::None);
     let trash_snapshot_token = RwSignal::new(0u64);
     let trash_busy_ids = RwSignal::new(HashSet::<RecordId>::new());
-    let trash_unavailable_ids = RwSignal::new(HashSet::<RecordId>::new());
-    // Per-ID fetch markers for row-level reconciliation. A read that started
-    // before one definite failure cannot clear that row's block, while a newer
-    // failure for another row does not keep unrelated rows disabled.
-    let trash_unavailable_fetch_tokens = RwSignal::new(HashMap::<RecordId, u64>::new());
     let trash_fetch_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
-    // Orders current-row reconciliation independently of list-fetch tokens.
-    // The per-ID high-water mark lets an older get_one clear only its own row;
-    // a newer failure for the same typed ID always wins.
-    let trash_reconciliation_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
-    let trash_reconciliation_latest = StoredValue::new(HashMap::<RecordId, u64>::new());
     let trash_search_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let trash_refresh_tick = RwSignal::new(0u64);
     let trash_query = RwSignal::new(RecycleBinQuery::default());
@@ -1335,30 +1258,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     }
                     // Each published page gets a new identity so an older
                     // mutation cannot invalidate or dismiss a newer snapshot.
-                    let revalidated_ids: HashSet<RecordId> = page
-                        .data
-                        .iter()
-                        .filter(|row| is_soft_deleted(*row))
-                        .map(AdminResource::record_id)
-                        .collect();
                     let _ = trash_snapshot_token.try_set(token);
                     let _ = trash_rows.try_set(page.data);
                     let _ = trash_total.try_set(page.total);
                     let _ = trash_generation.try_set(Some(target_gen));
-                    // Only a refresh started after a row's failure can
-                    // revalidate that exact typed ID, and only when the page
-                    // still contains that row as soft-deleted. Missing, active,
-                    // and failed reads must not make it actionable again.
-                    let _ = trash_unavailable_ids.try_update(|blocked| {
-                        let _ = trash_unavailable_fetch_tokens.try_with_untracked(|markers| {
-                            retain_revalidated_unavailable_ids(
-                                blocked,
-                                markers,
-                                token,
-                                &revalidated_ids,
-                            );
-                        });
-                    });
                 }
                 Err(error) => {
                     let _ = trash_error.try_set(Some(error.to_string()));
@@ -1390,8 +1293,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         trash_generation.set(None);
         trash_rows.set(Vec::new());
         trash_total.set(0);
-        // Keep definite failed IDs and their fetch marker across replacement
-        // queries. Only a read started after the failure may revalidate them.
         trash_error.set(None);
         trash_loading.set(true);
         // Invalidate both the in-flight request and a pending search timer.
@@ -2737,10 +2638,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             fetch_trash.run(());
             return;
         }
-        if trash_unavailable_ids.with_untracked(|ids| ids.contains(&id)) {
-            fetch_trash.run(());
-            return;
-        }
         if trash_busy_ids.with_untracked(|ids| ids.contains(&id)) {
             return;
         }
@@ -2842,51 +2739,22 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
-                    let definite_restore_failure = same_source
-                        && matches!(error, DataError::NotFound(_) | DataError::Conflict(_));
-                    let mut unrelated_confirmation_is_open = false;
-                    if definite_restore_failure {
-                        // Only a confirmation for the refused row is stale.
-                        // Leave an unrelated operator confirmation untouched.
-                        let overlaps = pending_purge
-                            .try_with_untracked(|pending| {
-                                pending.as_ref().is_some_and(|pending| {
-                                    pending.overlaps(std::slice::from_ref(&id))
-                                })
-                            })
-                            .unwrap_or(false);
-                        if overlaps {
-                            let _ = pending_purge.try_set(None);
-                        }
-                        unrelated_confirmation_is_open =
-                            pending_purge.try_get_untracked().flatten().is_some();
-                        let fetch_token = trash_fetch_seq
-                            .try_with_value(|seq| seq.load(Ordering::SeqCst))
-                            .unwrap_or(0);
-                        let _ = trash_unavailable_fetch_tokens.try_update(|markers| {
-                            markers.insert(id.clone(), fetch_token);
-                        });
-                        let _ = trash_unavailable_ids.try_update(|blocked| {
-                            blocked.insert(id.clone());
-                        });
-                    }
                     if !same_source
                         && invalidation_revision.try_get_untracked() == Some(current.revision)
                         && provider.source_epoch() != current.source_epoch
                     {
                         query_client.invalidate_all();
-                    } else if definite_restore_failure
-                        && !unrelated_confirmation_is_open
+                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
                         invalidate_trash_after_mutation();
                         let _ = fetch_trash.try_run(());
-                    }
-                    if matches!(error, DataError::Conflict(_))
-                        && data_generation.try_get_untracked().is_some()
-                    {
-                        refetch_list.dispatch(());
+                        if matches!(error, DataError::Conflict(_))
+                            && data_generation.try_get_untracked().is_some()
+                        {
+                            refetch_list.dispatch(());
+                        }
                     }
                     toaster.error("Restore failed", error.to_string());
                 }
@@ -2912,10 +2780,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             fetch_trash.run(());
             return;
         }
-        if trash_unavailable_ids.with_untracked(|ids| ids.contains(&id)) {
-            fetch_trash.run(());
-            return;
-        }
         pending_purge.set(Some(PendingPurge::Single {
             generation: current,
             query_generation,
@@ -2937,11 +2801,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let ids: Vec<RecordId> =
             trash_rows.with_untracked(|rows| rows.iter().map(AdminResource::record_id).collect());
         if ids.is_empty() {
-            return;
-        }
-        if trash_unavailable_ids.with_untracked(|blocked| ids.iter().any(|id| blocked.contains(id)))
-        {
-            fetch_trash.run(());
             return;
         }
         let query = trash_query.get_untracked();
@@ -2986,10 +2845,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             );
             return;
         }
-        let expected_gen = request.generation();
-        let (ids, is_single) = match &request {
-            PendingPurge::Single { id, .. } => (vec![id.clone()], true),
-            PendingPurge::Many { ids, .. } => (ids.clone(), false),
+        let failure_request = request.clone();
+        let (expected_gen, ids, is_single) = match request {
+            PendingPurge::Single { generation, id, .. } => (generation, vec![id], true),
+            PendingPurge::Many {
+                generation, ids, ..
+            } => (generation, ids, false),
         };
         let loaded_ids: Vec<RecordId> =
             trash_rows.with_untracked(|rows| rows.iter().map(AdminResource::record_id).collect());
@@ -2998,11 +2859,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 "Purge cancelled",
                 "The recycle bin rows changed — please review the current page and try again.",
             );
-            fetch_trash.run(());
-            return;
-        }
-        if trash_unavailable_ids.with_untracked(|blocked| ids.iter().any(|id| blocked.contains(id)))
-        {
             fetch_trash.run(());
             return;
         }
@@ -3052,6 +2908,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         source_epoch: provider.source_epoch(),
                         revision,
                     });
+            let same_source = current_generation == Some(expected_gen);
             let action = if is_single {
                 AuditAction::Purge
             } else {
@@ -3135,36 +2992,19 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
-                    // Report and prune the refused operation's existing undo
-                    // entries before awaiting reconciliation. A newer restore
-                    // completed during that read must not be erased by this
-                    // late NotFound.
                     if matches!(error, DataError::NotFound(_))
                         && undo_generation.try_get_untracked() == Some(Some(expected_gen))
                     {
                         let missing: HashSet<RecordId> = ids.iter().cloned().collect();
                         undo_controller.drop_entries_touching(&missing);
                     }
-                    toaster.error("Purge failed", error.to_string());
-
-                    // A definite single-row refusal is evidence for its exact
-                    // typed ID even if a replacement query has cleared the
-                    // published generation. Keep the ID and fetch marker until
-                    // a read started after this refusal revalidates it.
-                    let failed_id = definite_failed_id(
-                        is_single,
-                        &error,
-                        expected_gen,
-                        current_generation,
-                        &ids,
-                    );
-                    let fetch_token = trash_fetch_seq
+                    // A newer page, search, or confirmation may have appeared
+                    // while this request was in flight. Only the snapshot that
+                    // authorized the purge may be invalidated or refreshed.
+                    let current_fetch_token = trash_fetch_seq
                         .try_with_value(|seq| seq.load(Ordering::SeqCst))
                         .unwrap_or(0);
-                    let mut reconciliation_seq = None;
-                    // Cancel only a newer confirmation covering the refused
-                    // operation. An unrelated confirmation survives and keeps
-                    // its current snapshot instead of being invalidated below.
+                    let current_trash_generation = trash_generation.try_get_untracked().flatten();
                     let cancel_confirmation = current_generation == Some(expected_gen)
                         && pending_purge
                             .try_with_untracked(|pending| {
@@ -3176,30 +3016,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if cancel_confirmation {
                         let _ = pending_purge.try_set(None);
                     }
-                    if let Some(id) = failed_id.as_ref() {
-                        let seq = trash_reconciliation_seq.try_with_value(|seq| {
-                            seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-                        });
-                        if let Some(seq) = seq {
-                            let _ = trash_reconciliation_latest.try_update_value(|latest| {
-                                latest.insert(id.clone(), seq);
-                            });
-                            reconciliation_seq = Some(seq);
-                        }
-                        // Do not let a read that started before this failure
-                        // clear the new block when it eventually publishes.
-                        let _ = trash_unavailable_fetch_tokens.try_update(|markers| {
-                            markers.insert(id.clone(), fetch_token);
-                        });
-                        let _ = trash_unavailable_ids.try_update(|blocked| {
-                            blocked.insert(id.clone());
-                        });
-                    }
-
-                    // Invalidate and, when authorized, refresh before awaiting
-                    // reconciliation. A list read that started during the
-                    // purge owns the snapshot and any later reconciliation.
-                    let current_trash_generation = trash_generation.try_get_untracked().flatten();
                     let authorizing_snapshot_is_current = if let (
                         Some(current_generation),
                         Some(current_trash_generation),
@@ -3214,24 +3030,26 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         trash_snapshot_token.try_get_untracked(),
                     ) {
                         purge_failure_invalidates_snapshot(
-                            &request,
+                            &failure_request,
                             current_generation,
                             current_trash_generation,
                             current_query_generation,
                             &current_query,
                             current_snapshot_token,
-                            fetch_token,
+                            current_fetch_token,
                         )
                     } else {
                         false
                     };
                     let newer_confirmation_is_open =
                         pending_purge.try_get_untracked().flatten().is_some();
-                    if epoch_drift_needs_invalidation(
-                        expected_gen,
-                        current_generation,
-                        current_trash_generation,
-                    ) {
+                    if authorizing_snapshot_is_current && !newer_confirmation_is_open {
+                        invalidate_trash_after_mutation();
+                    }
+                    if !same_source
+                        && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
+                        && provider.source_epoch() != expected_gen.source_epoch
+                    {
                         query_client.invalidate_all();
                     } else if authorizing_snapshot_is_current
                         && !newer_confirmation_is_open
@@ -3239,62 +3057,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
-                        invalidate_trash_after_mutation();
                         let _ = fetch_trash.try_run(());
                     }
-
-                    if let (Some(id), Some(seq)) = (failed_id.as_ref(), reconciliation_seq) {
-                        // This read starts after the refusal. It can prove
-                        // that a row published by a successor read is valid
-                        // again instead of relying on response arrival order.
-                        let current_record = provider.get_one::<T>(T::RESOURCE_NAME, id).await;
-                        let current_generation_after_read = invalidation_revision
-                            .try_get_untracked()
-                            .map(|revision| ListGeneration {
-                                source_epoch: provider.source_epoch(),
-                                revision,
-                            });
-                        let reconciliation_is_latest = trash_reconciliation_latest
-                            .try_with_value(|latest| latest.get(id) == Some(&seq))
-                            .unwrap_or(false);
-                        // If a newer list read started while get_one was in
-                        // flight, let that read own the reconciliation.
-                        let fetch_is_latest = trash_fetch_seq
-                            .try_with_value(|current| current.load(Ordering::SeqCst) == fetch_token)
-                            .unwrap_or(false);
-                        if reconciliation_is_latest
-                            && fetch_is_latest
-                            && current_generation_after_read == Some(expected_gen)
-                        {
-                            let confirms_deleted = match current_record {
-                                Ok(record) => current_read_confirms_deleted(
-                                    &record.record_id(),
-                                    id,
-                                    is_soft_deleted(&record),
-                                ),
-                                Err(_) => false,
-                            };
-                            let _ = trash_unavailable_ids.try_update(|blocked| {
-                                if confirms_deleted {
-                                    blocked.remove(id);
-                                } else {
-                                    // A missing/active row or a failed read
-                                    // cannot make a stale recycle-bin row
-                                    // actionable.
-                                    blocked.insert(id.clone());
-                                }
-                            });
-                        }
-                        let current_trash_generation_after_read =
-                            trash_generation.try_get_untracked().flatten();
-                        if epoch_drift_needs_invalidation(
-                            expected_gen,
-                            current_generation_after_read,
-                            current_trash_generation_after_read,
-                        ) {
-                            query_client.invalidate_all();
-                        }
-                    }
+                    toaster.error("Purge failed", error.to_string());
                 }
             }
         });
@@ -3848,8 +3613,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 trash_generation.set(None);
                 trash_rows.set(Vec::new());
                 trash_total.set(0);
-                trash_unavailable_ids.set(HashSet::new());
-                trash_unavailable_fetch_tokens.set(HashMap::new());
                 trash_error.set(None);
                 trash_loading.set(false);
                 if trash_open.get_untracked() && can_delete.get_untracked() {
@@ -3886,8 +3649,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 trash_rows.set(Vec::new());
                 trash_total.set(0);
                 trash_generation.set(None);
-                trash_unavailable_ids.set(HashSet::new());
-                trash_unavailable_fetch_tokens.set(HashMap::new());
                 trash_error.set(None);
                 trash_loading.set(false);
                 if pending_delete.with_untracked(Option::is_some) {
@@ -5459,8 +5220,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             trash_generation.set(None);
                             trash_rows.set(Vec::new());
                             trash_total.set(0);
-                            trash_unavailable_ids.set(HashSet::new());
-                            trash_unavailable_fetch_tokens.set(HashMap::new());
                             trash_loading.set(false);
                         })
                         rows=Signal::derive(move || trash_rows.get())
@@ -5470,7 +5229,6 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         loading=Signal::derive(move || trash_loading.get())
                         error=Signal::derive(move || trash_error.get())
                         busy_ids=Signal::derive(move || trash_busy_ids.get())
-                        unavailable_ids=Signal::derive(move || trash_unavailable_ids.get())
                         can_manage=can_delete
                         actions_blocked=Signal::derive(move || {
                             let _ = invalidation_revision.get();
@@ -5598,17 +5356,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_start_calendar_drag, classify_loaded_draft, current_read_confirms_deleted,
-        definite_failed_id, epoch_drift_needs_invalidation, is_dirty_or_diverged,
-        is_newer_fetch_token, next_needs_autosave, next_status_on_change,
-        purge_failure_invalidates_snapshot, purge_ids_are_current, purge_request_is_current,
-        recycle_bin_list_params, recycle_bin_list_params_with_id_field, resolve_restore_generation,
-        retain_revalidated_unavailable_ids, AutoSaveInputs, InFlightEdits, ListGeneration,
+        can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
+        next_status_on_change, purge_failure_invalidates_snapshot, purge_ids_are_current,
+        purge_request_is_current, recycle_bin_list_params, recycle_bin_list_params_with_id_field,
+        resolve_restore_generation, AutoSaveInputs, InFlightEdits, ListGeneration,
         LoadedDraftAction, PendingDrawerAction, PendingPurge, PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
     use admin_ui::{RecycleBinPurgeScope, RecycleBinQuery};
-    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn autosave_status_transitions_preserve_saved_and_in_flight_states() {
@@ -5909,6 +5664,8 @@ mod tests {
             ids: ids.clone(),
             scope: RecycleBinPurgeScope::CurrentPage,
         };
+        assert!(request.overlaps(&ids));
+        assert!(!request.overlaps(&[admin_core::RecordId::Number(3)]));
         assert!(purge_request_is_current(
             &request,
             generation,
@@ -5965,15 +5722,6 @@ mod tests {
             snapshot_token,
             snapshot_token,
         ));
-        assert!(!purge_failure_invalidates_snapshot(
-            &request,
-            generation,
-            generation,
-            query_generation,
-            &query,
-            snapshot_token + 1,
-            snapshot_token,
-        ));
         // A newer list read owns the snapshot even before it publishes.
         assert!(!purge_failure_invalidates_snapshot(
             &request,
@@ -5983,6 +5731,15 @@ mod tests {
             &query,
             snapshot_token,
             snapshot_token + 1,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token + 1,
+            snapshot_token,
         ));
         assert!(!purge_failure_invalidates_snapshot(
             &request,
@@ -6015,191 +5772,6 @@ mod tests {
         ));
         assert!(purge_ids_are_current(true, &ids, &ids[..1]));
         assert!(!purge_ids_are_current(false, &ids, &[]));
-    }
-
-    #[test]
-    fn epoch_recovery_preserves_an_already_revalidated_drawer_snapshot() {
-        let old = ListGeneration {
-            source_epoch: 1,
-            revision: 7,
-        };
-        let new = ListGeneration {
-            source_epoch: 2,
-            revision: 7,
-        };
-
-        assert!(epoch_drift_needs_invalidation(old, Some(new), Some(old)));
-        assert!(epoch_drift_needs_invalidation(old, Some(new), None));
-        assert!(!epoch_drift_needs_invalidation(old, Some(new), Some(new)));
-        assert!(!epoch_drift_needs_invalidation(old, Some(old), Some(old)));
-        assert!(!epoch_drift_needs_invalidation(
-            old,
-            Some(ListGeneration {
-                source_epoch: 2,
-                revision: 8,
-            }),
-            None,
-        ));
-    }
-
-    #[test]
-    fn definite_failures_survive_replacement_queries_and_require_exact_ids() {
-        use admin_core::{DataError, RecordId};
-
-        let expected = ListGeneration {
-            source_epoch: 2,
-            revision: 7,
-        };
-        let string_id = RecordId::String("1".into());
-        let requested = [string_id.clone()];
-
-        // There is deliberately no loaded-generation or loaded-ID guard here:
-        // replacement queries must not erase definite single-row evidence.
-        for error in [
-            DataError::NotFound("missing".into()),
-            DataError::Conflict("active".into()),
-        ] {
-            assert_eq!(
-                definite_failed_id(true, &error, expected, Some(expected), &requested),
-                Some(string_id.clone())
-            );
-        }
-        assert!(definite_failed_id(
-            true,
-            &DataError::Network("offline".into()),
-            expected,
-            Some(expected),
-            &requested,
-        )
-        .is_none());
-        assert!(definite_failed_id(
-            false,
-            &DataError::NotFound("missing".into()),
-            expected,
-            Some(expected),
-            &requested,
-        )
-        .is_none());
-        assert!(definite_failed_id(
-            true,
-            &DataError::NotFound("missing".into()),
-            expected,
-            Some(expected),
-            &[],
-        )
-        .is_none());
-        assert!(definite_failed_id(
-            true,
-            &DataError::NotFound("missing".into()),
-            expected,
-            Some(expected),
-            &[string_id.clone(), RecordId::Number(2)],
-        )
-        .is_none());
-
-        // A source epoch or revision switch is not the same source.
-        assert!(definite_failed_id(
-            true,
-            &DataError::NotFound("missing".into()),
-            ListGeneration {
-                source_epoch: 1,
-                revision: 7,
-            },
-            Some(expected),
-            &requested,
-        )
-        .is_none());
-        assert!(definite_failed_id(
-            true,
-            &DataError::NotFound("missing".into()),
-            expected,
-            Some(ListGeneration {
-                source_epoch: 2,
-                revision: 8,
-            }),
-            &requested,
-        )
-        .is_none());
-
-        // Current-read reconciliation does not coerce numeric and string IDs.
-        assert!(current_read_confirms_deleted(&string_id, &string_id, true));
-        assert!(!current_read_confirms_deleted(
-            &RecordId::Number(1),
-            &string_id,
-            true,
-        ));
-        assert!(!current_read_confirms_deleted(
-            &string_id, &string_id, false
-        ));
-    }
-
-    #[test]
-    fn unavailable_revalidation_is_per_typed_id_and_requires_a_deleted_row() {
-        use admin_core::RecordId;
-
-        let string_id = RecordId::String("1".into());
-        let numeric_id = RecordId::Number(1);
-        let markers = HashMap::from([(string_id.clone(), 1), (numeric_id.clone(), 2)]);
-
-        // A read after both failures can revalidate both exact IDs.
-        let mut blocked = HashSet::from([string_id.clone(), numeric_id.clone()]);
-        let revalidated = HashSet::from([string_id.clone(), numeric_id.clone()]);
-        retain_revalidated_unavailable_ids(&mut blocked, &markers, 3, &revalidated);
-        assert!(blocked.is_empty());
-
-        // A read at Y's failure token is too old for Y, but is newer than X's
-        // failure and therefore re-enables only X.
-        let mut blocked = HashSet::from([string_id.clone(), numeric_id.clone()]);
-        retain_revalidated_unavailable_ids(&mut blocked, &markers, 2, &revalidated);
-        assert_eq!(blocked, HashSet::from([numeric_id.clone()]));
-
-        // Numeric and string IDs remain distinct, and an ID omitted from the
-        // page (missing) or not known soft-deleted is never re-enabled.
-        let mut blocked = HashSet::from([string_id.clone(), numeric_id.clone()]);
-        retain_revalidated_unavailable_ids(
-            &mut blocked,
-            &markers,
-            3,
-            &HashSet::from([numeric_id.clone()]),
-        );
-        assert_eq!(blocked, HashSet::from([string_id]));
-    }
-
-    #[test]
-    fn purge_confirmation_overlap_and_fetch_tokens_are_stale_safe() {
-        use admin_core::RecordId;
-
-        let generation = ListGeneration {
-            source_epoch: 1,
-            revision: 1,
-        };
-        let query = RecycleBinQuery::default();
-        let first = RecordId::Number(1);
-        let second = RecordId::Number(2);
-        let single = PendingPurge::Single {
-            generation,
-            query_generation: 1,
-            query: query.clone(),
-            snapshot_token: 1,
-            id: first.clone(),
-        };
-        let many = PendingPurge::Many {
-            generation,
-            query_generation: 1,
-            query,
-            snapshot_token: 1,
-            ids: vec![second.clone()],
-            scope: RecycleBinPurgeScope::CurrentPage,
-        };
-        assert!(single.overlaps(std::slice::from_ref(&first)));
-        assert!(!single.overlaps(std::slice::from_ref(&second)));
-        assert!(many.overlaps(&[first.clone(), second.clone()]));
-        assert!(!many.overlaps(&[first]));
-
-        assert!(is_newer_fetch_token(11, 10));
-        assert!(!is_newer_fetch_token(10, 11));
-        assert!(is_newer_fetch_token(0, u64::MAX));
-        assert!(!is_newer_fetch_token(u64::MAX, 0));
     }
 
     #[test]

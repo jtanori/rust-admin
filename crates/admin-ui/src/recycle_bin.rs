@@ -98,13 +98,6 @@ pub fn recycle_bin_purge_scope(
     }
 }
 
-/// Only unavailable IDs present on the published page constrain bulk purge.
-/// Failed IDs retained for another query must not disable unrelated rows.
-fn has_unavailable_rows<T: AdminResource>(rows: &[T], unavailable_ids: &HashSet<RecordId>) -> bool {
-    rows.iter()
-        .any(|row| unavailable_ids.contains(&row.record_id()))
-}
-
 const PREFERRED_LABEL_KEYS: [&str; 6] = [
     "name",
     "title",
@@ -156,7 +149,6 @@ pub fn RecycleBinDrawer<T>(
     #[prop(into)] loading: Signal<bool>,
     #[prop(into)] error: Signal<Option<String>>,
     #[prop(into)] busy_ids: Signal<HashSet<RecordId>>,
-    #[prop(into)] unavailable_ids: Signal<HashSet<RecordId>>,
     #[prop(into)] can_manage: Signal<bool>,
     #[prop(optional, into)] actions_blocked: Option<Signal<Option<&'static str>>>,
     on_refresh: Callback<()>,
@@ -247,10 +239,6 @@ where
                                     || loading.get()
                                     || rows.with(Vec::is_empty)
                                     || busy_ids.with(|ids| !ids.is_empty())
-                                    || rows.with(|rows| {
-                                        unavailable_ids
-                                            .with(|ids| has_unavailable_rows(rows, ids))
-                                    })
                                     || actions_blocked.and_then(|signal| signal.get()).is_some()
                             })
                             on_click=Callback::new(move |_| on_purge_all.run(()))
@@ -358,7 +346,6 @@ where
                                 children=move |item| {
                                     let id = item.record_id();
                                     let id_for_busy = id.clone();
-                                    let id_for_unavailable = id.clone();
                                     let id_for_restore = id.clone();
                                     let id_for_purge = id.clone();
                                     let id_label = id.to_string();
@@ -367,14 +354,9 @@ where
                                     let is_busy = Signal::derive(move || {
                                         busy_ids.with(|ids| ids.contains(&id_for_busy))
                                     });
-                                    let is_unavailable = Signal::derive(move || {
-                                        unavailable_ids
-                                            .with(|ids| ids.contains(&id_for_unavailable))
-                                    });
                                     let is_disabled = Signal::derive(move || {
                                         !can_manage.get()
                                             || is_busy.get()
-                                            || is_unavailable.get()
                                             || actions_blocked
                                                 .and_then(|signal| signal.get())
                                                 .is_some()
@@ -610,25 +592,5 @@ mod tests {
             recycle_bin_purge_scope(&searched, 20, 25),
             RecycleBinPurgeScope::CurrentPage
         );
-    }
-
-    #[test]
-    fn unavailable_ids_only_constrain_matching_published_rows() {
-        let rows = vec![
-            Item {
-                id: 1,
-                name: "one".into(),
-                code: "1".into(),
-            },
-            Item {
-                id: 2,
-                name: "two".into(),
-                code: "2".into(),
-            },
-        ];
-        let unrelated = HashSet::from([RecordId::Number(99)]);
-        assert!(!has_unavailable_rows(&rows, &unrelated));
-        let matching = HashSet::from([RecordId::Number(2)]);
-        assert!(has_unavailable_rows(&rows, &matching));
     }
 }
