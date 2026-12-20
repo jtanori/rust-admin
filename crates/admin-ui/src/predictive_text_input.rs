@@ -71,6 +71,11 @@ pub struct PredictiveTextInputPropsInternal {
     pub max_size: Option<u32>,
     /// Optional context signal (e.g. current form snapshot) passed to the provider.
     pub context: Option<RwSignal<serde_json::Value>>,
+    /// Optional record/field identity (e.g. `"customers:42:bio"`). Changing it
+    /// cancels pending suggestions, discards in-flight improvements, and
+    /// clears any restorable improve draft. Callers that omit this should
+    /// remount the component when switching records.
+    pub identity: Option<Signal<String>>,
     /// Optional custom prompt generator.
     pub prompt_generator: Option<Callback<String, String>>,
     /// Whether the input is disabled.
@@ -105,6 +110,7 @@ impl PredictiveTextInputPropsInternal {
             debounce_ms: 1000,
             max_size: None,
             context: None,
+            identity: None,
             prompt_generator: None,
             disabled: false,
             readonly: false,
@@ -116,6 +122,21 @@ impl PredictiveTextInputPropsInternal {
             provider: None,
         }
     }
+
+    /// Binds the input to a record/field identity so improvement recovery and
+    /// in-flight results cannot leak across records.
+    pub fn with_identity(mut self, identity: Signal<String>) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+}
+
+/// Text displaced by the last applied improvement, bound to the identity that
+/// was current when the improvement was dispatched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImproveDraft {
+    identity: Option<String>,
+    text: String,
 }
 
 /// Internal state for the predictive text input.
@@ -127,7 +148,7 @@ struct PredictiveTextInputState {
     is_improving: RwSignal<bool>,
     completion_error: RwSignal<Option<String>>,
     /// Text displaced by the last applied improvement, for user recovery.
-    improve_draft: RwSignal<Option<String>>,
+    improve_draft: RwSignal<Option<ImproveDraft>>,
 }
 
 /// Predictive text input with AI-powered completion and improvement.
@@ -138,6 +159,10 @@ struct PredictiveTextInputState {
 /// - Explicit "Improve" action for text improvement
 /// - Loading, error, and not-configured states
 /// - Works with or without context provider (explicit `provider` prop)
+/// - Optional `identity` prop binding suggestion/improve recovery to the
+///   current record or field; when omitted, remount the component per record
+///   (for example by keying it on the record id) instead of reusing one
+///   mounted instance with a different record's value.
 #[component]
 pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl IntoView {
     let PredictiveTextInputPropsInternal {
@@ -151,6 +176,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         debounce_ms,
         max_size,
         context,
+        identity,
         prompt_generator,
         disabled,
         readonly,
@@ -196,20 +222,22 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     let error_id = format!("{}-error", input_id);
     let error_id_for_aria = error_id.clone();
 
-    // Effect: advance generation when value changes externally (parent updates)
-    // This discards any pending completions for stale values
+    // Effect: advance generation when value or identity changes externally
+    // (parent updates), discarding pending completions and stale drafts.
     Effect::watch(
-        move || value.get(),
-        move |new_value, _, _| {
-            if new_value != &last_known_value.get_untracked() {
-                // External change detected - cancel pending completions and
-                // drop any saved improve draft that this value replaces.
+        move || (value.get(), identity.map(|signal| signal.get())),
+        move |(new_value, new_identity), previous, _| {
+            let identity_changed =
+                previous.is_some_and(|(_, old_identity)| old_identity != new_identity);
+            if identity_changed || new_value != &last_known_value.get_untracked() {
+                // External change or record switch - cancel pending
+                // completions/improvements and drop any saved improve draft.
                 cancel_pending_completion();
                 state.improve_draft.set(None);
             }
             last_known_value.set(new_value.clone());
         },
-        true, // defer to avoid triggering on initial render
+        true,
     );
 
     // Handle input changes
@@ -323,9 +351,10 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         // Cancel any pending completion and capture the new generation
         cancel_pending_completion();
         let generation = state.suggestion_generation.get_untracked();
-        // Capture the text and context together at dispatch time so the
-        // request and the result are tied to this draft.
+        // Capture the text, identity, and context together at dispatch time so
+        // the request and result stay tied to this draft.
         let current_value = value.get_untracked();
+        let dispatch_identity = current_identity(identity);
         let context_value = context.as_ref().map(|s| s.get_untracked());
 
         async move {
@@ -340,13 +369,17 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             )
             .await;
 
-            // Only apply if this is still the latest generation and the
-            // caller-owned value still matches the dispatched snapshot.
+            // Only apply if this is still the latest generation, the
+            // caller-owned value matches the dispatched snapshot, and the
+            // record/field identity has not changed since dispatch.
+            let current_identity = current_identity(identity);
             if should_apply_improve(
                 state.suggestion_generation.get_untracked(),
                 generation,
                 &value.get_untracked(),
                 &current_value,
+                current_identity.as_deref(),
+                dispatch_identity.as_deref(),
             ) {
                 match result {
                     Ok(improved) => {
@@ -354,7 +387,10 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                         last_known_value.set(improved.text.clone());
                         value.set(improved.text.clone());
                         // Keep the displaced text so the user can restore it.
-                        state.improve_draft.set(Some(current_value));
+                        state.improve_draft.set(Some(ImproveDraft {
+                            identity: dispatch_identity,
+                            text: current_value,
+                        }));
                         on_input.run(improved.text);
                     }
                     Err(error) => {
@@ -500,10 +536,15 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                             type="button"
                             class="text-xs px-2 py-1 rounded border border-line hover:bg-surface transition-colors"
                             on:click=move |_| {
+                                let current = current_identity(identity);
                                 if let Some(draft) = state.improve_draft.get_untracked() {
-                                    last_known_value.set(draft.clone());
-                                    value.set(draft.clone());
-                                    on_input.run(draft);
+                                    if let Some(text) =
+                                        restore_draft_text(&draft, current.as_deref())
+                                    {
+                                        last_known_value.set(text.clone());
+                                        value.set(text.clone());
+                                        on_input.run(text);
+                                    }
                                     state.improve_draft.set(None);
                                 }
                             }
@@ -523,16 +564,36 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
     }
 }
 
+fn current_identity(identity: Option<Signal<String>>) -> Option<String> {
+    identity.map(|signal| signal.get_untracked())
+}
+
 /// Returns `true` when an improvement result still applies to the current
-/// field state: no newer edit advanced the generation and the controlled value
-/// still matches the snapshot captured at dispatch.
+/// field state: no newer edit advanced the generation, the controlled value
+/// still matches the snapshot captured at dispatch, and the record/field
+/// identity is unchanged (including `None` matching only `None`).
 fn should_apply_improve(
     current_generation: u64,
     expected_generation: u64,
     current_value: &str,
     dispatch_value: &str,
+    current_identity: Option<&str>,
+    dispatch_identity: Option<&str>,
 ) -> bool {
-    current_generation == expected_generation && current_value == dispatch_value
+    current_generation == expected_generation
+        && current_value == dispatch_value
+        && current_identity == dispatch_identity
+}
+
+/// Returns `true` when `draft` belongs to the current record/field identity.
+fn draft_matches_identity(draft: &ImproveDraft, current_identity: Option<&str>) -> bool {
+    draft.identity.as_deref() == current_identity
+}
+
+/// Returns the displaced draft text only when it belongs to the current
+/// record/field identity.
+fn restore_draft_text(draft: &ImproveDraft, current_identity: Option<&str>) -> Option<String> {
+    draft_matches_identity(draft, current_identity).then(|| draft.text.clone())
 }
 
 /// Requests a completion from the AI provider.
@@ -601,20 +662,90 @@ async fn request_improvement(
 
 #[cfg(test)]
 mod tests {
-    use super::should_apply_improve;
+    use super::{draft_matches_identity, restore_draft_text, should_apply_improve, ImproveDraft};
 
     #[test]
-    fn applies_when_generation_and_value_match() {
-        assert!(should_apply_improve(3, 3, "hello", "hello"));
+    fn applies_when_generation_value_and_identity_match() {
+        assert!(should_apply_improve(3, 3, "hello", "hello", None, None));
+        assert!(should_apply_improve(
+            3,
+            3,
+            "hello",
+            "hello",
+            Some("customers:1:bio"),
+            Some("customers:1:bio")
+        ));
     }
 
     #[test]
     fn discards_when_parent_changed_value_in_dispatch_turn() {
-        assert!(!should_apply_improve(3, 3, "parent value", "hello"));
+        assert!(!should_apply_improve(
+            3,
+            3,
+            "parent value",
+            "hello",
+            None,
+            None
+        ));
     }
 
     #[test]
     fn discards_when_generation_advanced() {
-        assert!(!should_apply_improve(4, 3, "hello", "hello"));
+        assert!(!should_apply_improve(4, 3, "hello", "hello", None, None));
+    }
+
+    #[test]
+    fn discards_when_identity_changed_or_mismatched() {
+        assert!(!should_apply_improve(
+            3,
+            3,
+            "hello",
+            "hello",
+            Some("customers:2:bio"),
+            Some("customers:1:bio")
+        ));
+        assert!(!should_apply_improve(
+            3,
+            3,
+            "hello",
+            "hello",
+            Some("customers:1:bio"),
+            None
+        ));
+        assert!(!should_apply_improve(
+            3,
+            3,
+            "hello",
+            "hello",
+            None,
+            Some("customers:1:bio")
+        ));
+    }
+
+    #[test]
+    fn draft_recovery_requires_matching_identity() {
+        let draft = ImproveDraft {
+            identity: Some("customers:1:bio".into()),
+            text: "original".into(),
+        };
+        assert!(draft_matches_identity(&draft, Some("customers:1:bio")));
+        assert!(!draft_matches_identity(&draft, Some("customers:2:bio")));
+        assert_eq!(
+            restore_draft_text(&draft, Some("customers:1:bio")),
+            Some("original".to_string())
+        );
+        assert_eq!(restore_draft_text(&draft, Some("customers:2:bio")), None);
+        assert_eq!(restore_draft_text(&draft, None), None);
+
+        let unbound = ImproveDraft {
+            identity: None,
+            text: "legacy".into(),
+        };
+        assert!(draft_matches_identity(&unbound, None));
+        assert!(!draft_matches_identity(&unbound, Some("customers:1:bio")));
+        assert_eq!(
+            restore_draft_text(&unbound, None),
+            Some("legacy".to_string())
+        );
     }
 }
