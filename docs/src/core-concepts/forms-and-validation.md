@@ -232,10 +232,13 @@ provide_context(unsaved_guard);
 
 ## AI-assisted text input
 
-`PredictiveTextInput` needs an `AiProvider` in context (or an explicit
-`provider` prop). When one mounted input instance is reused across records or
-fields, bind its improvement recovery and in-flight requests to the current
-identity:
+`PredictiveTextInput` resolves its provider from an explicit `provider` prop
+first, then from `AiProviderContext` in Leptos context. A `SharedAiProvider`
+registered directly with `provide_context` is not found (the input shows
+"No AI provider configured"); call `provide_ai_provider(provider)` or provide
+`AiProviderContext::new(provider)` explicitly. When one mounted input instance
+is reused across records or fields, bind its improvement recovery and in-flight
+requests to the current identity:
 
 ```rust
 use admin_ui::{PredictiveTextInput, PredictiveTextInputPropsInternal};

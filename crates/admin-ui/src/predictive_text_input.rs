@@ -146,6 +146,9 @@ struct PredictiveTextInputState {
     suggestion_generation: RwSignal<u64>,
     is_completing: RwSignal<bool>,
     is_improving: RwSignal<bool>,
+    /// Monotonic token identifying the latest Improve request, so stale
+    /// requests cannot clear a newer request's busy state or apply results.
+    improve_generation: RwSignal<u64>,
     completion_error: RwSignal<Option<String>>,
     /// Text displaced by the last applied improvement, for user recovery.
     improve_draft: RwSignal<Option<ImproveDraft>>,
@@ -197,6 +200,7 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         suggestion_generation: RwSignal::new(0),
         is_completing: RwSignal::new(false),
         is_improving: RwSignal::new(false),
+        improve_generation: RwSignal::new(0),
         completion_error: RwSignal::new(None),
         improve_draft: RwSignal::new(None),
     };
@@ -229,6 +233,14 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         move |(new_value, new_identity), previous, _| {
             let identity_changed =
                 previous.is_some_and(|(_, old_identity)| old_identity != new_identity);
+            if identity_changed {
+                // Record switch - invalidate any in-flight Improve request so
+                // it cannot apply or keep the new record's controls blocked.
+                state
+                    .improve_generation
+                    .update(|generation| *generation += 1);
+                state.is_improving.set(false);
+            }
             if identity_changed || new_value != &last_known_value.get_untracked() {
                 // External change or record switch - cancel pending
                 // completions/improvements and drop any saved improve draft.
@@ -351,6 +363,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         // Cancel any pending completion and capture the new generation
         cancel_pending_completion();
         let generation = state.suggestion_generation.get_untracked();
+        let improve_token = state.improve_generation.get_untracked() + 1;
+        state.improve_generation.set(improve_token);
         // Capture the text, identity, and context together at dispatch time so
         // the request and result stay tied to this draft.
         let current_value = value.get_untracked();
@@ -369,18 +383,22 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
             )
             .await;
 
-            // Only apply if this is still the latest generation, the
+            // Only apply if this is still the latest request/generation, the
             // caller-owned value matches the dispatched snapshot, and the
             // record/field identity has not changed since dispatch.
+            let latest_request =
+                is_latest_improve_request(state.improve_generation.get_untracked(), improve_token);
             let current_identity = current_identity(identity);
-            if should_apply_improve(
-                state.suggestion_generation.get_untracked(),
-                generation,
-                &value.get_untracked(),
-                &current_value,
-                current_identity.as_deref(),
-                dispatch_identity.as_deref(),
-            ) {
+            if latest_request
+                && should_apply_improve(
+                    state.suggestion_generation.get_untracked(),
+                    generation,
+                    &value.get_untracked(),
+                    &current_value,
+                    current_identity.as_deref(),
+                    dispatch_identity.as_deref(),
+                )
+            {
                 match result {
                     Ok(improved) => {
                         // Update last_known_value BEFORE setting value to prevent effect from treating this as external
@@ -398,7 +416,9 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
                     }
                 }
             }
-            state.is_improving.set(false);
+            if is_latest_improve_request(state.improve_generation.get_untracked(), improve_token) {
+                state.is_improving.set(false);
+            }
         }
     });
 
@@ -585,6 +605,12 @@ fn should_apply_improve(
         && current_identity == dispatch_identity
 }
 
+/// Returns `true` only for the latest Improve request token, so a stale
+/// request cannot apply results or clear a newer request's busy state.
+fn is_latest_improve_request(current_token: u64, request_token: u64) -> bool {
+    current_token == request_token
+}
+
 /// Returns `true` when `draft` belongs to the current record/field identity.
 fn draft_matches_identity(draft: &ImproveDraft, current_identity: Option<&str>) -> bool {
     draft.identity.as_deref() == current_identity
@@ -662,7 +688,10 @@ async fn request_improvement(
 
 #[cfg(test)]
 mod tests {
-    use super::{draft_matches_identity, restore_draft_text, should_apply_improve, ImproveDraft};
+    use super::{
+        draft_matches_identity, is_latest_improve_request, restore_draft_text,
+        should_apply_improve, ImproveDraft,
+    };
 
     #[test]
     fn applies_when_generation_value_and_identity_match() {
@@ -720,6 +749,12 @@ mod tests {
             None,
             Some("customers:1:bio")
         ));
+    }
+
+    #[test]
+    fn stale_improve_requests_cannot_settle_a_newer_request() {
+        assert!(is_latest_improve_request(2, 2));
+        assert!(!is_latest_improve_request(2, 1));
     }
 
     #[test]
