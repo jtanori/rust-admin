@@ -13,7 +13,7 @@ use admin_core::trash::{is_soft_deleted, iso_timestamp_now, soft_delete_in_place
 use admin_core::{
     compute_record_diff, AdminResource, AuditAction, AuditStatus, BatchDeleteRequest,
     BatchUpdateRequest, DataError, DataProviderExt, ExportFormat, GetListParams, ParsedSmartQuery,
-    RecordId, RecordRevision, SavedViewPreset, SharedProvider,
+    RecordId, RecordRevision, SavedViewPreset, SharedProvider, Sort,
 };
 use admin_forms::{
     decide_autosave, form_draft_key, use_form, AutoSaveConfig, AutoSaveDecision, AutoSaveMode,
@@ -26,12 +26,12 @@ use admin_grid::{
 use admin_query::QueryClient;
 use admin_ui::{
     clear_form_draft, clear_form_draft_if_matches, load_form_draft, load_saved_views_versioned,
-    persist_preferences, persist_saved_views, save_form_draft, trigger_browser_export,
-    AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant, BulkActionToolbar, Button,
-    ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState, ErrorRetryState,
-    FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState, RecycleBinDrawer,
-    SavedViewsBar, Sheet, ToastController, ToastVariant, TopLoadingBar, UnauthorizedState,
-    VisualFilterBuilder,
+    persist_preferences, persist_saved_views, recycle_bin_purge_scope, save_form_draft,
+    trigger_browser_export, AccessDeniedState, AutoSaveIndicator, Badge, BadgeVariant,
+    BulkActionToolbar, Button, ButtonSize, ButtonVariant, ConfirmDialog, EmptyResourceState,
+    ErrorRetryState, FilteredEmptyState, GridSkeleton, Input, ListErrorKind, NotFoundState,
+    RecycleBinDrawer, RecycleBinPurgeScope, RecycleBinQuery, SavedViewsBar, Sheet, ToastController,
+    ToastVariant, TopLoadingBar, UnauthorizedState, VisualFilterBuilder,
 };
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
@@ -48,7 +48,30 @@ use crate::undo_stack::{
 use crate::unsaved_guard::{UnsavedChangesDialog, UnsavedChangesGuard};
 use crate::use_list::{use_list, ListGeneration};
 
-const RECYCLE_BIN_PAGE_SIZE: u64 = 1_000;
+const RECYCLE_BIN_SEARCH_DEBOUNCE_MS: u32 = 120;
+
+fn recycle_bin_list_params_with_id_field(
+    query: &RecycleBinQuery,
+    id_field: &'static str,
+) -> GetListParams {
+    // A unique key keeps pages stable even when a provider's scan order changes.
+    let mut params = GetListParams::new(query.page, query.per_page.max(1))
+        .with_trash(TrashFilter::DeletedOnly)
+        .with_sort(Some(Sort::asc(id_field)));
+    if !query.search.trim().is_empty() {
+        params = params.with_search(query.search.clone());
+    }
+    params
+}
+
+#[cfg(test)]
+fn recycle_bin_list_params(query: &RecycleBinQuery) -> GetListParams {
+    recycle_bin_list_params_with_id_field(query, "id")
+}
+
+fn recycle_bin_list_params_for<T: AdminResource>(query: &RecycleBinQuery) -> GetListParams {
+    recycle_bin_list_params_with_id_field(query, T::id_field())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingDelete {
@@ -79,13 +102,108 @@ impl PendingDelete {
 enum PendingPurge {
     Single {
         generation: ListGeneration,
+        query_generation: u64,
+        query: RecycleBinQuery,
+        snapshot_token: u64,
         id: RecordId,
     },
     Many {
         generation: ListGeneration,
+        query_generation: u64,
+        query: RecycleBinQuery,
+        snapshot_token: u64,
         ids: Vec<RecordId>,
-        truncated: bool,
+        scope: RecycleBinPurgeScope,
     },
+}
+
+impl PendingPurge {
+    fn generation(&self) -> ListGeneration {
+        match self {
+            Self::Single { generation, .. } | Self::Many { generation, .. } => *generation,
+        }
+    }
+
+    fn query(&self) -> &RecycleBinQuery {
+        match self {
+            Self::Single { query, .. } | Self::Many { query, .. } => query,
+        }
+    }
+
+    fn query_generation(&self) -> u64 {
+        match self {
+            Self::Single {
+                query_generation, ..
+            }
+            | Self::Many {
+                query_generation, ..
+            } => *query_generation,
+        }
+    }
+
+    fn snapshot_token(&self) -> u64 {
+        match self {
+            Self::Single { snapshot_token, .. } | Self::Many { snapshot_token, .. } => {
+                *snapshot_token
+            }
+        }
+    }
+
+    fn overlaps(&self, ids: &[RecordId]) -> bool {
+        match self {
+            Self::Single { id, .. } => ids.contains(id),
+            Self::Many { ids: requested, .. } => requested.iter().any(|id| ids.contains(id)),
+        }
+    }
+}
+
+fn purge_request_is_current(
+    request: &PendingPurge,
+    current_generation: ListGeneration,
+    current_query_generation: u64,
+    current_query: &RecycleBinQuery,
+    current_snapshot_token: u64,
+) -> bool {
+    request.generation() == current_generation
+        && request.query_generation() == current_query_generation
+        && request.query() == current_query
+        && request.snapshot_token() == current_snapshot_token
+}
+
+fn purge_failure_invalidates_snapshot(
+    request: &PendingPurge,
+    current_generation: ListGeneration,
+    current_trash_generation: ListGeneration,
+    current_query_generation: u64,
+    current_query: &RecycleBinQuery,
+    current_snapshot_token: u64,
+    current_fetch_token: u64,
+) -> bool {
+    current_fetch_token == request.snapshot_token()
+        && current_trash_generation == request.generation()
+        && purge_request_is_current(
+            request,
+            current_generation,
+            current_query_generation,
+            current_query,
+            current_snapshot_token,
+        )
+}
+
+fn purge_ids_are_current(
+    is_single: bool,
+    loaded_ids: &[RecordId],
+    requested_ids: &[RecordId],
+) -> bool {
+    if requested_ids.is_empty() {
+        return false;
+    }
+    if is_single {
+        return loaded_ids.contains(&requested_ids[0]);
+    }
+    let loaded: HashSet<RecordId> = loaded_ids.iter().cloned().collect();
+    let requested: HashSet<RecordId> = requested_ids.iter().cloned().collect();
+    loaded.len() == requested_ids.len() && loaded == requested
 }
 
 pub trait AdminResourceView: AdminResource + PartialEq + Serialize + DeserializeOwned {
@@ -559,9 +677,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let trash_loading = RwSignal::new(false);
     let trash_error = RwSignal::new(Option::<String>::None);
     let trash_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let trash_snapshot_token = RwSignal::new(0u64);
     let trash_busy_ids = RwSignal::new(HashSet::<RecordId>::new());
     let trash_fetch_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
+    let trash_search_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let trash_refresh_tick = RwSignal::new(0u64);
+    let trash_query = RwSignal::new(RecycleBinQuery::default());
+    let trash_query_generation = RwSignal::new(0u64);
     let pending_purge = RwSignal::new(Option::<PendingPurge>::None);
     let invalidation_revision = query_client.with_value(|client| client.invalidation_revision);
 
@@ -1062,9 +1184,18 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         if !T::supports_soft_delete() || !can_delete.try_get_untracked().unwrap_or(false) {
             return;
         }
+        let query = trash_query.get_untracked();
         let target_gen = current_source_generation();
         let token =
             trash_fetch_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1));
+        // An immediate refresh also supersedes any timer still waiting for a
+        // debounced search to fire.
+        trash_search_seq.with_value(|seq| {
+            seq.fetch_add(1, Ordering::SeqCst);
+        });
+        // A refresh can replace the rows behind an open confirmation. Always
+        // require the operator to review the newly loaded page before purging.
+        pending_purge.set(None);
         trash_loading.set(true);
         trash_error.set(None);
         if trash_generation.get_untracked() != Some(target_gen) {
@@ -1075,8 +1206,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let query_client = query_client.get_value();
         let seq_counter = trash_fetch_seq.get_value();
         leptos::task::spawn_local(async move {
-            let params =
-                GetListParams::new(1, RECYCLE_BIN_PAGE_SIZE).with_trash(TrashFilter::DeletedOnly);
+            let params = recycle_bin_list_params_for::<T>(&query);
             let result = provider.get_list::<T>(T::RESOURCE_NAME, params).await;
             if seq_counter.load(Ordering::SeqCst) != token {
                 return;
@@ -1089,6 +1219,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 return;
             }
             let Some(live_rev) = invalidation_revision.try_get_untracked() else {
+                let _ = trash_loading.try_set(false);
                 return;
             };
             let live_epoch = provider.source_epoch();
@@ -1100,8 +1231,34 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
                 return;
             }
+            // The sequence guard covers normal query changes; this check also
+            // covers a query replaced without going through the callback.
+            if trash_query.try_get_untracked() != Some(query.clone()) {
+                return;
+            }
             match result {
                 Ok(page) => {
+                    let clamped = query.clamped(page.total);
+                    if clamped != query {
+                        // The current page no longer exists (for example after
+                        // the last row on it was restored). Load the clamped
+                        // page rather than publishing an empty, invalid page.
+                        let _ = trash_query.try_set(clamped);
+                        let _ = trash_query_generation.try_update(|generation| {
+                            *generation = generation.wrapping_add(1);
+                        });
+                        let _ = trash_generation.try_set(None);
+                        let _ = trash_rows.try_set(Vec::new());
+                        let _ = trash_total.try_set(page.total);
+                        let _ = trash_loading.try_set(false);
+                        let _ = trash_refresh_tick.try_update(|tick| {
+                            *tick = tick.wrapping_add(1);
+                        });
+                        return;
+                    }
+                    // Each published page gets a new identity so an older
+                    // mutation cannot invalidate or dismiss a newer snapshot.
+                    let _ = trash_snapshot_token.try_set(token);
                     let _ = trash_rows.try_set(page.data);
                     let _ = trash_total.try_set(page.total);
                     let _ = trash_generation.try_set(Some(target_gen));
@@ -1113,6 +1270,56 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             let _ = trash_loading.try_set(false);
         });
     });
+
+    // A mutation can change the deleted rows without advancing the global
+    // source revision. Invalidate the snapshot before re-reading so a failed
+    // refresh cannot leave the old rows eligible for destructive actions.
+    let invalidate_trash_after_mutation = move || {
+        let _ = trash_generation.try_set(None);
+        let _ = pending_purge.try_set(None);
+    };
+
+    let on_trash_query_change = Callback::new(move |next: RecycleBinQuery| {
+        let previous = trash_query.get_untracked();
+        if next == previous {
+            return;
+        }
+        let search_changed = next.search != previous.search;
+        pending_purge.set(None);
+        trash_query.set(next);
+        trash_query_generation.update(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+        trash_generation.set(None);
+        trash_rows.set(Vec::new());
+        trash_total.set(0);
+        trash_error.set(None);
+        trash_loading.set(true);
+        // Invalidate both the in-flight request and a pending search timer.
+        trash_fetch_seq.with_value(|seq| {
+            seq.fetch_add(1, Ordering::SeqCst);
+        });
+        let search_token =
+            trash_search_seq.with_value(|seq| seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1));
+        let search_counter = trash_search_seq.get_value();
+        if !search_changed {
+            fetch_trash.run(());
+            return;
+        }
+        let fetch = fetch_trash;
+        leptos::task::spawn_local(async move {
+            TimeoutFuture::new(RECYCLE_BIN_SEARCH_DEBOUNCE_MS).await;
+            if search_counter.load(Ordering::SeqCst) != search_token {
+                return;
+            }
+            if trash_open.try_get_untracked() == Some(true)
+                && can_delete.try_get_untracked().unwrap_or(false)
+            {
+                fetch.run(());
+            }
+        });
+    });
+
     if T::supports_soft_delete() {
         Effect::new(move |prev: Option<u64>| {
             let tick = trash_refresh_tick.get();
@@ -1274,6 +1481,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if data_generation.try_get_untracked().is_some() {
                         refetch_for_commit.dispatch(());
                     }
+                    invalidate_trash_after_mutation();
                     if trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
@@ -1329,6 +1537,12 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 }
                 if data_generation.try_get_untracked().is_some() {
                     refetch_for_fail.dispatch(());
+                }
+                if matches!(
+                    transition,
+                    UndoTransition::SoftDelete | UndoTransition::Restore
+                ) {
+                    invalidate_trash_after_mutation();
                 }
                 if trash_open.try_get_untracked() == Some(true)
                     && can_delete.try_get_untracked().unwrap_or(false)
@@ -2107,6 +2321,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                     let _ = trash_total
                                         .try_update(|n| *n = n.saturating_add(removed as u64));
                                 }
+                                invalidate_trash_after_mutation();
                                 if trash_open.try_get_untracked() == Some(true)
                                     && can_delete.try_get_untracked().unwrap_or(false)
                                 {
@@ -2196,6 +2411,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                                 refetch_list.dispatch(());
                             }
                             if soft_delete {
+                                invalidate_trash_after_mutation();
                                 if trash_open.try_get_untracked() == Some(true)
                                     && can_delete.try_get_untracked().unwrap_or(false)
                                 {
@@ -2352,6 +2568,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             if trash_generation.try_get_untracked() == Some(Some(expected_gen)) {
                                 let _ = trash_total.try_update(|n| *n = n.saturating_add(1));
                             }
+                            invalidate_trash_after_mutation();
                             if trash_open.try_get_untracked() == Some(true)
                                 && can_delete.try_get_untracked().unwrap_or(false)
                             {
@@ -2413,7 +2630,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let current = current_source_generation();
-        if trash_generation.get_untracked() != Some(current) {
+        if trash_generation.get_untracked() != Some(current) || trash_loading.get_untracked() {
             toaster.info(
                 "Refreshing recycle bin",
                 "Wait for the recycle bin to finish refreshing before restoring.",
@@ -2487,15 +2704,16 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         );
                     }
                     query_client.invalidate_resource(T::RESOURCE_NAME);
-                    if same_source {
-                        let _ = trash_rows.try_update(|rows| {
-                            rows.retain(|row| row.record_id() != id);
-                        });
-                        let _ = trash_total.try_update(|n| *n = n.saturating_sub(1));
-                    } else if trash_open.try_get_untracked() == Some(true)
+                    invalidate_trash_after_mutation();
+                    // Re-read the active page/search after a restore. The
+                    // mutation may have finished after the operator changed
+                    // pages, and the current page may now need clamping.
+                    if trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
                         let _ = fetch_trash.try_run(());
+                    } else {
+                        let _ = trash_generation.try_set(None);
                     }
                     if data_generation.try_get_untracked().is_some() {
                         refetch_list.dispatch(());
@@ -2521,21 +2739,42 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                             AuditStatus::RolledBack
                         },
                     );
+                    let definite_restore_failure = same_source
+                        && matches!(error, DataError::NotFound(_) | DataError::Conflict(_));
+                    let mut unrelated_confirmation_is_open = false;
+                    if definite_restore_failure {
+                        // Cancel only a confirmation for the refused row. An
+                        // unrelated confirmation must survive a late failure.
+                        let overlaps = pending_purge
+                            .try_with_untracked(|pending| {
+                                pending.as_ref().is_some_and(|pending| {
+                                    pending.overlaps(std::slice::from_ref(&id))
+                                })
+                            })
+                            .unwrap_or(false);
+                        if overlaps {
+                            let _ = pending_purge.try_set(None);
+                        }
+                        unrelated_confirmation_is_open =
+                            pending_purge.try_get_untracked().flatten().is_some();
+                    }
                     if !same_source
                         && invalidation_revision.try_get_untracked() == Some(current.revision)
                         && provider.source_epoch() != current.source_epoch
                     {
                         query_client.invalidate_all();
-                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    } else if definite_restore_failure
+                        && !unrelated_confirmation_is_open
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
+                        invalidate_trash_after_mutation();
                         let _ = fetch_trash.try_run(());
-                        if matches!(error, DataError::Conflict(_))
-                            && data_generation.try_get_untracked().is_some()
-                        {
-                            refetch_list.dispatch(());
-                        }
+                    }
+                    if matches!(error, DataError::Conflict(_))
+                        && data_generation.try_get_untracked().is_some()
+                    {
+                        refetch_list.dispatch(());
                     }
                     toaster.error("Restore failed", error.to_string());
                 }
@@ -2548,12 +2787,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let current = current_source_generation();
-        if trash_generation.get_untracked() != Some(current) {
+        if trash_generation.get_untracked() != Some(current) || trash_loading.get_untracked() {
+            fetch_trash.run(());
+            return;
+        }
+        let query = trash_query.get_untracked();
+        let query_generation = trash_query_generation.get_untracked();
+        let snapshot_token = trash_snapshot_token.get_untracked();
+        let id_is_loaded =
+            trash_rows.with_untracked(|rows| rows.iter().any(|row| row.record_id() == id));
+        if !id_is_loaded {
             fetch_trash.run(());
             return;
         }
         pending_purge.set(Some(PendingPurge::Single {
             generation: current,
+            query_generation,
+            query,
+            snapshot_token,
             id,
         }));
     });
@@ -2563,7 +2814,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let current = current_source_generation();
-        if trash_generation.get_untracked() != Some(current) {
+        if trash_generation.get_untracked() != Some(current) || trash_loading.get_untracked() {
             fetch_trash.run(());
             return;
         }
@@ -2572,11 +2823,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         if ids.is_empty() {
             return;
         }
-        let truncated = trash_total.get_untracked() > ids.len() as u64;
+        let query = trash_query.get_untracked();
+        let query_generation = trash_query_generation.get_untracked();
+        let snapshot_token = trash_snapshot_token.get_untracked();
+        let scope = recycle_bin_purge_scope(&query, ids.len(), trash_total.get_untracked());
         pending_purge.set(Some(PendingPurge::Many {
             generation: current,
+            query_generation,
+            query,
+            snapshot_token,
             ids,
-            truncated,
+            scope,
         }));
     });
 
@@ -2590,19 +2847,39 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             return;
         }
         let current = current_source_generation();
-        let (expected_gen, ids, is_single, truncated) = match request {
-            PendingPurge::Single { generation, id } => (generation, vec![id], true, false),
-            PendingPurge::Many {
-                generation,
-                ids,
-                truncated,
-            } => (generation, ids, false, truncated),
-        };
-        if expected_gen != current {
+        let current_query_generation = trash_query_generation.get_untracked();
+        let current_query = trash_query.get_untracked();
+        let current_snapshot_token = trash_snapshot_token.get_untracked();
+        if !purge_request_is_current(
+            &request,
+            current,
+            current_query_generation,
+            &current_query,
+            current_snapshot_token,
+        ) || trash_generation.get_untracked() != Some(current)
+            || trash_loading.get_untracked()
+        {
             toaster.warning(
                 "Purge cancelled",
-                "The data source changed — please review the recycle bin and try again.",
+                "The recycle bin query or data source changed — please review it and try again.",
             );
+            return;
+        }
+        let failure_request = request.clone();
+        let (expected_gen, ids, is_single) = match request {
+            PendingPurge::Single { generation, id, .. } => (generation, vec![id], true),
+            PendingPurge::Many {
+                generation, ids, ..
+            } => (generation, ids, false),
+        };
+        let loaded_ids: Vec<RecordId> =
+            trash_rows.with_untracked(|rows| rows.iter().map(AdminResource::record_id).collect());
+        if !purge_ids_are_current(is_single, &loaded_ids, &ids) {
+            toaster.warning(
+                "Purge cancelled",
+                "The recycle bin rows changed — please review the current page and try again.",
+            );
+            fetch_trash.run(());
             return;
         }
         let epoch = expected_gen.source_epoch;
@@ -2644,9 +2921,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             let _ = in_flight_edits.try_update_value(|edits| {
                 edits.release_all(&reserved_ids, epoch);
             });
-            let same_source = invalidation_revision.try_get_untracked()
-                == Some(expected_gen.revision)
-                && provider.source_epoch() == expected_gen.source_epoch;
+            let current_generation =
+                invalidation_revision
+                    .try_get_untracked()
+                    .map(|revision| ListGeneration {
+                        source_epoch: provider.source_epoch(),
+                        revision,
+                    });
+            let same_source = current_generation == Some(expected_gen);
             let action = if is_single {
                 AuditAction::Purge
             } else {
@@ -2679,24 +2961,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         });
                     }
                     query_client.invalidate_resource(T::RESOURCE_NAME);
-                    if same_source {
-                        if !truncated && all_purged {
-                            let _ = trash_rows.try_update(|rows| {
-                                rows.retain(|row| !purged_set.contains(&row.record_id()));
-                            });
-                            let _ = trash_total
-                                .try_update(|n| *n = n.saturating_sub(purged_count as u64));
-                        } else if trash_open.try_get_untracked() == Some(true)
-                            && can_delete.try_get_untracked().unwrap_or(false)
-                        {
-                            let _ = fetch_trash.try_run(());
-                        } else {
-                            let _ = trash_generation.try_set(None);
-                        }
-                    } else if trash_open.try_get_untracked() == Some(true)
+                    invalidate_trash_after_mutation();
+                    // Always re-read the active query after a purge. This
+                    // handles partial batches, page changes while in flight,
+                    // and a page that becomes invalid after the last row is
+                    // permanently removed.
+                    if trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
                         let _ = fetch_trash.try_run(());
+                    } else {
+                        let _ = trash_generation.try_set(None);
                     }
                     if is_single {
                         toaster.success(
@@ -2740,15 +3015,65 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     if matches!(error, DataError::NotFound(_))
                         && undo_generation.try_get_untracked() == Some(Some(expected_gen))
                     {
-                        let missing: HashSet<RecordId> = ids.into_iter().collect();
+                        let missing: HashSet<RecordId> = ids.iter().cloned().collect();
                         undo_controller.drop_entries_touching(&missing);
+                    }
+                    // A newer page, search, or confirmation may have appeared
+                    // while this request was in flight. Only the snapshot that
+                    // authorized the purge may be invalidated or refreshed.
+                    let current_fetch_token = trash_fetch_seq
+                        .try_with_value(|seq| seq.load(Ordering::SeqCst))
+                        .unwrap_or(0);
+                    let current_trash_generation = trash_generation.try_get_untracked().flatten();
+                    let cancel_confirmation = current_generation == Some(expected_gen)
+                        && pending_purge
+                            .try_with_untracked(|pending| {
+                                pending
+                                    .as_ref()
+                                    .is_some_and(|pending| pending.overlaps(&ids))
+                            })
+                            .unwrap_or(false);
+                    if cancel_confirmation {
+                        let _ = pending_purge.try_set(None);
+                    }
+                    let authorizing_snapshot_is_current = if let (
+                        Some(current_generation),
+                        Some(current_trash_generation),
+                        Some(current_query),
+                        Some(current_query_generation),
+                        Some(current_snapshot_token),
+                    ) = (
+                        current_generation,
+                        current_trash_generation,
+                        trash_query.try_get_untracked(),
+                        trash_query_generation.try_get_untracked(),
+                        trash_snapshot_token.try_get_untracked(),
+                    ) {
+                        purge_failure_invalidates_snapshot(
+                            &failure_request,
+                            current_generation,
+                            current_trash_generation,
+                            current_query_generation,
+                            &current_query,
+                            current_snapshot_token,
+                            current_fetch_token,
+                        )
+                    } else {
+                        false
+                    };
+                    let newer_confirmation_is_open =
+                        pending_purge.try_get_untracked().flatten().is_some();
+                    if authorizing_snapshot_is_current && !newer_confirmation_is_open {
+                        invalidate_trash_after_mutation();
                     }
                     if !same_source
                         && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
                         && provider.source_epoch() != expected_gen.source_epoch
                     {
                         query_client.invalidate_all();
-                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    } else if authorizing_snapshot_is_current
+                        && !newer_confirmation_is_open
+                        && matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
@@ -3259,16 +3584,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             }
         }
         if let Some(pending) = pending_purge.get_untracked() {
-            let pending_gen = match &pending {
-                PendingPurge::Single { generation, .. } | PendingPurge::Many { generation, .. } => {
-                    *generation
-                }
-            };
-            if current_rev != pending_gen.revision || current_epoch != pending_gen.source_epoch {
+            let pending_gen = pending.generation();
+            let query_changed = pending.query() != &trash_query.get_untracked()
+                || pending.query_generation() != trash_query_generation.get_untracked();
+            if current_rev != pending_gen.revision
+                || current_epoch != pending_gen.source_epoch
+                || query_changed
+            {
                 pending_purge.set(None);
                 toaster.warning(
                     "Purge cancelled",
-                    "The data source changed — please review the recycle bin and try again.",
+                    "The recycle bin query or data source changed — please review it and try again.",
                 );
             }
         }
@@ -3300,6 +3626,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 trash_fetch_seq.with_value(|seq| {
                     seq.fetch_add(1, Ordering::SeqCst);
                 });
+                trash_search_seq.with_value(|seq| {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                });
+                pending_purge.set(None);
                 trash_generation.set(None);
                 trash_rows.set(Vec::new());
                 trash_total.set(0);
@@ -3329,6 +3659,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         Effect::new(move |_| {
             if !can_delete.get() {
                 trash_fetch_seq.with_value(|seq| {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                });
+                trash_search_seq.with_value(|seq| {
                     seq.fetch_add(1, Ordering::SeqCst);
                 });
                 trash_open.set(false);
@@ -4895,9 +5228,24 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                 view! {
                     <RecycleBinDrawer<T>
                         is_open=Signal::derive(move || trash_open.get())
-                        on_close=Callback::new(move |_| trash_open.set(false))
+                        on_close=Callback::new(move |_| {
+                            trash_open.set(false);
+                            pending_purge.set(None);
+                            trash_fetch_seq.with_value(|seq| {
+                                seq.fetch_add(1, Ordering::SeqCst);
+                            });
+                            trash_search_seq.with_value(|seq| {
+                                seq.fetch_add(1, Ordering::SeqCst);
+                            });
+                            trash_generation.set(None);
+                            trash_rows.set(Vec::new());
+                            trash_total.set(0);
+                            trash_loading.set(false);
+                        })
                         rows=Signal::derive(move || trash_rows.get())
                         total=Signal::derive(move || trash_total.get())
+                        query=Signal::derive(move || trash_query.get())
+                        on_query_change=on_trash_query_change
                         loading=Signal::derive(move || trash_loading.get())
                         error=Signal::derive(move || trash_error.get())
                         busy_ids=Signal::derive(move || trash_busy_ids.get())
@@ -4905,10 +5253,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         actions_blocked=Signal::derive(move || {
                             let _ = invalidation_revision.get();
                             let _ = data_generation.get();
-                            if trash_generation.get() == Some(current_source_generation()) {
-                                None
-                            } else if trash_loading.get() {
+                            if trash_loading.get() {
                                 Some("Refreshing recycle bin…")
+                            } else if trash_generation.get() == Some(current_source_generation()) {
+                                None
                             } else {
                                 Some("Recycle bin is out of date — refresh before modifying.")
                             }
@@ -4966,22 +5314,38 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         title=move || i18n.t("trash.confirm_purge_title")
                         description=Signal::derive(move || {
                             pending_purge.with(|entry| match entry {
-                                Some(PendingPurge::Single { id, .. }) => format!(
-                                    "This permanently deletes record #{id} from {} and cannot be undone.",
-                                    T::RESOURCE_LABEL.to_ascii_lowercase()
-                                ),
-                                Some(PendingPurge::Many { ids, truncated, .. }) => {
+                                Some(PendingPurge::Single { id, .. }) => {
+                                    let id = id.to_string();
+                                    let resource = T::RESOURCE_LABEL.to_ascii_lowercase();
+                                    i18n.tf(
+                                        "trash.confirm_purge_single",
+                                        &[("id", &id), ("resource", &resource)],
+                                    )
+                                }
+                                Some(PendingPurge::Many { ids, scope, .. }) => {
                                     let count = ids.len();
-                                    let noun = if count == 1 { "record" } else { "records" };
-                                    if *truncated {
-                                        format!(
-                                            "This permanently deletes only the {count} currently loaded {noun} from the recycle bin and cannot be undone."
-                                        )
-                                    } else {
-                                        format!(
-                                            "This permanently deletes {count} {noun} from the recycle bin and cannot be undone."
-                                        )
-                                    }
+                                    let count_str = i18n.format_count(count as u64);
+                                    let key = match (*scope, count) {
+                                        (RecycleBinPurgeScope::CurrentPage, 1) => {
+                                            "trash.confirm_purge_page_one"
+                                        }
+                                        (RecycleBinPurgeScope::CurrentPage, _) => {
+                                            "trash.confirm_purge_page"
+                                        }
+                                        (RecycleBinPurgeScope::CurrentSearch, 1) => {
+                                            "trash.confirm_purge_search_one"
+                                        }
+                                        (RecycleBinPurgeScope::CurrentSearch, _) => {
+                                            "trash.confirm_purge_search"
+                                        }
+                                        (RecycleBinPurgeScope::AllRecycleBin, 1) => {
+                                            "trash.confirm_purge_many_one"
+                                        }
+                                        (RecycleBinPurgeScope::AllRecycleBin, _) => {
+                                            "trash.confirm_purge_many"
+                                        }
+                                    };
+                                    i18n.tf(key, &[("count", &count_str)])
                                 }
                                 None => String::new(),
                             })
@@ -5013,10 +5377,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 mod tests {
     use super::{
         can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
-        next_status_on_change, resolve_restore_generation, AutoSaveInputs, InFlightEdits,
-        ListGeneration, LoadedDraftAction, PendingDrawerAction, PendingUndoQueue, ViewMode,
+        next_status_on_change, purge_failure_invalidates_snapshot, purge_ids_are_current,
+        purge_request_is_current, recycle_bin_list_params, recycle_bin_list_params_with_id_field,
+        resolve_restore_generation, AutoSaveInputs, InFlightEdits, ListGeneration,
+        LoadedDraftAction, PendingDrawerAction, PendingPurge, PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
+    use admin_ui::{RecycleBinPurgeScope, RecycleBinQuery};
 
     #[test]
     fn autosave_status_transitions_preserve_saved_and_in_flight_states() {
@@ -5274,6 +5641,157 @@ mod tests {
             .source_generation(),
             Some(generation)
         );
+    }
+
+    #[test]
+    fn recycle_bin_params_use_requested_page_size_and_optional_search() {
+        let query = RecycleBinQuery::default().with_search("alpha").with_page(3);
+        let params = recycle_bin_list_params(&query);
+        assert_eq!(params.pagination.page, 3);
+        assert_eq!(params.pagination.per_page, 100);
+        assert_eq!(params.sort_chain(), vec![admin_core::Sort::asc("id")]);
+        let custom_id = recycle_bin_list_params_with_id_field(&query, "sku");
+        assert_eq!(custom_id.sort_chain(), vec![admin_core::Sort::asc("sku")]);
+        assert_eq!(params.filter.search.as_deref(), Some("alpha"));
+        assert!(params
+            .filter
+            .fields
+            .contains_key(admin_core::querying::TRASH_FILTER_KEY));
+
+        let empty_search = recycle_bin_list_params(&RecycleBinQuery::default().with_search("  "));
+        assert!(empty_search.filter.search.is_none());
+        assert_eq!(empty_search.pagination.page, 1);
+    }
+
+    #[test]
+    fn pending_purge_guards_reject_source_query_snapshot_and_id_changes() {
+        let generation = ListGeneration {
+            source_epoch: 2,
+            revision: 7,
+        };
+        let query = RecycleBinQuery::default().with_page(2);
+        let ids = vec![
+            admin_core::RecordId::Number(1),
+            admin_core::RecordId::Number(2),
+        ];
+        let query_generation = 11;
+        let snapshot_token = 23;
+        let request = PendingPurge::Many {
+            generation,
+            query_generation,
+            query: query.clone(),
+            snapshot_token,
+            ids: ids.clone(),
+            scope: RecycleBinPurgeScope::CurrentPage,
+        };
+        assert!(request.overlaps(&ids));
+        assert!(!request.overlaps(&[admin_core::RecordId::Number(3)]));
+        assert!(purge_request_is_current(
+            &request,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token,
+        ));
+        assert!(!purge_request_is_current(
+            &request,
+            ListGeneration {
+                source_epoch: 3,
+                revision: 7,
+            },
+            query_generation,
+            &query,
+            snapshot_token,
+        ));
+        assert!(!purge_request_is_current(
+            &request,
+            generation,
+            query_generation,
+            &query.clone().with_page(3),
+            snapshot_token,
+        ));
+        assert!(!purge_request_is_current(
+            &request,
+            generation,
+            query_generation,
+            &query.clone().with_search("alpha"),
+            snapshot_token,
+        ));
+        assert!(!purge_request_is_current(
+            &request,
+            generation,
+            query_generation + 1,
+            &query,
+            snapshot_token,
+        ));
+        assert!(!purge_request_is_current(
+            &request,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token + 1,
+        ));
+
+        // A late failure must not invalidate or refresh a newer snapshot.
+        assert!(purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token,
+            snapshot_token,
+        ));
+        // A newer list read owns the snapshot even before it publishes.
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token,
+            snapshot_token + 1,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token + 1,
+            snapshot_token,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query.clone().with_page(3),
+            snapshot_token,
+            snapshot_token,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            ListGeneration {
+                source_epoch: 2,
+                revision: 8,
+            },
+            query_generation,
+            &query,
+            snapshot_token,
+            snapshot_token,
+        ));
+
+        assert!(purge_ids_are_current(false, &ids, &ids));
+        assert!(!purge_ids_are_current(false, &ids[..1], &ids));
+        assert!(!purge_ids_are_current(
+            false,
+            &[ids[0].clone(), admin_core::RecordId::Number(3)],
+            &ids,
+        ));
+        assert!(purge_ids_are_current(true, &ids, &ids[..1]));
+        assert!(!purge_ids_are_current(false, &ids, &[]));
     }
 
     #[test]

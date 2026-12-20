@@ -150,12 +150,19 @@ pub fn apply_list_query_refs<'a, T: AdminResource>(
     // so on down the chain. An empty chain leaves the provider order alone.
     let sort_chain = query.sort_chain();
     if !sort_chain.is_empty() {
+        let id_field = T::id_field();
         filtered.sort_by(|left, right| {
             for sort in &sort_chain {
-                let ordering = smart_cmp(
-                    &left.field_value(&sort.field),
-                    &right.field_value(&sort.field),
-                );
+                let ordering = if sort.field.as_str() == id_field {
+                    // `RecordId` orders `u64` values exactly and provides a
+                    // deterministic tie-break for every distinct identity.
+                    left.record_id().cmp(&right.record_id())
+                } else {
+                    smart_cmp(
+                        &left.field_value(&sort.field),
+                        &right.field_value(&sort.field),
+                    )
+                };
                 let ordering = if matches!(sort.order, SortOrder::Desc) {
                     ordering.reverse()
                 } else {
@@ -407,6 +414,38 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq)]
+    struct CustomIdItem {
+        sku: u64,
+        deleted_at: String,
+    }
+
+    impl AdminResource for CustomIdItem {
+        const RESOURCE_NAME: &'static str = "custom_id_items";
+        const RESOURCE_LABEL: &'static str = "Custom ID items";
+        const RESOURCE_ICON: &'static str = "▤";
+
+        fn record_id(&self) -> RecordId {
+            RecordId::Number(self.sku)
+        }
+
+        fn id_field() -> &'static str {
+            "sku"
+        }
+
+        fn columns() -> Vec<ColumnDef> {
+            Vec::new()
+        }
+
+        fn field_value(&self, key: &str) -> String {
+            match key {
+                "sku" => self.sku.to_string(),
+                "deleted_at" => self.deleted_at.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
     fn rows() -> Vec<Item> {
         vec![
             Item {
@@ -542,6 +581,48 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(ids, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn id_sorting_uses_custom_field_and_exact_large_ids() {
+        let base = 9_007_199_254_740_992u64;
+        let rows = vec![
+            CustomIdItem {
+                sku: base + 1,
+                deleted_at: String::new(),
+            },
+            CustomIdItem {
+                sku: base,
+                deleted_at: String::new(),
+            },
+            CustomIdItem {
+                sku: 1_000_000_000_000_000_000,
+                deleted_at: String::new(),
+            },
+            CustomIdItem {
+                sku: 999_999_999_999_999_999,
+                deleted_at: String::new(),
+            },
+        ];
+        let query = RestListQuery {
+            sort_field: Some("sku".into()),
+            sort_order: Some(SortOrder::Asc),
+            ..Default::default()
+        };
+        let ids: Vec<u64> = apply_list_query(&rows, &query)
+            .data
+            .into_iter()
+            .map(|row| row.sku)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                base,
+                base + 1,
+                999_999_999_999_999_999,
+                1_000_000_000_000_000_000,
+            ]
+        );
     }
 
     #[test]

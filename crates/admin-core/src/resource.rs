@@ -74,6 +74,12 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
 
     fn record_id(&self) -> RecordId;
 
+    /// Field backing [`Self::record_id`]. Resources with a custom identity
+    /// field override this so list sorting uses the same identity contract.
+    fn id_field() -> &'static str {
+        "id"
+    }
+
     fn columns() -> Vec<ColumnDef>;
 
     /// Column the calendar view buckets on, if the resource has a date.
