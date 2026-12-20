@@ -230,6 +230,42 @@ install_beforeunload_guard(unsaved_guard);
 provide_context(unsaved_guard);
 ```
 
+## AI-assisted text input
+
+`PredictiveTextInput` resolves its provider from an explicit `provider` prop
+first, then from `AiProviderContext` in Leptos context. A `SharedAiProvider`
+registered directly with `provide_context` is not found (the input shows
+"No AI provider configured"); call `provide_ai_provider(provider)` or provide
+`AiProviderContext::new(provider)` explicitly. When one mounted input instance
+is reused across records or fields, bind its improvement recovery and in-flight
+requests to the current identity:
+
+```rust
+use admin_ui::{PredictiveTextInput, PredictiveTextInputPropsInternal};
+use leptos::prelude::*;
+
+let value = RwSignal::new(String::new());
+let record_id = RwSignal::new("42".to_string());
+let props = PredictiveTextInputPropsInternal::new(
+    value,
+    Callback::new(move |next: String| {
+        // Persist into your FormContext / on_input handler.
+        let _ = next;
+    }),
+)
+.with_identity(Signal::derive(move || {
+    format!("customers:{}:bio", record_id.get())
+}));
+
+view! { <PredictiveTextInput props=props /> }
+```
+
+Changing the identity signal cancels pending completions, discards in-flight
+improvement results and restores drafts only for the current identity.
+Remounting the component per record (for example with a keyed view or
+conditionally replacing it) is an equivalent alternative when no identity
+signal is available.
+
 ## Validation checklist
 
 * **Pure functions only.** Validators must not read signals; they receive `&T`.
