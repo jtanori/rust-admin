@@ -225,6 +225,15 @@ fn shortcut_matches(
     primary_ok && meta_ok && ctrl_ok && alt_ok && shift_ok
 }
 
+/// Browser monotonic clock in milliseconds.
+///
+/// `std::time::Instant::now()` panics on `wasm32-unknown-unknown`, so frame
+/// deltas are measured with `performance.now()` instead.
+#[cfg(target_arch = "wasm32")]
+fn browser_now_ms() -> Option<f64> {
+    web_sys::window()?.performance().map(|p| p.now())
+}
+
 #[cfg(target_arch = "wasm32")]
 fn read_memory_mb() -> Option<f64> {
     let window = web_sys::window()?;
@@ -279,7 +288,7 @@ pub fn TelemetryHud(
     #[cfg(target_arch = "wasm32")]
     let frame_times = RwSignal::new(Vec::<f64>::new());
     #[cfg(target_arch = "wasm32")]
-    let last_frame = RwSignal::new(None::<std::time::Instant>);
+    let last_frame = RwSignal::new(None::<f64>);
     #[cfg(target_arch = "wasm32")]
     let frame_generation = RwSignal::new(0u64);
 
@@ -289,20 +298,18 @@ pub fn TelemetryHud(
         #[allow(clippy::too_many_arguments)]
         fn tick(
             frame_times: RwSignal<Vec<f64>>,
-            last_frame: RwSignal<Option<std::time::Instant>>,
+            last_frame: RwSignal<Option<f64>>,
             fps: RwSignal<Option<f64>>,
             frame_time_ms: RwSignal<Option<f64>>,
             is_open: RwSignal<bool>,
             frame_generation: RwSignal<u64>,
             generation: u64,
         ) {
-            use std::time::Instant;
-
-            let now = Instant::now();
-            let delta_ms = last_frame
-                .try_get_untracked()
-                .flatten()
-                .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+            let delta_ms = browser_now_ms().and_then(|now| {
+                let prev = last_frame.try_get_untracked().flatten();
+                let _ = last_frame.try_set(Some(now));
+                prev.map(|prev| now - prev)
+            });
             if let Some(timing) = frame_times
                 .try_update(|samples| push_frame_delta(samples, delta_ms))
                 .flatten()
@@ -310,7 +317,6 @@ pub fn TelemetryHud(
                 let _ = fps.try_set(Some(timing.fps));
                 let _ = frame_time_ms.try_set(Some(timing.frame_time_ms));
             }
-            let _ = last_frame.try_set(Some(now));
 
             let still_open = is_open.try_get_untracked() == Some(true);
             let same_generation = frame_generation.try_get_untracked() == Some(generation);
@@ -446,11 +452,13 @@ pub fn TelemetryHud(
 
     view! {
         <div
-            class=format!(
-                "fixed bottom-4 right-4 z-50 rounded-lg border border-line bg-panel/95 text-ink backdrop-blur-sm shadow-xl {} {}",
-                if is_open.get() { "w-72" } else { "w-auto" },
-                class
-            )
+            class=move || {
+                let open_width = if is_open.get() { "w-72" } else { "w-auto" };
+                format!(
+                    "fixed bottom-4 right-4 z-50 rounded-lg border border-line bg-panel/95 text-ink backdrop-blur-sm shadow-xl {open_width} {}",
+                    class
+                )
+            }
             style="transition: width 0.2s ease, opacity 0.2s ease;"
             role="region"
             aria-label="Telemetry HUD"

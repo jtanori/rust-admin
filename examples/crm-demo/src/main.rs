@@ -439,6 +439,7 @@ pub fn App() -> impl IntoView {
             let _ = telemetry_cache_client.misses.get();
             let _ = telemetry_cache_client.rollbacks.get();
             let _ = telemetry_cache_client.invalidation_revision.get();
+            let _ = telemetry_cache_client.entries_revision.get();
             Some(telemetry_cache_client.cache_stats())
         })),
         sse_connected: Some(Signal::derive(move || live_feed.connected.get())),

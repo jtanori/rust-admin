@@ -79,6 +79,10 @@ pub struct QueryClient {
     /// in place without remounting their enclosing page.
     pub invalidation_revision: ReadSignal<u64>,
     set_invalidation_revision: WriteSignal<u64>,
+    /// Incremented whenever entries are inserted, restored, evicted, or
+    /// cleared, so telemetry snapshots can react to entry-count changes.
+    pub entries_revision: ReadSignal<u64>,
+    set_entries_revision: WriteSignal<u64>,
     /// Per-resource mutation counter, bumped by every optimistic write and
     /// invalidation. Derived caches that are not keyed through
     /// [`Self::invalidation_revision`] (reference sub-tables, summaries) read
@@ -104,6 +108,7 @@ impl QueryClient {
         let (misses, set_misses) = signal(0u64);
         let (rollbacks, set_rollbacks) = signal(0u64);
         let (invalidation_revision, set_invalidation_revision) = signal(0u64);
+        let (entries_revision, set_entries_revision) = signal(0u64);
 
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
@@ -115,8 +120,16 @@ impl QueryClient {
             set_rollbacks,
             invalidation_revision,
             set_invalidation_revision,
+            entries_revision,
+            set_entries_revision,
             resource_revisions: RwSignal::new(HashMap::new()),
         }
+    }
+
+    fn bump_entries_revision(&self) {
+        let _ = self
+            .set_entries_revision
+            .try_update(|rev| *rev = rev.wrapping_add(1));
     }
 
     /// Reactive read of `resource`'s mutation counter. Calling it inside an
@@ -193,6 +206,7 @@ impl QueryClient {
                     source_epoch,
                 },
             );
+            self.bump_entries_revision();
         }
     }
 
@@ -227,6 +241,8 @@ impl QueryClient {
         for (key, stored) in snapshot.entries {
             entries.insert(key, stored);
         }
+        drop(entries);
+        self.bump_entries_revision();
     }
 
     /// Restores a single cached row from `expected` back to `before` across
@@ -430,17 +446,41 @@ impl QueryClient {
 
     pub fn invalidate_resource(&self, resource: &str) {
         self.bump_resource(resource);
-        lock(&self.entries).retain(|key, _| key.resource != resource);
+        let removed = {
+            let mut entries = lock(&self.entries);
+            let before = entries.len();
+            entries.retain(|key, _| key.resource != resource);
+            entries.len() != before
+        };
+        if removed {
+            self.bump_entries_revision();
+        }
     }
 
     pub fn clear(&self) {
-        lock(&self.entries).clear();
+        let cleared = {
+            let mut entries = lock(&self.entries);
+            let had_entries = !entries.is_empty();
+            entries.clear();
+            had_entries
+        };
+        if cleared {
+            self.bump_entries_revision();
+        }
     }
 
     /// Clears all cached pages and bumps [`Self::invalidation_revision`] so
     /// mounted list hooks refetch in place without losing UI state.
     pub fn invalidate_all(&self) {
-        lock(&self.entries).clear();
+        let cleared = {
+            let mut entries = lock(&self.entries);
+            let had_entries = !entries.is_empty();
+            entries.clear();
+            had_entries
+        };
+        if cleared {
+            self.bump_entries_revision();
+        }
         let revision = self.set_invalidation_revision;
         let _ = revision.try_update(|rev| *rev = rev.wrapping_add(1));
         self.resource_revisions.update(|revisions| {
@@ -854,11 +894,22 @@ mod tests {
         assert_eq!(stats.rollbacks, 0);
         assert_eq!(stats.invalidation_revision, 0);
 
+        // Entry mutations bump the entries revision so telemetry subscribers
+        // observe inserts, evictions, and clears.
+        assert_eq!(client.entries_revision.get_untracked(), 1);
+        client.invalidate_resource("items");
+        assert_eq!(client.entries_revision.get_untracked(), 2);
+        client.set_cached_list(key.clone(), &Vec::<Item>::new(), 0);
+        client.clear();
+        assert_eq!(client.entries_revision.get_untracked(), 4);
+
         // Invalidating everything drops entries and bumps the revision.
+        client.set_cached_list(key.clone(), &Vec::<Item>::new(), 0);
         client.invalidate_all();
         let stats = client.cache_stats();
         assert_eq!(stats.entry_count, 0);
         assert_eq!(stats.invalidation_revision, 1);
+        assert_eq!(client.entries_revision.get_untracked(), 6);
         // A snapshot is a point-in-time copy, not a live view.
         assert_eq!(stats.hits, 1);
     }
