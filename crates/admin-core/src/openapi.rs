@@ -1,13 +1,7 @@
-//! OpenAPI document generation from resource metadata.
-//!
-//! What this can know: resource names, operations, the `id` path parameter, and
-//! the column list. What it cannot know: field **types**, because
-//! `AdminResource::columns` carries labels, sortability and editability but no
-//! Rust types. Rather than guess `string` for everything and call it a schema,
-//! the generated document declares an open object and publishes the columns as
-//! an `x-rust-admin-columns` extension. The audit repeats this limitation.
+//! OpenAPI document generation from resource metadata. Unknown wire fields
+//! remain unspecified in the open object schema.
 
-use crate::resource::{AdminResource, ColumnDef};
+use crate::resource::{AdminResource, ColumnDef, FieldSchema, FieldType};
 use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,10 +21,93 @@ pub fn resource_documentation<T: AdminResource>() -> ResourceDocumentation {
 
 /// Builds the OpenAPI 3.1 document for a set of resources.
 pub fn openapi_document(title: &str, version: &str, resources: &[ResourceDocumentation]) -> Value {
+    build_document(
+        title,
+        version,
+        resources.iter().map(|resource| (resource, &[][..])),
+    )
+}
+
+/// Typed counterpart to [`ResourceDocumentation`], without changing its public shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedResourceDocumentation {
+    pub resource: ResourceDocumentation,
+    pub fields: Vec<FieldSchema>,
+}
+
+pub fn typed_resource_documentation<T: AdminResource>() -> TypedResourceDocumentation {
+    TypedResourceDocumentation {
+        resource: resource_documentation::<T>(),
+        fields: T::field_schemas(),
+    }
+}
+
+pub fn typed_openapi_document(
+    title: &str,
+    version: &str,
+    resources: &[TypedResourceDocumentation],
+) -> Value {
+    build_document(
+        title,
+        version,
+        resources.iter().map(|r| (&r.resource, r.fields.as_slice())),
+    )
+}
+
+fn wire_schema(kind: &FieldType) -> Value {
+    match kind {
+        FieldType::String => json!({"type": "string"}),
+        FieldType::Integer => json!({"type": "integer"}),
+        FieldType::Number => json!({"type": "number"}),
+        FieldType::Boolean => json!({"type": "boolean"}),
+        FieldType::RecordId => {
+            json!({"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]})
+        }
+        FieldType::Array(item) => json!({"type": "array", "items": wire_schema(item)}),
+        FieldType::Nullable(inner) => json!({"anyOf": [wire_schema(inner), {"type": "null"}]}),
+    }
+}
+
+fn field_schema(field: &FieldSchema) -> Value {
+    let (kind, nullable) = match &field.kind {
+        FieldType::Nullable(inner) => (inner.as_ref(), true),
+        kind => (kind, false),
+    };
+    let mut schema = wire_schema(kind);
+    if *kind == FieldType::String {
+        if let Some(format) = field.format {
+            schema["format"] = json!(format);
+        }
+        if !field.options.is_empty() {
+            schema["enum"] = json!(field.options);
+        }
+    } else if matches!(kind, FieldType::Array(item) if **item == FieldType::String)
+        && !field.options.is_empty()
+    {
+        schema["items"]["enum"] = json!(field.options);
+    }
+    if nullable {
+        schema = json!({"anyOf": [schema, {"type": "null"}]});
+    }
+    schema["title"] = json!(field.label);
+    if field.readonly {
+        schema["readOnly"] = json!(true);
+    }
+    if let Some(reference) = field.reference {
+        schema["x-rust-admin-reference"] = json!(reference);
+    }
+    schema
+}
+
+fn build_document<'a>(
+    title: &str,
+    version: &str,
+    resources: impl IntoIterator<Item = (&'a ResourceDocumentation, &'a [FieldSchema])>,
+) -> Value {
     let mut paths: Map<String, Value> = Map::new();
     let mut schemas: Map<String, Value> = Map::new();
 
-    for resource in resources {
+    for (resource, fields) in resources {
         let collection = format!("/api/{}", resource.name);
         let item = format!("/api/{}/{{id}}", resource.name);
         let schema_ref = format!("#/components/schemas/{}", pascal_case(resource.name));
@@ -118,24 +195,35 @@ pub fn openapi_document(title: &str, version: &str, resources: &[ResourceDocumen
             }),
         );
 
-        schemas.insert(
-            pascal_case(resource.name),
-            json!({
-                "type": "object",
-                "description": format!(
-                    "{} records. Field types are not exposed by AdminResource; see x-rust-admin-columns.",
-                    resource.label
-                ),
-                "additionalProperties": true,
-                "x-rust-admin-columns": resource.columns.iter().map(|column| json!({
-                    "key": column.key,
-                    "label": column.label,
-                    "sortable": column.sortable,
-                    "searchable": column.searchable,
-                    "readonly": column.readonly,
-                })).collect::<Vec<_>>(),
-            }),
-        );
+        let mut schema = json!({
+            "type": "object",
+            "description": format!("{} records; column hints are in x-rust-admin-columns.", resource.label),
+            "additionalProperties": true,
+            "x-rust-admin-columns": resource.columns.iter().map(|column| json!({
+                "key": column.key,
+                "label": column.label,
+                "sortable": column.sortable,
+                "searchable": column.searchable,
+                "readonly": column.readonly,
+            })).collect::<Vec<_>>(),
+        });
+        if !fields.is_empty() {
+            schema["properties"] = Value::Object(
+                fields
+                    .iter()
+                    .map(|field| (field.key.to_owned(), field_schema(field)))
+                    .collect(),
+            );
+            let required: Vec<_> = fields
+                .iter()
+                .filter(|field| field.required)
+                .map(|field| field.key)
+                .collect();
+            if !required.is_empty() {
+                schema["required"] = json!(required);
+            }
+        }
+        schemas.insert(pascal_case(resource.name), schema);
     }
 
     json!({
@@ -143,7 +231,7 @@ pub fn openapi_document(title: &str, version: &str, resources: &[ResourceDocumen
         "info": {
             "title": title,
             "version": version,
-            "description": "Generated from #[derive(AdminResource)]. Field types are not available, so object schemas are open and columns are published under x-rust-admin-columns.",
+            "description": "Generated from AdminResource metadata. Object schemas remain open; only known field shapes are documented.",
         },
         "paths": paths,
         "components": { "schemas": schemas },
@@ -230,6 +318,43 @@ mod tests {
         assert_eq!(columns[0]["readonly"], true);
         // No fabricated per-property types.
         assert!(schema.get("properties").is_none());
+    }
+
+    #[test]
+    fn typed_document_preserves_declared_constraints_and_wire_shapes() {
+        let mut resource = typed_resource_documentation::<Widget>();
+        let mut choice = FieldSchema {
+            key: "choice",
+            label: "Choice",
+            kind: FieldType::Nullable(Box::new(FieldType::String)),
+            required: true,
+            readonly: false,
+            format: Some("email"),
+            reference: None,
+            options: vec!["a@example.org"],
+        };
+        resource.fields.push(choice.clone());
+        choice.key = "owner";
+        choice.kind = FieldType::RecordId;
+        choice.required = false;
+        choice.readonly = true;
+        choice.reference = Some("users");
+        resource.fields.push(choice);
+        let document = typed_openapi_document("Test", "1", &[resource]);
+        let schema = &document["components"]["schemas"]["Widgets"];
+        assert_eq!(schema["additionalProperties"], true);
+        assert_eq!(schema["required"], json!(["choice"]));
+        let properties = &schema["properties"];
+        assert_eq!(properties["choice"]["anyOf"][0]["format"], "email");
+        assert_eq!(
+            properties["choice"]["anyOf"][0]["enum"],
+            json!(["a@example.org"])
+        );
+        assert_eq!(properties["choice"]["anyOf"][1]["type"], "null");
+        assert_eq!(properties["owner"]["anyOf"][1]["type"], "integer");
+        assert_eq!(properties["owner"]["x-rust-admin-reference"], "users");
+        assert_eq!(properties["owner"]["readOnly"], true);
+        assert!(properties["owner"].get("format").is_none());
     }
 
     #[test]

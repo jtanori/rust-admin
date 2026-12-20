@@ -254,6 +254,36 @@ fn single_generic_arg<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
     }
 }
 
+// Only describe syntax whose wire shape is known. Bound recursion through
+// nested containers by the syntax tree, and leave custom types unspecified.
+fn wire_field_type(ty: &Type) -> Option<TokenStream2> {
+    if let Some(inner) = single_generic_arg(ty, "Option") {
+        let inner = wire_field_type(inner)?;
+        return Some(quote!(::admin_core::FieldType::Nullable(::std::boxed::Box::new(#inner))));
+    }
+    if let Some(inner) = single_generic_arg(ty, "Vec") {
+        let inner = wire_field_type(inner)?;
+        return Some(quote!(::admin_core::FieldType::Array(::std::boxed::Box::new(#inner))));
+    }
+    let scalar = if let Type::Reference(reference) = ty {
+        if type_ident(&reference.elem).as_deref() != Some("str") {
+            return None;
+        }
+        "str".to_owned()
+    } else {
+        type_ident(ty)?
+    };
+    Some(match scalar.as_str() {
+        "String" | "str" => quote!(::admin_core::FieldType::String),
+        "bool" => quote!(::admin_core::FieldType::Boolean),
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "isize" => quote!(::admin_core::FieldType::Integer),
+        "f32" | "f64" => quote!(::admin_core::FieldType::Number),
+        "RecordId" => quote!(::admin_core::FieldType::RecordId),
+        _ => return None,
+    })
+}
+
 fn reference_type(ty: &Type) -> Option<ReferenceType> {
     if let Some(inner) = single_generic_arg(ty, "Option") {
         return match type_ident(inner).as_deref() {
@@ -372,6 +402,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut id_ident: Option<syn::Ident> = None;
     let mut parent_tokens: Option<TokenStream2> = None;
     let mut has_soft_delete = false;
+    let mut field_schemas = Vec::new();
+    let default_wire_fields = !ast.attrs.iter().any(|attr| attr.path().is_ident("serde"));
     let mut column_defs: Vec<TokenStream2> = Vec::new();
     let mut field_value_arms: Vec<TokenStream2> = Vec::new();
     let mut set_field_arms: Vec<TokenStream2> = Vec::new();
@@ -534,6 +566,41 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     searchable: #searchable,
                     is_badge: #is_badge,
                     readonly: #readonly,
+                }
+            });
+        }
+
+        // A serde override can change the wire key, shape or visibility.
+        // Conservatively omit annotated fields instead of describing the Rust name.
+        if let Some(wire_type) = wire_field_type(&field.ty).filter(|_| {
+            default_wire_fields
+                && !spec.hidden
+                && !field.attrs.iter().any(|attr| attr.path().is_ident("serde"))
+        }) {
+            let readonly = spec.readonly || spec.id;
+            let required = spec.required;
+            let key = name.strip_prefix("r#").unwrap_or(&name);
+            let format = match spec.input_type.as_deref() {
+                Some("email") => quote!(Some("email")),
+                Some("url") => quote!(Some("uri")),
+                Some("date") => quote!(Some("date")),
+                _ => quote!(None),
+            };
+            let reference = match &spec.reference {
+                Some(target) => quote!(Some(#target)),
+                None => quote!(None),
+            };
+            let options = spec.select_options.iter().flatten().map(|(value, _)| value);
+            field_schemas.push(quote! {
+                ::admin_core::FieldSchema {
+                    key: #key,
+                    label: #label,
+                    kind: #wire_type,
+                    required: #required,
+                    readonly: #readonly,
+                    format: #format,
+                    reference: #reference,
+                    options: ::std::vec![#(#options),*],
                 }
             });
         }
@@ -1517,6 +1584,10 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     ::std::vec![#(#column_defs),*]
                 }
 
+                fn field_schemas() -> ::std::vec::Vec<::admin_core::FieldSchema> {
+                    ::std::vec![#(#field_schemas),*]
+                }
+
                 fn field_value(&self, key: &str) -> ::std::string::String {
                     match key {
                         #(#field_value_arms)*
@@ -1849,5 +1920,59 @@ mod tests {
             }
         };
         assert!(expand(&scalar_placeholder).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod wire_schema_tests {
+    use super::*;
+
+    #[test]
+    fn expansion_documents_known_visible_wire_fields() {
+        let input = syn::parse_quote! {
+            struct Example {
+                #[admin(id)]
+                custom_id: u64,
+                #[admin(required, select = "a:A,b:B")]
+                choice: Option<String>,
+                #[admin(reference = "widgets")]
+                widget: RecordId,
+                #[admin(hidden)]
+                secret: String,
+                #[serde(with = "custom")]
+                custom_wire: String,
+                unknown: Custom,
+            }
+        };
+        let expansion = expand(&input).unwrap().to_string();
+        let fields = expansion
+            .split("fn field_schemas")
+            .nth(1)
+            .unwrap()
+            .split("fn field_value")
+            .next()
+            .unwrap();
+        for known in [
+            "custom_id",
+            "choice",
+            "widget",
+            "Nullable",
+            "RecordId",
+            "widgets",
+        ] {
+            assert!(fields.contains(known), "missing {known}: {fields}");
+        }
+        for omitted in ["secret", "custom_wire", "unknown"] {
+            assert!(!fields.contains(omitted), "unexpected {omitted}: {fields}");
+        }
+    }
+
+    #[test]
+    fn wire_type_recurses_through_nullable_array_items() {
+        let ty = syn::parse_quote!(Vec<Option<Vec<bool>>>);
+        let tokens = wire_field_type(&ty).unwrap().to_string();
+        assert_eq!(tokens.matches("Array").count(), 2);
+        assert!(tokens.contains("Nullable"));
+        assert!(tokens.contains("Boolean"));
     }
 }
