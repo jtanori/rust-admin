@@ -76,8 +76,9 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
 
     /// Field backing [`Self::record_id`]. Resources with a custom identity
     /// field override this so list sorting uses the same identity contract.
-    /// ID sorts use `RecordId` ordering: `u64` values compare exactly and
-    /// string values compare lexically, without floating-point coercion.
+    /// ID sorts use canonical numeric-aware ordering for finite decimal
+    /// strings, exact `u64` ordering for numeric IDs, and deterministic
+    /// `RecordId` tie-breaks without floating-point coercion.
     fn id_field() -> &'static str {
         "id"
     }

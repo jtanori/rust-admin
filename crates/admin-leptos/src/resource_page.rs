@@ -104,12 +104,14 @@ enum PendingPurge {
         generation: ListGeneration,
         query_generation: u64,
         query: RecycleBinQuery,
+        snapshot_token: u64,
         id: RecordId,
     },
     Many {
         generation: ListGeneration,
         query_generation: u64,
         query: RecycleBinQuery,
+        snapshot_token: u64,
         ids: Vec<RecordId>,
         scope: RecycleBinPurgeScope,
     },
@@ -138,6 +140,14 @@ impl PendingPurge {
             } => *query_generation,
         }
     }
+
+    fn snapshot_token(&self) -> u64 {
+        match self {
+            Self::Single { snapshot_token, .. } | Self::Many { snapshot_token, .. } => {
+                *snapshot_token
+            }
+        }
+    }
 }
 
 fn purge_request_is_current(
@@ -145,10 +155,30 @@ fn purge_request_is_current(
     current_generation: ListGeneration,
     current_query_generation: u64,
     current_query: &RecycleBinQuery,
+    current_snapshot_token: u64,
 ) -> bool {
     request.generation() == current_generation
         && request.query_generation() == current_query_generation
         && request.query() == current_query
+        && request.snapshot_token() == current_snapshot_token
+}
+
+fn purge_failure_invalidates_snapshot(
+    request: &PendingPurge,
+    current_generation: ListGeneration,
+    current_trash_generation: ListGeneration,
+    current_query_generation: u64,
+    current_query: &RecycleBinQuery,
+    current_snapshot_token: u64,
+) -> bool {
+    current_trash_generation == request.generation()
+        && purge_request_is_current(
+            request,
+            current_generation,
+            current_query_generation,
+            current_query,
+            current_snapshot_token,
+        )
 }
 
 fn purge_ids_are_current(
@@ -638,6 +668,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
     let trash_loading = RwSignal::new(false);
     let trash_error = RwSignal::new(Option::<String>::None);
     let trash_generation = RwSignal::new(Option::<ListGeneration>::None);
+    let trash_snapshot_token = RwSignal::new(0u64);
     let trash_busy_ids = RwSignal::new(HashSet::<RecordId>::new());
     let trash_fetch_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
     let trash_search_seq = StoredValue::new(Arc::new(AtomicU64::new(0)));
@@ -1216,6 +1247,9 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         });
                         return;
                     }
+                    // Each published page gets a new identity so an older
+                    // mutation cannot invalidate or dismiss a newer snapshot.
+                    let _ = trash_snapshot_token.try_set(token);
                     let _ = trash_rows.try_set(page.data);
                     let _ = trash_total.try_set(page.total);
                     let _ = trash_generation.try_set(Some(target_gen));
@@ -2730,6 +2764,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         let query = trash_query.get_untracked();
         let query_generation = trash_query_generation.get_untracked();
+        let snapshot_token = trash_snapshot_token.get_untracked();
         let id_is_loaded =
             trash_rows.with_untracked(|rows| rows.iter().any(|row| row.record_id() == id));
         if !id_is_loaded {
@@ -2740,6 +2775,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             generation: current,
             query_generation,
             query,
+            snapshot_token,
             id,
         }));
     });
@@ -2760,11 +2796,13 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         }
         let query = trash_query.get_untracked();
         let query_generation = trash_query_generation.get_untracked();
+        let snapshot_token = trash_snapshot_token.get_untracked();
         let scope = recycle_bin_purge_scope(&query, ids.len(), trash_total.get_untracked());
         pending_purge.set(Some(PendingPurge::Many {
             generation: current,
             query_generation,
             query,
+            snapshot_token,
             ids,
             scope,
         }));
@@ -2782,8 +2820,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
         let current = current_source_generation();
         let current_query_generation = trash_query_generation.get_untracked();
         let current_query = trash_query.get_untracked();
-        if !purge_request_is_current(&request, current, current_query_generation, &current_query)
-            || trash_generation.get_untracked() != Some(current)
+        let current_snapshot_token = trash_snapshot_token.get_untracked();
+        if !purge_request_is_current(
+            &request,
+            current,
+            current_query_generation,
+            &current_query,
+            current_snapshot_token,
+        ) || trash_generation.get_untracked() != Some(current)
             || trash_loading.get_untracked()
         {
             toaster.warning(
@@ -2792,6 +2836,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             );
             return;
         }
+        let failure_request = request.clone();
         let (expected_gen, ids, is_single) = match request {
             PendingPurge::Single { generation, id, .. } => (generation, vec![id], true),
             PendingPurge::Many {
@@ -2847,9 +2892,14 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
             let _ = in_flight_edits.try_update_value(|edits| {
                 edits.release_all(&reserved_ids, epoch);
             });
-            let same_source = invalidation_revision.try_get_untracked()
-                == Some(expected_gen.revision)
-                && provider.source_epoch() == expected_gen.source_epoch;
+            let current_generation =
+                invalidation_revision
+                    .try_get_untracked()
+                    .map(|revision| ListGeneration {
+                        source_epoch: provider.source_epoch(),
+                        revision,
+                    });
+            let same_source = current_generation == Some(expected_gen);
             let action = if is_single {
                 AuditAction::Purge
             } else {
@@ -2939,13 +2989,44 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         let missing: HashSet<RecordId> = ids.into_iter().collect();
                         undo_controller.drop_entries_touching(&missing);
                     }
-                    invalidate_trash_after_mutation();
+                    // A newer page or search may have opened another
+                    // confirmation while this request was in flight. Only the
+                    // snapshot that authorized the purge may be invalidated or
+                    // refreshed by this failure.
+                    let authorizing_snapshot_is_current = if let (
+                        Some(current_generation),
+                        Some(current_trash_generation),
+                        Some(current_query),
+                        Some(current_query_generation),
+                        Some(current_snapshot_token),
+                    ) = (
+                        current_generation,
+                        trash_generation.try_get_untracked().flatten(),
+                        trash_query.try_get_untracked(),
+                        trash_query_generation.try_get_untracked(),
+                        trash_snapshot_token.try_get_untracked(),
+                    ) {
+                        purge_failure_invalidates_snapshot(
+                            &failure_request,
+                            current_generation,
+                            current_trash_generation,
+                            current_query_generation,
+                            &current_query,
+                            current_snapshot_token,
+                        )
+                    } else {
+                        false
+                    };
+                    if authorizing_snapshot_is_current {
+                        invalidate_trash_after_mutation();
+                    }
                     if !same_source
                         && invalidation_revision.try_get_untracked() == Some(expected_gen.revision)
                         && provider.source_epoch() != expected_gen.source_epoch
                     {
                         query_client.invalidate_all();
-                    } else if matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
+                    } else if authorizing_snapshot_is_current
+                        && matches!(error, DataError::NotFound(_) | DataError::Conflict(_))
                         && trash_open.try_get_untracked() == Some(true)
                         && can_delete.try_get_untracked().unwrap_or(false)
                     {
@@ -5249,10 +5330,10 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
 mod tests {
     use super::{
         can_start_calendar_drag, classify_loaded_draft, is_dirty_or_diverged, next_needs_autosave,
-        next_status_on_change, purge_ids_are_current, purge_request_is_current,
-        recycle_bin_list_params, recycle_bin_list_params_with_id_field, resolve_restore_generation,
-        AutoSaveInputs, InFlightEdits, ListGeneration, LoadedDraftAction, PendingDrawerAction,
-        PendingPurge, PendingUndoQueue, ViewMode,
+        next_status_on_change, purge_failure_invalidates_snapshot, purge_ids_are_current,
+        purge_request_is_current, recycle_bin_list_params, recycle_bin_list_params_with_id_field,
+        resolve_restore_generation, AutoSaveInputs, InFlightEdits, ListGeneration,
+        LoadedDraftAction, PendingDrawerAction, PendingPurge, PendingUndoQueue, ViewMode,
     };
     use admin_forms::{AutoSaveMode, AutoSaveStatus};
     use admin_ui::{RecycleBinPurgeScope, RecycleBinQuery};
@@ -5536,7 +5617,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_purge_guards_reject_source_query_and_id_changes() {
+    fn pending_purge_guards_reject_source_query_snapshot_and_id_changes() {
         let generation = ListGeneration {
             source_epoch: 2,
             revision: 7,
@@ -5547,10 +5628,12 @@ mod tests {
             admin_core::RecordId::Number(2),
         ];
         let query_generation = 11;
+        let snapshot_token = 23;
         let request = PendingPurge::Many {
             generation,
             query_generation,
             query: query.clone(),
+            snapshot_token,
             ids: ids.clone(),
             scope: RecycleBinPurgeScope::CurrentPage,
         };
@@ -5559,6 +5642,7 @@ mod tests {
             generation,
             query_generation,
             &query,
+            snapshot_token,
         ));
         assert!(!purge_request_is_current(
             &request,
@@ -5568,24 +5652,72 @@ mod tests {
             },
             query_generation,
             &query,
+            snapshot_token,
         ));
         assert!(!purge_request_is_current(
             &request,
             generation,
             query_generation,
             &query.clone().with_page(3),
+            snapshot_token,
         ));
         assert!(!purge_request_is_current(
             &request,
             generation,
             query_generation,
             &query.clone().with_search("alpha"),
+            snapshot_token,
         ));
         assert!(!purge_request_is_current(
             &request,
             generation,
             query_generation + 1,
             &query,
+            snapshot_token,
+        ));
+        assert!(!purge_request_is_current(
+            &request,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token + 1,
+        ));
+
+        // A late failure must not invalidate or refresh a newer snapshot.
+        assert!(purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query,
+            snapshot_token + 1,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            generation,
+            query_generation,
+            &query.clone().with_page(3),
+            snapshot_token,
+        ));
+        assert!(!purge_failure_invalidates_snapshot(
+            &request,
+            generation,
+            ListGeneration {
+                source_epoch: 2,
+                revision: 8,
+            },
+            query_generation,
+            &query,
+            snapshot_token,
         ));
 
         assert!(purge_ids_are_current(false, &ids, &ids));
