@@ -6,10 +6,13 @@ use crate::{
     FieldFormat, FieldKind, ResourceDescriptor,
 };
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 const MAX_REF_DEPTH: usize = 64;
 const MAX_SCHEMA_VISITS: usize = 10_000;
+const MAX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpenApiImportError {
@@ -62,6 +65,12 @@ pub enum OpenApiImportError {
     ReferenceDepthExceeded { resource: String, pointer: String },
     #[error("resource {resource:?} exceeded the schema traversal limit at {pointer}")]
     TraversalLimitExceeded { resource: String, pointer: String },
+    #[error("resource {resource:?} has conflicting successful response schemas at {pointer}: {candidates:?}")]
+    ConflictingResponseSchemas {
+        resource: String,
+        pointer: String,
+        candidates: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,27 +99,32 @@ impl OpenApiVersion {
 /// omitted.
 pub fn import_openapi(document: &Value) -> Result<Vec<ResourceDescriptor>, OpenApiImportError> {
     let version = OpenApiVersion::parse(document)?;
-    let paths = document
-        .get("paths")
-        .and_then(Value::as_object)
-        .ok_or_else(|| OpenApiImportError::MissingObject {
-            pointer: "/paths".into(),
-        })?;
-    let mut names = BTreeSet::new();
-    for path in paths.keys() {
-        if let Some(name) = api_resource_name(path) {
-            names.insert(name.to_owned());
+    let paths = match document.get("paths") {
+        None => None,
+        Some(Value::Object(paths)) => Some(paths),
+        Some(_) => {
+            return Err(OpenApiImportError::MissingObject {
+                pointer: "/paths".into(),
+            });
         }
-    }
-    if names.len() > MAX_SCHEMA_VISITS {
-        return Err(OpenApiImportError::TraversalLimitExceeded {
-            resource: "<document>".into(),
-            pointer: "/paths".into(),
-        });
+    };
+    let budget = Rc::new(RefCell::new(ImportBudget::default()));
+    let mut names = BTreeSet::new();
+    if let Some(paths) = paths {
+        for (path, item) in paths {
+            budget
+                .borrow_mut()
+                .charge_work(1, "<document>", &format!("/paths/{path}"))?;
+            if path_item_has_get_candidate(item) {
+                if let Some(name) = api_resource_name(path) {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
     }
     names
         .into_iter()
-        .map(|name| import_resource(document, version, &name))
+        .map(|name| import_resource(document, version, &name, Rc::clone(&budget)))
         .collect()
 }
 
@@ -122,7 +136,19 @@ pub fn import_openapi_resource(
     resource_name: &str,
 ) -> Result<ResourceDescriptor, OpenApiImportError> {
     let version = OpenApiVersion::parse(document)?;
-    import_resource(document, version, resource_name)
+    import_resource(
+        document,
+        version,
+        resource_name,
+        Rc::new(RefCell::new(ImportBudget::default())),
+    )
+}
+
+fn path_item_has_get_candidate(item: &Value) -> bool {
+    match item.as_object() {
+        Some(path_item) => path_item.contains_key("get"),
+        None => true,
+    }
 }
 
 fn api_resource_name(path: &str) -> Option<&str> {
@@ -147,21 +173,33 @@ struct ResourceSource {
     component: Option<String>,
 }
 
-fn find_source(document: &Value, resource: &str) -> Result<ResourceSource, OpenApiImportError> {
-    let paths = document
-        .get("paths")
-        .and_then(Value::as_object)
-        .ok_or_else(|| OpenApiImportError::MissingObject {
-            pointer: "/paths".into(),
-        })?;
+fn get_route_path(paths: Option<&Map<String, Value>>, path: String) -> Option<String> {
+    let item = paths?.get(&path)?;
+    match item.as_object() {
+        Some(path_item) if path_item.contains_key("get") => Some(path),
+        None => Some(path),
+        _ => None,
+    }
+}
+
+fn find_source(
+    document: &Value,
+    resource: &str,
+    budget: &Rc<RefCell<ImportBudget>>,
+) -> Result<ResourceSource, OpenApiImportError> {
+    let paths = match document.get("paths") {
+        None => None,
+        Some(Value::Object(paths)) => Some(paths),
+        Some(_) => {
+            return Err(OpenApiImportError::MissingObject {
+                pointer: "/paths".into(),
+            });
+        }
+    };
     let collection_path = format!("/api/{resource}");
     let item_path = format!("/api/{resource}/{{id}}");
-    let collection_path = paths
-        .contains_key(&collection_path)
-        .then(|| format!("/api/{resource}"));
-    let item_path = paths
-        .contains_key(&item_path)
-        .then(|| format!("/api/{resource}/{{id}}"));
+    let collection_path = get_route_path(paths, collection_path);
+    let item_path = get_route_path(paths, item_path);
     if collection_path.is_some() || item_path.is_some() {
         return Ok(ResourceSource {
             item_path,
@@ -183,6 +221,9 @@ fn find_source(document: &Value, resource: &str) -> Result<ResourceSource, OpenA
             component: Some(resource.to_owned()),
         });
     }
+    budget
+        .borrow_mut()
+        .charge_work(schemas.len(), resource, "/components/schemas")?;
     let conventional = pascal_case(resource);
     let mut candidates: Vec<_> = schemas
         .keys()
@@ -224,9 +265,10 @@ fn import_resource(
     document: &Value,
     version: OpenApiVersion,
     resource: &str,
+    budget: Rc<RefCell<ImportBudget>>,
 ) -> Result<ResourceDescriptor, OpenApiImportError> {
-    let source = find_source(document, resource)?;
-    let mut resolver = Resolver::new(document, version);
+    let source = find_source(document, resource, &budget)?;
+    let mut resolver = Resolver::new(document, version, budget);
     let (schema, schema_pointer, mismatch) = if let Some(component) = source.component {
         let pointer = format!("/components/schemas/{}", escape_pointer(&component));
         let value =
@@ -302,12 +344,27 @@ fn response_schema(
     role: &str,
     resolver: &mut Resolver<'_>,
 ) -> Result<Option<LocatedSchema>, OpenApiImportError> {
-    let path_item = document.pointer(&format!("/paths/{}", escape_pointer(path)));
-    let Some(path_item) = path_item.and_then(Value::as_object) else {
+    let path_pointer = format!("/paths/{}", escape_pointer(path));
+    let path_item = document.pointer(&path_pointer);
+    let Some(path_item_value) = path_item else {
         return Ok(None);
     };
-    let Some(operation) = path_item.get("get").and_then(Value::as_object) else {
+    let Some(path_item) = path_item_value.as_object() else {
+        return Err(OpenApiImportError::MalformedDocument {
+            resource: resource.to_owned(),
+            pointer: path_pointer,
+            message: "path item must be an object".into(),
+        });
+    };
+    let Some(operation_value) = path_item.get("get") else {
         return Ok(None);
+    };
+    let Some(operation) = operation_value.as_object() else {
+        return Err(OpenApiImportError::MalformedDocument {
+            resource: resource.to_owned(),
+            pointer: format!("{path_pointer}/get"),
+            message: "GET operation must be an object".into(),
+        });
     };
     let base = format!("/paths/{}/get", escape_pointer(path));
     resolve_parameter_refs(
@@ -325,53 +382,80 @@ fn response_schema(
     let Some(responses) = operation.get("responses").and_then(Value::as_object) else {
         return Ok(None);
     };
-    let response_entry = responses
-        .get("200")
-        .map(|response| ("200", response))
-        .or_else(|| {
-            responses
-                .iter()
-                .filter(|(code, _)| code.starts_with('2'))
-                .min_by_key(|(code, _)| (*code).clone())
-                .map(|(code, response)| (code.as_str(), response))
-        });
-    let Some((response_code, response)) = response_entry else {
-        return Ok(None);
-    };
-    let Some(response) = response.as_object() else {
-        return Err(OpenApiImportError::MalformedDocument {
-            resource: resource.to_owned(),
-            pointer: format!("{base}/responses/{response_code}"),
-            message: "success response must be an object".into(),
-        });
-    };
-    let Some(content) = response.get("content").and_then(Value::as_object) else {
-        return Ok(None);
-    };
-    let Some((media_type, media)) = content.iter().find(|(kind, _)| is_json_media_type(kind))
-    else {
-        return Ok(None);
-    };
-    let pointer = format!(
-        "{base}/responses/{response_code}/content/{}/schema",
-        escape_pointer(media_type)
-    );
-    let schema = media
-        .get("schema")
-        .ok_or_else(|| OpenApiImportError::MissingSchema {
-            resource: resource.to_owned(),
-            pointer: pointer.clone(),
-        })?;
-    let value = resolver.dereference(schema, resource, &pointer)?;
-    let value = if role == "collection" {
-        collection_item_schema(&value, resource, &pointer, resolver)?
-    } else {
-        LocatedSchema {
-            value,
-            pointer: pointer.clone(),
+
+    let mut success_responses: Vec<_> = responses
+        .iter()
+        .filter(|(code, _)| code.starts_with('2'))
+        .collect();
+    success_responses.sort_by_key(|(code, _)| ((*code).as_str() != "200", (*code).clone()));
+    let mut alternatives = Vec::<(String, LocatedSchema)>::new();
+    for (response_code, response) in success_responses {
+        let response_pointer = format!("{base}/responses/{response_code}");
+        resolver.visit(resource, &response_pointer)?;
+        let Some(response) = response.as_object() else {
+            return Err(OpenApiImportError::MalformedDocument {
+                resource: resource.to_owned(),
+                pointer: response_pointer,
+                message: "success response must be an object".into(),
+            });
+        };
+        let Some(content) = response.get("content").and_then(Value::as_object) else {
+            continue;
+        };
+        for (media_type, media) in content {
+            resolver.visit(
+                resource,
+                &format!("{response_pointer}/content/{}", escape_pointer(media_type)),
+            )?;
+            if !is_json_media_type(media_type) {
+                continue;
+            }
+            let pointer = format!(
+                "{response_pointer}/content/{}/schema",
+                escape_pointer(media_type)
+            );
+            let schema = media
+                .get("schema")
+                .ok_or_else(|| OpenApiImportError::MissingSchema {
+                    resource: resource.to_owned(),
+                    pointer: pointer.clone(),
+                })?;
+            let schema = resolver.dereference(schema, resource, &pointer)?;
+            let located = if role == "collection" {
+                collection_item_schema(&schema, resource, &pointer, resolver)?
+            } else {
+                LocatedSchema {
+                    value: schema,
+                    pointer: pointer.clone(),
+                }
+            };
+            let normalized = resolver.dereference(&located.value, resource, &located.pointer)?;
+            alternatives.push((
+                format!("{response_code} {media_type}"),
+                LocatedSchema {
+                    value: normalized,
+                    pointer: located.pointer,
+                },
+            ));
         }
+    }
+    let Some((_, selected)) = alternatives.first().cloned() else {
+        return Ok(None);
     };
-    Ok(Some(value))
+    if alternatives
+        .iter()
+        .any(|(_, schema)| schema.value != selected.value)
+    {
+        return Err(OpenApiImportError::ConflictingResponseSchemas {
+            resource: resource.to_owned(),
+            pointer: base,
+            candidates: alternatives
+                .into_iter()
+                .map(|(candidate, _)| candidate)
+                .collect(),
+        });
+    }
+    Ok(Some(selected))
 }
 
 fn resolve_parameter_refs(
@@ -439,38 +523,63 @@ fn collection_item_schema(
                 pointer: format!("{pointer}/items"),
             })?;
         return Ok(LocatedSchema {
-            value: items.clone(),
+            value: resolver.clone_value(items, resource, &format!("{pointer}/items"))?,
             pointer: format!("{pointer}/items"),
         });
     }
-    if let Some(data) = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .and_then(|properties| properties.get("data"))
-    {
-        let data_pointer = format!("{pointer}/properties/data");
-        let data = resolver.dereference(data, resource, &data_pointer)?;
-        if data.get("type").and_then(Value::as_str) == Some("array") {
-            let items = data
-                .get("items")
-                .ok_or_else(|| OpenApiImportError::MissingSchema {
-                    resource: resource.to_owned(),
+
+    // Only unwrap the page envelope produced by admin-core. An arbitrary
+    // resource object may legitimately have a property named `data`.
+    let object = schema.as_object();
+    let properties = object
+        .and_then(|object| object.get("properties"))
+        .and_then(Value::as_object);
+    let required = object
+        .and_then(|object| object.get("required"))
+        .and_then(Value::as_array);
+    let is_page_envelope = required.is_some_and(|required| {
+        ["data", "total"].iter().all(|key| {
+            required
+                .iter()
+                .any(|required| required.as_str() == Some(key))
+        })
+    }) && properties
+        .and_then(|properties| properties.get("total"))
+        .and_then(|total| total.get("type"))
+        .and_then(Value::as_str)
+        == Some("integer");
+
+    if is_page_envelope {
+        if let Some(data) = properties.and_then(|properties| properties.get("data")) {
+            let data_pointer = format!("{pointer}/properties/data");
+            let data = resolver.dereference(data, resource, &data_pointer)?;
+            if data.get("type").and_then(Value::as_str) == Some("array") {
+                let items = data
+                    .get("items")
+                    .ok_or_else(|| OpenApiImportError::MissingSchema {
+                        resource: resource.to_owned(),
+                        pointer: format!("{data_pointer}/items"),
+                    })?;
+                return Ok(LocatedSchema {
+                    value: resolver.clone_value(
+                        items,
+                        resource,
+                        &format!("{data_pointer}/items"),
+                    )?,
                     pointer: format!("{data_pointer}/items"),
-                })?;
-            return Ok(LocatedSchema {
-                value: items.clone(),
-                pointer: format!("{data_pointer}/items"),
+                });
+            }
+            return Err(OpenApiImportError::MalformedDocument {
+                resource: resource.to_owned(),
+                pointer: data_pointer,
+                message: "page envelope `data` must be an array".into(),
             });
         }
-        return Err(OpenApiImportError::MalformedDocument {
-            resource: resource.to_owned(),
-            pointer: data_pointer,
-            message: "collection response `data` must be an array".into(),
-        });
     }
+
     // Some APIs describe a collection route using the item object directly.
     Ok(LocatedSchema {
-        value: schema.clone(),
+        value: resolver.clone_value(schema, resource, pointer)?,
         pointer: pointer.to_owned(),
     })
 }
@@ -501,16 +610,33 @@ fn schema_to_resource(
             });
         }
     }
-    let properties = match object.get("properties") {
-        Some(Value::Object(properties)) => Some(properties),
-        Some(_) => {
-            return Err(OpenApiImportError::MalformedDocument {
-                resource: resource.to_owned(),
-                pointer: format!("{pointer}/properties"),
-                message: "properties must be an object".into(),
-            });
+    let mut has_unsupported_composition = false;
+    for composition in ["allOf", "oneOf", "anyOf"] {
+        if let Some(value) = object.get(composition) {
+            if !value.is_array() {
+                return Err(OpenApiImportError::MalformedDocument {
+                    resource: resource.to_owned(),
+                    pointer: format!("{pointer}/{composition}"),
+                    message: "composition must be an array".into(),
+                });
+            }
+            has_unsupported_composition = true;
         }
-        None => None,
+    }
+    let properties = if has_unsupported_composition {
+        None
+    } else {
+        match object.get("properties") {
+            Some(Value::Object(properties)) => Some(properties),
+            Some(_) => {
+                return Err(OpenApiImportError::MalformedDocument {
+                    resource: resource.to_owned(),
+                    pointer: format!("{pointer}/properties"),
+                    message: "properties must be an object".into(),
+                });
+            }
+            None => None,
+        }
     };
     let required: BTreeSet<String> = match object.get("required") {
         None => BTreeSet::new(),
@@ -550,6 +676,12 @@ fn schema_to_resource(
             code: DiagnosticCode::ExtensionConflict,
         })
         .collect();
+    if has_unsupported_composition {
+        diagnostics.push(Diagnostic {
+            field: "$schema".into(),
+            code: DiagnosticCode::UnsupportedShape,
+        });
+    }
     let mut fields = BTreeMap::<String, FieldDescriptor>::new();
 
     if let Some(properties) = properties {
@@ -730,8 +862,12 @@ fn parse_field(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<FieldDescriptor, OpenApiImportError> {
     let schema = resolver.dereference(schema, resource, pointer)?;
-    let read_only = schema_bool(&schema, "readOnly", resource, pointer)?;
-    let write_only = schema_bool(&schema, "writeOnly", resource, pointer)?;
+    let mut read_only = schema_bool(&schema, "readOnly", resource, pointer)?;
+    let mut write_only = schema_bool(&schema, "writeOnly", resource, pointer)?;
+    if let Some(branch_access) = nullable_branch_access(&schema, resource, pointer, resolver)? {
+        read_only = restrictive_access_flag(read_only, branch_access.read_only);
+        write_only = restrictive_access_flag(write_only, branch_access.write_only);
+    }
     let shape = parse_shape(&schema, resource, pointer, resolver, 0)?;
     if shape.unsupported {
         diagnostics.push(Diagnostic {
@@ -789,6 +925,60 @@ fn schema_bool(
     }
 }
 
+#[derive(Default)]
+struct SchemaAccess {
+    read_only: Option<bool>,
+    write_only: Option<bool>,
+}
+
+fn nullable_branch_access(
+    schema: &Value,
+    resource: &str,
+    pointer: &str,
+    resolver: &mut Resolver<'_>,
+) -> Result<Option<SchemaAccess>, OpenApiImportError> {
+    let Some(object) = schema.as_object() else {
+        return Ok(None);
+    };
+    for composition in ["anyOf", "oneOf"] {
+        let Some(branches) = object.get(composition) else {
+            continue;
+        };
+        let Some(branches) = branches.as_array() else {
+            continue;
+        };
+        let mut found_null = false;
+        let mut non_null = Vec::new();
+        for (index, branch) in branches.iter().enumerate() {
+            let branch_pointer = format!("{pointer}/{composition}/{index}");
+            let branch = resolver.dereference(branch, resource, &branch_pointer)?;
+            if is_null_schema(&branch) {
+                found_null = true;
+            } else {
+                non_null.push((branch, branch_pointer));
+            }
+        }
+        if found_null && non_null.len() == 1 {
+            let (branch, branch_pointer) = &non_null[0];
+            return Ok(Some(SchemaAccess {
+                read_only: schema_bool(branch, "readOnly", resource, branch_pointer)?,
+                write_only: schema_bool(branch, "writeOnly", resource, branch_pointer)?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn restrictive_access_flag(outer: Option<bool>, branch: Option<bool>) -> Option<bool> {
+    if outer == Some(true) || branch == Some(true) {
+        Some(true)
+    } else if outer.is_some() || branch.is_some() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 struct ShapeInfo {
     kind: FieldKind,
     format: Option<FieldFormat>,
@@ -812,13 +1002,19 @@ fn parse_shape(
         });
     }
     let schema = resolver.dereference(schema, resource, pointer)?;
-    let object = schema
-        .as_object()
-        .ok_or_else(|| OpenApiImportError::MalformedDocument {
-            resource: resource.to_owned(),
-            pointer: pointer.to_owned(),
-            message: "field schema must be an object".into(),
-        })?;
+    let object = match &schema {
+        Value::Object(object) => object,
+        Value::Bool(_) if resolver.version == OpenApiVersion::V31 => {
+            return Ok(unsupported_shape(None));
+        }
+        _ => {
+            return Err(OpenApiImportError::MalformedDocument {
+                resource: resource.to_owned(),
+                pointer: pointer.to_owned(),
+                message: "field schema must be an object".into(),
+            });
+        }
+    };
     let mut nullable = match resolver.version {
         OpenApiVersion::V30 => match object.get("nullable") {
             None => None,
@@ -876,6 +1072,15 @@ fn parse_shape(
                     depth + 1,
                 )?;
                 shape.nullable = Some(true);
+                if shape.kind == FieldKind::String {
+                    if let Some(format) = object
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .and_then(format_hint)
+                    {
+                        shape.format = Some(format);
+                    }
+                }
                 return Ok(shape);
             }
             return Ok(unsupported_shape(nullable));
@@ -925,17 +1130,39 @@ fn parse_shape(
         None => None,
     };
 
+    if base_type == Some("null") {
+        return Ok(ShapeInfo {
+            kind: FieldKind::Unknown,
+            format: None,
+            options: Vec::new(),
+            nullable: Some(true),
+            unsupported: false,
+        });
+    }
+
     let options = match object.get("enum") {
         None => Vec::new(),
         Some(Value::Array(values)) => {
-            let parsed: Option<Vec<_>> = values
-                .iter()
-                .map(Value::as_str)
-                .map(|value| value.map(str::to_owned))
-                .collect();
-            match parsed {
-                Some(options) => options,
-                None => return Ok(unsupported_shape(nullable)),
+            let mut options = Vec::new();
+            let mut valid = true;
+            for value in values {
+                if let Some(value) = value.as_str() {
+                    options.push(value.to_owned());
+                } else if value.is_null()
+                    && resolver.version == OpenApiVersion::V31
+                    && nullable == Some(true)
+                {
+                    // JSON Schema enum values intersect the type declaration;
+                    // null is permitted only when the schema itself is nullable.
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                options
+            } else {
+                return Ok(unsupported_shape(nullable));
             }
         }
         Some(_) => {
@@ -1064,32 +1291,130 @@ fn escape_pointer(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
 
-struct Resolver<'a> {
-    document: &'a Value,
-    version: OpenApiVersion,
-    stack: Vec<String>,
-    visits: usize,
+#[derive(Default)]
+struct ImportBudget {
+    work: usize,
+    materialized_bytes: usize,
 }
 
-impl<'a> Resolver<'a> {
-    fn new(document: &'a Value, version: OpenApiVersion) -> Self {
-        Self {
-            document,
-            version,
-            stack: Vec::new(),
-            visits: 0,
-        }
-    }
-
-    fn visit(&mut self, resource: &str, pointer: &str) -> Result<(), OpenApiImportError> {
-        self.visits += 1;
-        if self.visits > MAX_SCHEMA_VISITS {
+impl ImportBudget {
+    fn charge_work(
+        &mut self,
+        amount: usize,
+        resource: &str,
+        pointer: &str,
+    ) -> Result<(), OpenApiImportError> {
+        self.work = self.work.saturating_add(amount);
+        if self.work > MAX_SCHEMA_VISITS {
             return Err(OpenApiImportError::TraversalLimitExceeded {
                 resource: resource.to_owned(),
                 pointer: pointer.to_owned(),
             });
         }
         Ok(())
+    }
+
+    fn charge_materialization(
+        &mut self,
+        value: &Value,
+        resource: &str,
+        pointer: &str,
+    ) -> Result<(), OpenApiImportError> {
+        enum Frame<'a> {
+            Value(&'a Value),
+            Array(std::slice::Iter<'a, Value>),
+            Object(serde_json::map::Iter<'a>),
+        }
+
+        let mut stack = vec![Frame::Value(value)];
+        let mut bytes = 0usize;
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Value(Value::Null) | Frame::Value(Value::Bool(_)) => {
+                    self.charge_work(1, resource, pointer)?;
+                    bytes = bytes.saturating_add(8);
+                }
+                Frame::Value(Value::Number(_)) => {
+                    self.charge_work(1, resource, pointer)?;
+                    bytes = bytes.saturating_add(32);
+                }
+                Frame::Value(Value::String(value)) => {
+                    self.charge_work(1, resource, pointer)?;
+                    bytes = bytes.saturating_add(value.len().saturating_add(2));
+                }
+                Frame::Value(Value::Array(values)) => {
+                    self.charge_work(1, resource, pointer)?;
+                    bytes = bytes.saturating_add(2);
+                    stack.push(Frame::Array(values.iter()));
+                }
+                Frame::Value(Value::Object(values)) => {
+                    self.charge_work(1, resource, pointer)?;
+                    bytes = bytes.saturating_add(2);
+                    stack.push(Frame::Object(values.iter()));
+                }
+                Frame::Array(mut values) => {
+                    if let Some(value) = values.next() {
+                        self.charge_work(1, resource, pointer)?;
+                        stack.push(Frame::Array(values));
+                        stack.push(Frame::Value(value));
+                    }
+                }
+                Frame::Object(mut values) => {
+                    if let Some((key, value)) = values.next() {
+                        self.charge_work(1, resource, pointer)?;
+                        bytes = bytes.saturating_add(key.len().saturating_add(3));
+                        stack.push(Frame::Object(values));
+                        stack.push(Frame::Value(value));
+                    }
+                }
+            }
+            if self.materialized_bytes.saturating_add(bytes) > MAX_MATERIALIZED_BYTES {
+                return Err(OpenApiImportError::TraversalLimitExceeded {
+                    resource: resource.to_owned(),
+                    pointer: pointer.to_owned(),
+                });
+            }
+        }
+        self.materialized_bytes = self.materialized_bytes.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+struct Resolver<'a> {
+    document: &'a Value,
+    version: OpenApiVersion,
+    stack: Vec<String>,
+    budget: Rc<RefCell<ImportBudget>>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(
+        document: &'a Value,
+        version: OpenApiVersion,
+        budget: Rc<RefCell<ImportBudget>>,
+    ) -> Self {
+        Self {
+            document,
+            version,
+            stack: Vec::new(),
+            budget,
+        }
+    }
+
+    fn visit(&mut self, resource: &str, pointer: &str) -> Result<(), OpenApiImportError> {
+        self.budget.borrow_mut().charge_work(1, resource, pointer)
+    }
+
+    fn clone_value(
+        &mut self,
+        value: &Value,
+        resource: &str,
+        pointer: &str,
+    ) -> Result<Value, OpenApiImportError> {
+        self.budget
+            .borrow_mut()
+            .charge_materialization(value, resource, pointer)?;
+        Ok(value.clone())
     }
 
     fn dereference(
@@ -1099,6 +1424,9 @@ impl<'a> Resolver<'a> {
         pointer: &str,
     ) -> Result<Value, OpenApiImportError> {
         let Some(reference) = schema.get("$ref") else {
+            self.budget
+                .borrow_mut()
+                .charge_materialization(schema, resource, pointer)?;
             return Ok(schema.clone());
         };
         let Some(reference) = reference.as_str() else {
@@ -1156,10 +1484,17 @@ impl<'a> Resolver<'a> {
         let resolved = self.dereference(target, resource, reference);
         self.stack.pop();
         let mut resolved = resolved?;
-        if let (Some(target), Some(siblings)) = (resolved.as_object_mut(), schema.as_object()) {
-            for (key, value) in siblings {
-                if key != "$ref" {
-                    target.insert(key.clone(), value.clone());
+        if self.version == OpenApiVersion::V31 {
+            if let (Some(target), Some(siblings)) = (resolved.as_object_mut(), schema.as_object()) {
+                for (key, value) in siblings {
+                    if key != "$ref" {
+                        self.budget.borrow_mut().charge_materialization(
+                            value,
+                            resource,
+                            &format!("{pointer}/{key}"),
+                        )?;
+                        target.insert(key.clone(), value.clone());
+                    }
                 }
             }
         }
@@ -1323,6 +1658,223 @@ mod tests {
             imported[0].field("nullable").unwrap().declarations.nullable,
             Some(true)
         );
+    }
+
+    #[test]
+    fn bulk_discovery_ignores_post_only_routes() {
+        let doc = document(
+            "3.1.0",
+            json!({
+                "/api/login":{"post":{"responses":{"200":{"description":"ok"}}}},
+                "/api/items":get_route(json!({"type":"object","properties":{"id":{"type":"integer"}}}))
+            }),
+            json!({}),
+        );
+        let imported = import_openapi(&doc).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].name, "items");
+    }
+
+    #[test]
+    fn component_selection_works_when_openapi_31_omits_paths() {
+        let doc = json!({
+            "openapi":"3.1.0",
+            "info":{"title":"fixture","version":"1"},
+            "components":{"schemas":{"Account":{"type":"object","properties":{"active":{"type":"boolean"}}}}}
+        });
+        let selected = import_openapi_resource(&doc, "Account").unwrap();
+        assert_eq!(selected.field("active").unwrap().kind, FieldKind::Boolean);
+        assert!(import_openapi(&doc).unwrap().is_empty());
+
+        let malformed = json!({"openapi":"3.1.0","paths":false,"components":{"schemas":{"Account":{"type":"object"}}}});
+        assert!(matches!(
+            import_openapi_resource(&malformed, "Account"),
+            Err(OpenApiImportError::MissingObject { .. })
+        ));
+    }
+
+    #[test]
+    fn direct_collection_object_with_data_property_is_not_mistaken_for_an_envelope() {
+        let doc = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({
+                "type":"object","properties":{"data":{"type":"string"},"id":{"type":"integer"}}
+            }))}),
+            json!({}),
+        );
+        let imported = import_openapi(&doc).unwrap();
+        assert_eq!(imported[0].field("data").unwrap().kind, FieldKind::String);
+        assert_eq!(imported[0].field("id").unwrap().kind, FieldKind::Integer);
+    }
+
+    #[test]
+    fn conflicting_success_response_schemas_return_contextual_error() {
+        let mut route = get_route(json!({
+            "type":"object","properties":{"first":{"type":"string"}}
+        }));
+        route["get"]["responses"]["206"] = json!({
+            "content":{"application/json":{"schema":{
+                "type":"object","properties":{"second":{"type":"integer"}}
+            }}}
+        });
+        let doc = document("3.1.0", json!({"/api/items":route}), json!({}));
+        assert!(matches!(
+            import_openapi(&doc),
+            Err(OpenApiImportError::ConflictingResponseSchemas { .. })
+        ));
+
+        let schema = json!({"type":"object","properties":{"first":{"type":"string"}}});
+        let mut equivalent_route = get_route(schema.clone());
+        equivalent_route["get"]["responses"]["206"] = json!({
+            "content":{"application/json":{"schema":schema}}
+        });
+        let equivalent = document("3.1.0", json!({"/api/items":equivalent_route}), json!({}));
+        assert_eq!(
+            import_openapi(&equivalent).unwrap()[0]
+                .field("first")
+                .unwrap()
+                .kind,
+            FieldKind::String
+        );
+    }
+
+    #[test]
+    fn conflicting_json_media_schemas_are_reported() {
+        let mut route = get_route(json!({
+            "type":"object","properties":{"first":{"type":"string"}}
+        }));
+        route["get"]["responses"]["200"]["content"]["application/problem+json"] = json!({
+            "schema":{"type":"object","properties":{"second":{"type":"integer"}}}
+        });
+        let doc = document("3.1.0", json!({"/api/items":route}), json!({}));
+        assert!(matches!(
+            import_openapi(&doc),
+            Err(OpenApiImportError::ConflictingResponseSchemas { .. })
+        ));
+    }
+
+    #[test]
+    fn unsupported_resource_compositions_keep_only_unknown_column_hints() {
+        let doc = document(
+            "3.1.0",
+            json!({"/health":{"get":{"responses":{}}}}),
+            json!({"Account":{
+                "allOf":[{"type":"object","properties":{"id":{"type":"integer"}}}],
+                "x-rust-admin-columns":[{"key":"id","label":"ID","sortable":true}]
+            }}),
+        );
+        let resource = import_openapi_resource(&doc, "Account").unwrap();
+        let id = resource.field("id").unwrap();
+        assert_eq!(id.kind, FieldKind::Unknown);
+        assert_eq!(id.column.as_ref().unwrap().sortable, Some(true));
+        assert!(resource.diagnostics.contains(&Diagnostic {
+            field: "$schema".into(),
+            code: DiagnosticCode::UnsupportedShape,
+        }));
+    }
+
+    #[test]
+    fn boolean_schemas_are_unknown_in_31_and_invalid_in_30() {
+        let v31 = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{"payload":true}}))}),
+            json!({}),
+        );
+        let field = import_openapi(&v31).unwrap().remove(0).fields.remove(0);
+        assert_eq!(field.kind, FieldKind::Json);
+        assert!(field.evidence == Evidence::Declared);
+
+        let v30 = document(
+            "3.0.3",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{"payload":true}}))}),
+            json!({}),
+        );
+        assert!(matches!(
+            import_openapi(&v30),
+            Err(OpenApiImportError::MalformedDocument { .. })
+        ));
+    }
+
+    #[test]
+    fn null_unions_preserve_outer_formats_and_branch_access_flags() {
+        let doc = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{
+                "email":{"anyOf":[{"type":"string"},{"type":"null"}],"format":"email"},
+                "secret":{"anyOf":[{"type":"string","writeOnly":true},{"type":"null"}]},
+                "internal":{"oneOf":[{"$ref":"#/components/schemas/PrivateText"},{"type":"null"}]}
+            }}))}),
+            json!({"PrivateText":{"type":"string","readOnly":true}}),
+        );
+        let item = import_openapi(&doc).unwrap().remove(0);
+        assert_eq!(
+            item.field("email").unwrap().format,
+            Some(FieldFormat::Email)
+        );
+        assert_eq!(
+            item.field("secret").unwrap().declarations.write_only,
+            Some(true)
+        );
+        assert_eq!(
+            item.field("internal").unwrap().declarations.read_only,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn nullable_string_enum_filters_its_null_value_and_null_only_type_is_nullable() {
+        let doc = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{
+                "state":{"type":["string","null"],"enum":["active","paused",null]},
+                "only_null":{"type":"null"},
+                "invalid_enum":{"type":"string","enum":["active",null]}
+            }}))}),
+            json!({}),
+        );
+        let item = import_openapi(&doc).unwrap().remove(0);
+        let state = item.field("state").unwrap();
+        assert_eq!(state.kind, FieldKind::String);
+        assert_eq!(state.declarations.nullable, Some(true));
+        assert_eq!(state.declarations.options, ["active", "paused"]);
+        let null = item.field("only_null").unwrap();
+        assert_eq!(null.kind, FieldKind::Unknown);
+        assert_eq!(null.declarations.nullable, Some(true));
+        assert_eq!(item.field("invalid_enum").unwrap().kind, FieldKind::Json);
+    }
+
+    #[test]
+    fn openapi_30_reference_siblings_do_not_override_the_target() {
+        let doc = document(
+            "3.0.3",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{
+                "text":{"$ref":"#/components/schemas/Text","type":"integer","readOnly":false}
+            }}))}),
+            json!({"Text":{"type":"string","readOnly":true}}),
+        );
+        let field = import_openapi(&doc).unwrap().remove(0).fields.remove(0);
+        assert_eq!(field.kind, FieldKind::String);
+        assert_eq!(field.declarations.read_only, Some(true));
+    }
+
+    #[test]
+    fn bulk_import_shares_its_work_budget_across_resources() {
+        let make_resource = || {
+            let properties: Map<String, Value> = (0..300)
+                .map(|index| (format!("field_{index}"), json!({"type":"string"})))
+                .collect();
+            get_route(json!({"type":"object","properties":properties}))
+        };
+        let doc = document(
+            "3.1.0",
+            json!({"/api/alpha":make_resource(),"/api/beta":make_resource()}),
+            json!({}),
+        );
+        assert!(import_openapi_resource(&doc, "alpha").is_ok());
+        assert!(matches!(
+            import_openapi(&doc),
+            Err(OpenApiImportError::TraversalLimitExceeded { .. })
+        ));
     }
 
     #[test]
@@ -1537,6 +2089,18 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].name, "accounts");
         assert_eq!(imported[0].field("id").unwrap().kind, FieldKind::Integer);
+    }
+
+    #[test]
+    fn materialization_byte_budget_rejects_expanded_copies() {
+        let mut budget = ImportBudget {
+            work: 0,
+            materialized_bytes: MAX_MATERIALIZED_BYTES - 1,
+        };
+        assert!(matches!(
+            budget.charge_materialization(&json!("x"), "items", "/schema"),
+            Err(OpenApiImportError::TraversalLimitExceeded { .. })
+        ));
     }
 
     #[test]

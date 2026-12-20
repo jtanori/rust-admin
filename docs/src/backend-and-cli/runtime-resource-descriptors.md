@@ -48,13 +48,16 @@ component name, then an unambiguous PascalCase component match. If multiple
 sources or matching components are ambiguous, the importer returns a typed
 error instead of guessing. A resource present in both collection and item
 responses uses the item schema; a structural disagreement adds a
-`SchemaMismatch` diagnostic. Bulk imports fail as a whole when a discovered
-resource is malformed.
+`SchemaMismatch` diagnostic. Equivalent successful responses and JSON media
+schemas are accepted; conflicting alternatives produce a contextual
+`ConflictingResponseSchemas` error. Bulk imports fail as a whole when a
+recognized GET resource is malformed.
 
 The importer accepts OpenAPI 3.0.x and 3.1.x JSON. It does not load YAML,
 Swagger 2.0, URLs, files, or external `$ref`s, and it is not a full OpenAPI
 validator. Local JSON Pointers are decoded with RFC 6901 escaping and guarded
-by cycle, reference-depth, and traversal limits. Missing, malformed, cyclic,
+by cycle and depth checks, a traversal budget shared across a bulk import, and a
+64 MiB cumulative schema-materialization budget. Missing, malformed, cyclic,
 external, and over-limit references produce contextual `OpenApiImportError`s.
 
 Supported field shapes are strings, integers, numbers, booleans, and arrays of
