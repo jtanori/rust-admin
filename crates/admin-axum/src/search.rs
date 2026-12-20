@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Maximum federated search provider calls running at once; beyond it the
+/// endpoint answers `429 RATE_LIMITED` instead of queueing unbounded work.
+pub const MAX_CONCURRENT_SEARCH: usize = 4;
+
 /// State for the search endpoint.
 #[derive(Clone)]
 pub struct SearchState {
@@ -35,6 +39,9 @@ pub struct SearchState {
     pub provider: SharedSearchProvider,
     /// Server-side result authorization policy.
     pub policy: Arc<dyn SearchAccessPolicy>,
+    /// Bounds in-flight provider calls; a permit is held until the provider
+    /// future settles.
+    pub semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 /// Query parameters for the search endpoint.
@@ -151,11 +158,17 @@ pub async fn search(
         ..request
     };
 
+    let permit = state
+        .semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| error_response(SearchError::RateLimited))?;
     let results = state
         .provider
         .search(provider_request, caller.clone())
         .await
         .map_err(error_response)?;
+    drop(permit);
 
     // Defense in depth: even a provider that ignores authorization cannot
     // leak a resource or record the caller may not read.
@@ -183,10 +196,20 @@ pub fn search_router(
     provider: SharedSearchProvider,
     policy: Arc<dyn SearchAccessPolicy>,
 ) -> Router {
+    search_router_with_limit(auth, provider, policy, MAX_CONCURRENT_SEARCH)
+}
+
+fn search_router_with_limit(
+    auth: AuthGuard,
+    provider: SharedSearchProvider,
+    policy: Arc<dyn SearchAccessPolicy>,
+    max_concurrent: usize,
+) -> Router {
     let state = SearchState {
         auth,
         provider,
         policy,
+        semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
     };
     Router::new()
         .route("/api/_admin/search", get(search))
@@ -203,6 +226,7 @@ mod tests {
         http::{header, Request},
     };
     use std::sync::Mutex;
+    use tokio::sync::Notify;
     use tower::ServiceExt;
 
     #[derive(Default)]
@@ -514,6 +538,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    struct BlockingProvider {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl admin_core::SearchProvider for BlockingProvider {
+        async fn search(
+            &self,
+            _request: SearchRequest,
+            _caller: SearchCaller,
+        ) -> Result<Vec<SearchResult>, SearchError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(vec![result("customers", 1, "Customer 1")])
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_provider_calls_are_bounded() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let provider = Arc::new(BlockingProvider {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let app = search_router_with_limit(AuthGuard::development(), provider, access_policy(), 1);
+
+        let first_app = app.clone();
+        let first = tokio::spawn(async move {
+            first_app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/_admin/search?q=acme")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+
+        let rejected = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/search?q=acme")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = body_text(rejected).await;
+        assert!(body.starts_with("RATE_LIMITED: "), "{body}");
+
+        release.notify_one();
+        let first = first.await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
     }
 
     #[tokio::test]
