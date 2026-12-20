@@ -429,7 +429,14 @@ fn response_schema(
                     pointer: pointer.clone(),
                 }
             };
-            let normalized = resolver.dereference(&located.value, resource, &located.pointer)?;
+            let normalized = normalize_schema_for_comparison(
+                &located.value,
+                resource,
+                &located.pointer,
+                resolver,
+                &mut BTreeSet::new(),
+                0,
+            )?;
             alternatives.push((
                 format!("{response_code} {media_type}"),
                 LocatedSchema {
@@ -456,6 +463,105 @@ fn response_schema(
         });
     }
     Ok(Some(selected))
+}
+
+fn normalize_schema_for_comparison(
+    schema: &Value,
+    resource: &str,
+    pointer: &str,
+    resolver: &mut Resolver<'_>,
+    active_refs: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<Value, OpenApiImportError> {
+    if depth > MAX_REF_DEPTH {
+        return Err(OpenApiImportError::ReferenceDepthExceeded {
+            resource: resource.to_owned(),
+            pointer: pointer.to_owned(),
+        });
+    }
+    let reference = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(reference) = &reference {
+        if !active_refs.insert(reference.clone()) {
+            return Err(OpenApiImportError::CyclicReference {
+                resource: resource.to_owned(),
+                pointer: pointer.to_owned(),
+                reference: reference.clone(),
+            });
+        }
+    }
+    let result = normalize_schema_value(schema, resource, pointer, resolver, active_refs, depth);
+    if let Some(reference) = reference {
+        active_refs.remove(&reference);
+    }
+    result
+}
+
+fn normalize_schema_value(
+    schema: &Value,
+    resource: &str,
+    pointer: &str,
+    resolver: &mut Resolver<'_>,
+    active_refs: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<Value, OpenApiImportError> {
+    let mut normalized = resolver.dereference(schema, resource, pointer)?;
+    let Some(object) = normalized.as_object_mut() else {
+        return Ok(normalized);
+    };
+
+    if let Some(Value::Object(properties)) = object.get_mut("properties") {
+        for (key, value) in properties {
+            let child_pointer = format!("{pointer}/properties/{}", escape_pointer(key));
+            *value = normalize_schema_for_comparison(
+                value,
+                resource,
+                &child_pointer,
+                resolver,
+                active_refs,
+                depth + 1,
+            )?;
+        }
+    }
+    if let Some(items) = object.get_mut("items") {
+        *items = normalize_schema_for_comparison(
+            items,
+            resource,
+            &format!("{pointer}/items"),
+            resolver,
+            active_refs,
+            depth + 1,
+        )?;
+    }
+    if let Some(additional) = object.get_mut("additionalProperties") {
+        if additional.is_object() {
+            *additional = normalize_schema_for_comparison(
+                additional,
+                resource,
+                &format!("{pointer}/additionalProperties"),
+                resolver,
+                active_refs,
+                depth + 1,
+            )?;
+        }
+    }
+    for composition in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = object.get_mut(composition) {
+            for (index, branch) in branches.iter_mut().enumerate() {
+                *branch = normalize_schema_for_comparison(
+                    branch,
+                    resource,
+                    &format!("{pointer}/{composition}/{index}"),
+                    resolver,
+                    active_refs,
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 fn resolve_parameter_refs(
@@ -537,43 +643,43 @@ fn collection_item_schema(
     let required = object
         .and_then(|object| object.get("required"))
         .and_then(Value::as_array);
-    let is_page_envelope = required.is_some_and(|required| {
+    let required_page_keys = required.is_some_and(|required| {
         ["data", "total"].iter().all(|key| {
             required
                 .iter()
                 .any(|required| required.as_str() == Some(key))
         })
-    }) && properties
-        .and_then(|properties| properties.get("total"))
-        .and_then(|total| total.get("type"))
-        .and_then(Value::as_str)
-        == Some("integer");
+    });
 
-    if is_page_envelope {
-        if let Some(data) = properties.and_then(|properties| properties.get("data")) {
+    if required_page_keys {
+        if let (Some(data), Some(total)) = (
+            properties.and_then(|properties| properties.get("data")),
+            properties.and_then(|properties| properties.get("total")),
+        ) {
             let data_pointer = format!("{pointer}/properties/data");
             let data = resolver.dereference(data, resource, &data_pointer)?;
+            // A `data` property with any other shape is an ordinary resource
+            // field, even if the object also happens to require `total`.
             if data.get("type").and_then(Value::as_str) == Some("array") {
-                let items = data
-                    .get("items")
-                    .ok_or_else(|| OpenApiImportError::MissingSchema {
-                        resource: resource.to_owned(),
+                let total_pointer = format!("{pointer}/properties/total");
+                let total = resolver.dereference(total, resource, &total_pointer)?;
+                if total.get("type").and_then(Value::as_str) == Some("integer") {
+                    let items =
+                        data.get("items")
+                            .ok_or_else(|| OpenApiImportError::MissingSchema {
+                                resource: resource.to_owned(),
+                                pointer: format!("{data_pointer}/items"),
+                            })?;
+                    return Ok(LocatedSchema {
+                        value: resolver.clone_value(
+                            items,
+                            resource,
+                            &format!("{data_pointer}/items"),
+                        )?,
                         pointer: format!("{data_pointer}/items"),
-                    })?;
-                return Ok(LocatedSchema {
-                    value: resolver.clone_value(
-                        items,
-                        resource,
-                        &format!("{data_pointer}/items"),
-                    )?,
-                    pointer: format!("{data_pointer}/items"),
-                });
+                    });
+                }
             }
-            return Err(OpenApiImportError::MalformedDocument {
-                resource: resource.to_owned(),
-                pointer: data_pointer,
-                message: "page envelope `data` must be an array".into(),
-            });
         }
     }
 
@@ -937,6 +1043,22 @@ fn nullable_branch_access(
     pointer: &str,
     resolver: &mut Resolver<'_>,
 ) -> Result<Option<SchemaAccess>, OpenApiImportError> {
+    nullable_branch_access_inner(schema, resource, pointer, resolver, 0)
+}
+
+fn nullable_branch_access_inner(
+    schema: &Value,
+    resource: &str,
+    pointer: &str,
+    resolver: &mut Resolver<'_>,
+    depth: usize,
+) -> Result<Option<SchemaAccess>, OpenApiImportError> {
+    if depth > MAX_REF_DEPTH {
+        return Err(OpenApiImportError::ReferenceDepthExceeded {
+            resource: resource.to_owned(),
+            pointer: pointer.to_owned(),
+        });
+    }
     let Some(object) = schema.as_object() else {
         return Ok(None);
     };
@@ -951,6 +1073,7 @@ fn nullable_branch_access(
         let mut non_null = Vec::new();
         for (index, branch) in branches.iter().enumerate() {
             let branch_pointer = format!("{pointer}/{composition}/{index}");
+            resolver.visit(resource, &branch_pointer)?;
             let branch = resolver.dereference(branch, resource, &branch_pointer)?;
             if is_null_schema(&branch) {
                 found_null = true;
@@ -960,9 +1083,23 @@ fn nullable_branch_access(
         }
         if found_null && non_null.len() == 1 {
             let (branch, branch_pointer) = &non_null[0];
+            let nested = nullable_branch_access_inner(
+                branch,
+                resource,
+                branch_pointer,
+                resolver,
+                depth + 1,
+            )?
+            .unwrap_or_default();
             return Ok(Some(SchemaAccess {
-                read_only: schema_bool(branch, "readOnly", resource, branch_pointer)?,
-                write_only: schema_bool(branch, "writeOnly", resource, branch_pointer)?,
+                read_only: restrictive_access_flag(
+                    schema_bool(branch, "readOnly", resource, branch_pointer)?,
+                    nested.read_only,
+                ),
+                write_only: restrictive_access_flag(
+                    schema_bool(branch, "writeOnly", resource, branch_pointer)?,
+                    nested.write_only,
+                ),
             }));
         }
     }
@@ -976,6 +1113,46 @@ fn restrictive_access_flag(outer: Option<bool>, branch: Option<bool>) -> Option<
         Some(false)
     } else {
         None
+    }
+}
+
+enum ParsedStringEnum {
+    Absent,
+    Values(Vec<String>),
+    Unsupported,
+}
+
+fn parse_string_enum(
+    value: Option<&Value>,
+    nullable: Option<bool>,
+    version: OpenApiVersion,
+    resource: &str,
+    pointer: &str,
+) -> Result<ParsedStringEnum, OpenApiImportError> {
+    match value {
+        None => Ok(ParsedStringEnum::Absent),
+        Some(Value::Array(values)) => {
+            let mut options = Vec::new();
+            for value in values {
+                if let Some(value) = value.as_str() {
+                    options.push(value.to_owned());
+                } else if value.is_null()
+                    && version == OpenApiVersion::V31
+                    && nullable == Some(true)
+                {
+                    // The null enum member is carried by the declaration, not
+                    // by the UI's string option list.
+                } else {
+                    return Ok(ParsedStringEnum::Unsupported);
+                }
+            }
+            Ok(ParsedStringEnum::Values(options))
+        }
+        Some(_) => Err(OpenApiImportError::MalformedDocument {
+            resource: resource.to_owned(),
+            pointer: format!("{pointer}/enum"),
+            message: "enum must be an array".into(),
+        }),
     }
 }
 
@@ -1080,6 +1257,17 @@ fn parse_shape(
                     {
                         shape.format = Some(format);
                     }
+                    match parse_string_enum(
+                        object.get("enum"),
+                        Some(true),
+                        resolver.version,
+                        resource,
+                        pointer,
+                    )? {
+                        ParsedStringEnum::Absent => {}
+                        ParsedStringEnum::Values(options) => shape.options = options,
+                        ParsedStringEnum::Unsupported => return Ok(unsupported_shape(Some(true))),
+                    }
                 }
                 return Ok(shape);
             }
@@ -1140,40 +1328,18 @@ fn parse_shape(
         });
     }
 
-    let options = match object.get("enum") {
-        None => Vec::new(),
-        Some(Value::Array(values)) => {
-            let mut options = Vec::new();
-            let mut valid = true;
-            for value in values {
-                if let Some(value) = value.as_str() {
-                    options.push(value.to_owned());
-                } else if value.is_null()
-                    && resolver.version == OpenApiVersion::V31
-                    && nullable == Some(true)
-                {
-                    // JSON Schema enum values intersect the type declaration;
-                    // null is permitted only when the schema itself is nullable.
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                options
-            } else {
-                return Ok(unsupported_shape(nullable));
-            }
-        }
-        Some(_) => {
-            return Err(OpenApiImportError::MalformedDocument {
-                resource: resource.to_owned(),
-                pointer: format!("{pointer}/enum"),
-                message: "enum must be an array".into(),
-            });
-        }
+    let options = match parse_string_enum(
+        object.get("enum"),
+        nullable,
+        resolver.version,
+        resource,
+        pointer,
+    )? {
+        ParsedStringEnum::Absent => Vec::new(),
+        ParsedStringEnum::Values(options) => options,
+        ParsedStringEnum::Unsupported => return Ok(unsupported_shape(nullable)),
     };
-    if !options.is_empty() && base_type.is_some_and(|ty| ty != "string") {
+    if object.get("enum").is_some() && base_type.is_some_and(|ty| ty != "string") {
         return Ok(unsupported_shape(nullable));
     }
     let base_type = base_type.or_else(|| (!options.is_empty()).then_some("string"));
@@ -1487,14 +1653,27 @@ impl<'a> Resolver<'a> {
         if self.version == OpenApiVersion::V31 {
             if let (Some(target), Some(siblings)) = (resolved.as_object_mut(), schema.as_object()) {
                 for (key, value) in siblings {
-                    if key != "$ref" {
-                        self.budget.borrow_mut().charge_materialization(
-                            value,
-                            resource,
-                            &format!("{pointer}/{key}"),
-                        )?;
-                        target.insert(key.clone(), value.clone());
+                    if key == "$ref" {
+                        continue;
                     }
+                    if target
+                        .get(key)
+                        .is_some_and(|referenced| referenced != value)
+                    {
+                        return Err(OpenApiImportError::MalformedDocument {
+                            resource: resource.to_owned(),
+                            pointer: format!("{pointer}/{key}"),
+                            message: format!(
+                                "OpenAPI 3.1 reference sibling conflicts with referenced schema keyword {key:?}"
+                            ),
+                        });
+                    }
+                    self.budget.borrow_mut().charge_materialization(
+                        value,
+                        resource,
+                        &format!("{pointer}/{key}"),
+                    )?;
+                    target.insert(key.clone(), value.clone());
                 }
             }
         }
@@ -1698,7 +1877,7 @@ mod tests {
         let doc = document(
             "3.1.0",
             json!({"/api/items":get_route(json!({
-                "type":"object","properties":{"data":{"type":"string"},"id":{"type":"integer"}}
+                "type":"object","required":["data","total"],"properties":{"data":{"type":"string"},"total":{"type":"integer"},"id":{"type":"integer"}}
             }))}),
             json!({}),
         );
@@ -1739,6 +1918,25 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_success_responses_resolve_nested_schema_references() {
+        let mut route = get_route(json!({
+            "type":"object","properties":{"id":{"$ref":"#/components/schemas/Id"}}
+        }));
+        route["get"]["responses"]["206"] = json!({
+            "content":{"application/json":{"schema":{
+                "type":"object","properties":{"id":{"type":"integer"}}
+            }}}
+        });
+        let doc = document(
+            "3.1.0",
+            json!({"/api/items":route}),
+            json!({"Id":{"type":"integer"}}),
+        );
+        let imported = import_openapi(&doc).unwrap();
+        assert_eq!(imported[0].field("id").unwrap().kind, FieldKind::Integer);
+    }
+
+    #[test]
     fn conflicting_json_media_schemas_are_reported() {
         let mut route = get_route(json!({
             "type":"object","properties":{"first":{"type":"string"}}
@@ -1751,6 +1949,24 @@ mod tests {
             import_openapi(&doc),
             Err(OpenApiImportError::ConflictingResponseSchemas { .. })
         ));
+    }
+
+    #[test]
+    fn page_envelope_detection_resolves_referenced_total_schema() {
+        let doc = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({
+                "type":"object","required":["data","total"],"properties":{
+                    "data":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}}}},
+                    "total":{"$ref":"#/components/schemas/Count"}
+                }
+            }))}),
+            json!({"Count":{"type":"integer"}}),
+        );
+        let imported = import_openapi(&doc).unwrap();
+        assert!(imported[0].field("id").is_some());
+        assert!(imported[0].field("data").is_none());
+        assert!(imported[0].field("total").is_none());
     }
 
     #[test]
@@ -1802,7 +2018,9 @@ mod tests {
             json!({"/api/items":get_route(json!({"type":"object","properties":{
                 "email":{"anyOf":[{"type":"string"},{"type":"null"}],"format":"email"},
                 "secret":{"anyOf":[{"type":"string","writeOnly":true},{"type":"null"}]},
-                "internal":{"oneOf":[{"$ref":"#/components/schemas/PrivateText"},{"type":"null"}]}
+                "internal":{"oneOf":[{"$ref":"#/components/schemas/PrivateText"},{"type":"null"}]},
+                "nested_access":{"anyOf":[{"anyOf":[{"type":"string","readOnly":true},{"type":"null"}]},{"type":"null"}]},
+                "union_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused",null]}
             }}))}),
             json!({"PrivateText":{"type":"string","readOnly":true}}),
         );
@@ -1818,6 +2036,14 @@ mod tests {
         assert_eq!(
             item.field("internal").unwrap().declarations.read_only,
             Some(true)
+        );
+        assert_eq!(
+            item.field("nested_access").unwrap().declarations.read_only,
+            Some(true)
+        );
+        assert_eq!(
+            item.field("union_enum").unwrap().declarations.options,
+            ["active", "paused"]
         );
     }
 
@@ -1841,6 +2067,36 @@ mod tests {
         assert_eq!(null.kind, FieldKind::Unknown);
         assert_eq!(null.declarations.nullable, Some(true));
         assert_eq!(item.field("invalid_enum").unwrap().kind, FieldKind::Json);
+    }
+
+    #[test]
+    fn openapi_31_reference_siblings_conflict_instead_of_overriding_targets() {
+        let conflict = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{
+                "text":{"$ref":"#/components/schemas/Text","type":"integer","readOnly":false}
+            }}))}),
+            json!({"Text":{"type":"string","readOnly":true}}),
+        );
+        assert!(matches!(
+            import_openapi(&conflict),
+            Err(OpenApiImportError::MalformedDocument { .. })
+        ));
+
+        let compatible = document(
+            "3.1.0",
+            json!({"/api/items":get_route(json!({"type":"object","properties":{
+                "text":{"$ref":"#/components/schemas/Text","type":"string","format":"email"}
+            }}))}),
+            json!({"Text":{"type":"string"}}),
+        );
+        let field = import_openapi(&compatible)
+            .unwrap()
+            .remove(0)
+            .fields
+            .remove(0);
+        assert_eq!(field.kind, FieldKind::String);
+        assert_eq!(field.format, Some(FieldFormat::Email));
     }
 
     #[test]
