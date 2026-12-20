@@ -58,6 +58,40 @@ which is why the demo's login screen is a persona switcher, not a real auth
 system. Production deployments should resolve the role from a verified session
 and ignore the header (see [Production deployment](../recipes/production-deployment.md)).
 
+## Federated search authorization
+
+Global search (`GET /api/_admin/search`) follows the same server-first rule.
+The palette only filters for display convenience; the endpoint is the security
+boundary:
+
+* Session mode requires a valid signed session (`401` otherwise) and derives
+  `SearchCaller { role, subject }` from the verified session user — never from
+  query parameters or `x-admin-role`.
+* Development-header mode resolves the role through `AuthGuard::role`, matching
+  the rest of the router.
+* Every provider result is filtered through `SearchAccessPolicy` before leaving
+  the server: `can_list_resource` checks resource-level read access and
+  `can_show_record` checks the concrete `(resource, RecordId)`. The default
+  `RoleSearchPolicy` mirrors `Role::can_read` (all roles may read) and lets the
+  host deny specific resources/records per role; implement `SearchAccessPolicy`
+  for dynamic or attribute-based checks.
+
+```rust
+use admin_core::{RecordId, Role, RoleSearchPolicy};
+use std::sync::Arc;
+
+let policy = Arc::new(
+    RoleSearchPolicy::new()
+        .deny_resource(Role::Viewer, "billing")
+        .deny_record(Role::Viewer, "customers", RecordId::Number(42)),
+);
+
+let app = AdminAxumRouter::new()
+    .with_search_provider(provider)
+    .with_search_policy(policy)
+    .into_router();
+```
+
 ## Field-level permissions
 
 ```rust

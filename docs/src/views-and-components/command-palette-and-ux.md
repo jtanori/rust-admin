@@ -71,6 +71,69 @@ view! {
 Commands are plain strings, so the CLI can register new ones by patching a single
 line. Filtering is case-insensitive across label, category and id.
 
+### Federated search
+
+`<CommandPalette />` accepts optional federated search props without changing
+the behavior of existing local-only callers:
+
+```rust
+use admin_core::{SearchCaller, SearchResult};
+use admin_rest::RestSearchProvider;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+let search_provider = Arc::new(
+    RestSearchProvider::new(API_BASE)
+        .with_credentials_signal(include_credentials)
+        .with_role_signal(auth.role),
+) as admin_core::SharedSearchProvider;
+
+let labels = HashMap::from([
+    ("customers".to_string(), "Customers".to_string()),
+    ("orders".to_string(), "Orders".to_string()),
+]);
+
+view! {
+    <CommandPalette
+        is_open=Signal::derive(move || cmd_open.get())
+        set_open=cmd_open.write_only()
+        items=command_items.clone()
+        on_select=handle_command
+        search_provider=search_provider
+        search_caller=Signal::derive(move || SearchCaller {
+            role: auth.role.get(),
+            subject: None,
+        })
+        resource_labels=labels
+        on_open_search_result=Callback::new(move |result: SearchResult| {
+            navigate.run(result.resource.clone());
+        })
+    />
+}
+```
+
+While the palette is open and the trimmed query is non-empty, the component:
+
+* debounces requests (`search_debounce_ms`, default `250` ms);
+* discards stale responses using a monotonic request generation, and cancels
+  in-flight work when the palette closes or the query changes;
+* shows `Loading`, `Ready`, `Empty`, and sanitized `Error` states, with
+  `role="status"` / `role="alert"` announcements;
+* renders local commands first (unchanged filtering) and federated results in
+  deterministic alphabetical resource groups (`group_search_results`);
+* uses `role="listbox"` / `role="option"` / `aria-selected` / `aria-busy` and
+  unified `↑` `↓` wrap-around navigation across local commands and grouped
+  results, with `Enter`/click activation and `Esc` to close;
+* routes a federated activation through `on_open_search_result`, while local
+  activations still call `on_select(item.id)`.
+
+`admin_core::InMemorySearchProvider` is available for tests, examples, and small
+local datasets. `admin_rest::RestSearchProvider` calls
+`GET /api/_admin/search` and mirrors `RestDataProvider`'s cookie credentials and
+development `x-admin-role` header. The caller passed to `search_provider` is
+context only — authorization is enforced server-side (see
+[Federated search](../backend-and-cli/axum-crud-router.md#federated-search)).
+
 ## The smart query DSL
 
 The filter input accepts structured predicates in addition to free text:

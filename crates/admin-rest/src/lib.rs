@@ -1,6 +1,8 @@
 //! WASM HTTP `DataProvider` built on `gloo-net`.
 
 pub mod ai;
+pub mod search;
+pub use search::*;
 
 use admin_core::*;
 use async_trait::async_trait;

@@ -34,6 +34,7 @@
 pub mod ai;
 pub mod auth;
 pub mod connections;
+pub mod search;
 pub mod setup;
 pub mod switch;
 
@@ -1298,6 +1299,12 @@ pub struct AdminAxumRouter {
     rpc_allow_dev: bool,
     /// AI provider for `/api/_admin/ai/*` endpoints (see [`Self::with_ai_provider`]).
     ai_provider: Option<admin_core::SharedAiProvider>,
+    /// Federated search provider for `GET /api/_admin/search` (see
+    /// [`Self::with_search_provider`]).
+    search_provider: Option<admin_core::SharedSearchProvider>,
+    /// Optional server-side search access policy; defaults to
+    /// [`admin_core::RoleSearchPolicy::new`].
+    search_policy: Option<Arc<dyn admin_core::SearchAccessPolicy>>,
 }
 
 impl Default for AdminAxumRouter {
@@ -1321,6 +1328,8 @@ impl AdminAxumRouter {
             rpc_provider: None,
             rpc_allow_dev: false,
             ai_provider: None,
+            search_provider: None,
+            search_policy: None,
         }
     }
 
@@ -1450,6 +1459,32 @@ impl AdminAxumRouter {
         self
     }
 
+    /// Configures a federated search provider for `GET /api/_admin/search`.
+    ///
+    /// The endpoint accepts `q`, an optional comma-separated `resources`
+    /// filter, and an optional `limit` (clamped to `1..=100`, default `20`).
+    /// In session mode a valid signed session is required (401 otherwise) and
+    /// the caller role/subject is derived from the session; development-header
+    /// mode follows the router's existing `x-admin-role` policy.
+    ///
+    /// Provider results are filtered server-side through the configured
+    /// [`admin_core::SearchAccessPolicy`] (default:
+    /// [`admin_core::RoleSearchPolicy::new`]) before serialization. The
+    /// browser UI is never the authorization boundary.
+    ///
+    /// Without a provider the route remains unclaimed (404).
+    pub fn with_search_provider(mut self, provider: admin_core::SharedSearchProvider) -> Self {
+        self.search_provider = Some(provider);
+        self
+    }
+
+    /// Overrides the server-side search result authorization policy used by
+    /// `GET /api/_admin/search` (see [`Self::with_search_provider`]).
+    pub fn with_search_policy(mut self, policy: Arc<dyn admin_core::SearchAccessPolicy>) -> Self {
+        self.search_policy = Some(policy);
+        self
+    }
+
     /// Access the connection registry before mounting (e.g. to pre-register a
     /// profile supplied by the host application).
     pub fn connection_registry(&self) -> ConnectionRegistry {
@@ -1496,6 +1531,19 @@ impl AdminAxumRouter {
                     provider: ai_provider,
                 });
             router = router.nest("/api/_admin/ai", ai_router);
+        }
+
+        // Federated search — mounted only when a provider is configured so a
+        // router without one leaves `/api/_admin/search` unclaimed (404).
+        if let Some(provider) = self.search_provider {
+            let policy = self
+                .search_policy
+                .unwrap_or_else(|| Arc::new(admin_core::RoleSearchPolicy::new()));
+            router = router.merge(crate::search::search_router(
+                self.auth.clone(),
+                provider,
+                policy,
+            ));
         }
 
         let switches = Arc::new(self.switches);
