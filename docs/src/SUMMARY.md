@@ -34,6 +34,7 @@
 # Backend & CLI
 
 - [The cargo-admin CLI](backend-and-cli/cargo-admin-cli.md)
+- [Runtime resource descriptors](backend-and-cli/runtime-resource-descriptors.md)
 - [The Axum CRUD router](backend-and-cli/axum-crud-router.md)
 - [Setup wizard & database connections](backend-and-cli/setup-and-connections.md)
 - [The SQLx adapter](backend-and-cli/sqlx-database-adapter.md)

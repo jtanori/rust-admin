@@ -8,11 +8,12 @@
 
 ## What's in the box
 
-14 crates, 2 example applications, one workspace:
+15 crates, 2 example applications, one workspace:
 
 | Crate | Responsibility |
 | :--- | :--- |
 | `admin-core` | `DataProvider` contract, resource metadata, RBAC/ABAC policies, RFC 4180 CSV import **and** export, aggregation, exact calendar math, revision diffs, smart query DSL, DFS tree flattening, SSE wire types |
+| `admin-guesser` | Data-only JSON sample inference, runtime resource descriptors, and read-only-by-default view projections |
 | `admin-macros` | `#[derive(AdminResource)]` — columns, validation, reflection, in-place mutation, Kanban metadata, generated Leptos forms and page components |
 | `admin-forms` | Headless reactive form state, dirty/touched tracking, field-level validation |
 | `admin-query` | Stale-while-revalidate cache, 0 ms optimistic mutations with atomic rollback, foreign-key `DataLoader` batching |

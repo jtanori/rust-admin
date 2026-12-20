@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/admin-core",
+    "crates/admin-guesser",
     "crates/admin-auth",
     "crates/admin-forms",
     "crates/admin-macros",
@@ -30,6 +31,7 @@ authors = ["Rust-Admin Contributors"]
 [workspace.dependencies]
 # --- Internal crates -------------------------------------------------------
 admin-core = { path = "crates/admin-core", version = "0.1.0" }
+admin-guesser = { path = "crates/admin-guesser", version = "0.1.0" }
 admin-auth = { path = "crates/admin-auth", version = "0.1.0" }
 admin-forms = { path = "crates/admin-forms", version = "0.1.0" }
 admin-macros = { path = "crates/admin-macros", version = "0.1.0" }
