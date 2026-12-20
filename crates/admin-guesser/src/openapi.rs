@@ -1265,7 +1265,25 @@ fn parse_shape(
                         pointer,
                     )? {
                         ParsedStringEnum::Absent => {}
-                        ParsedStringEnum::Values(options) => shape.options = options,
+                        ParsedStringEnum::Values(options) => {
+                            shape.options = if shape.options.is_empty() {
+                                options.clone()
+                            } else {
+                                shape
+                                    .options
+                                    .into_iter()
+                                    .filter(|option| options.contains(option))
+                                    .collect()
+                            };
+                            if object.get("enum").is_some()
+                                && !object
+                                    .get("enum")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|values| values.iter().any(Value::is_null))
+                            {
+                                shape.nullable = Some(false);
+                            }
+                        }
                         ParsedStringEnum::Unsupported => return Ok(unsupported_shape(Some(true))),
                     }
                 }
@@ -1339,6 +1357,16 @@ fn parse_shape(
         ParsedStringEnum::Values(options) => options,
         ParsedStringEnum::Unsupported => return Ok(unsupported_shape(nullable)),
     };
+    if resolver.version == OpenApiVersion::V31
+        && nullable == Some(true)
+        && object.get("enum").is_some()
+        && !object
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(Value::is_null))
+    {
+        nullable = Some(false);
+    }
     if object.get("enum").is_some() && base_type.is_some_and(|ty| ty != "string") {
         return Ok(unsupported_shape(nullable));
     }
@@ -1656,9 +1684,21 @@ impl<'a> Resolver<'a> {
                     if key == "$ref" {
                         continue;
                     }
-                    if target
-                        .get(key)
-                        .is_some_and(|referenced| referenced != value)
+                    let annotation_sibling = matches!(
+                        key.as_str(),
+                        "title"
+                            | "description"
+                            | "summary"
+                            | "example"
+                            | "examples"
+                            | "deprecated"
+                            | "default"
+                            | "externalDocs"
+                    );
+                    if !annotation_sibling
+                        && target
+                            .get(key)
+                            .is_some_and(|referenced| referenced != value)
                     {
                         return Err(OpenApiImportError::MalformedDocument {
                             resource: resource.to_owned(),
@@ -2020,7 +2060,9 @@ mod tests {
                 "secret":{"anyOf":[{"type":"string","writeOnly":true},{"type":"null"}]},
                 "internal":{"oneOf":[{"$ref":"#/components/schemas/PrivateText"},{"type":"null"}]},
                 "nested_access":{"anyOf":[{"anyOf":[{"type":"string","readOnly":true},{"type":"null"}]},{"type":"null"}]},
-                "union_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused",null]}
+                "union_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused",null]},
+                "non_null_enum":{"anyOf":[{"type":"string"},{"type":"null"}],"enum":["active","paused"]},
+                "intersected_enum":{"anyOf":[{"type":"string","enum":["active"]},{"type":"null"}],"enum":["active","paused",null]}
             }}))}),
             json!({"PrivateText":{"type":"string","readOnly":true}}),
         );
@@ -2044,6 +2086,14 @@ mod tests {
         assert_eq!(
             item.field("union_enum").unwrap().declarations.options,
             ["active", "paused"]
+        );
+        assert_eq!(
+            item.field("non_null_enum").unwrap().declarations.nullable,
+            Some(false)
+        );
+        assert_eq!(
+            item.field("intersected_enum").unwrap().declarations.options,
+            ["active"]
         );
     }
 
@@ -2086,17 +2136,27 @@ mod tests {
         let compatible = document(
             "3.1.0",
             json!({"/api/items":get_route(json!({"type":"object","properties":{
-                "text":{"$ref":"#/components/schemas/Text","type":"string","format":"email"}
+                "text":{"$ref":"#/components/schemas/Text","type":"string","format":"email"},
+                "overridden":{"$ref":"#/components/schemas/DescribedText","description":"Contact"}
             }}))}),
-            json!({"Text":{"type":"string"}}),
+            json!({
+                "Text":{"type":"string"},
+                "DescribedText":{"type":"string","description":"Base"}
+            }),
         );
-        let field = import_openapi(&compatible)
-            .unwrap()
-            .remove(0)
-            .fields
-            .remove(0);
+        let fields = import_openapi(&compatible).unwrap().remove(0).fields;
+        let field = fields.iter().find(|field| field.key == "text").unwrap();
         assert_eq!(field.kind, FieldKind::String);
         assert_eq!(field.format, Some(FieldFormat::Email));
+        assert_eq!(
+            fields
+                .iter()
+                .find(|field| field.key == "overridden")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Contact")
+        );
     }
 
     #[test]
