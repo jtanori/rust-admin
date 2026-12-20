@@ -305,6 +305,14 @@ pub fn TelemetryHud(
             frame_generation: RwSignal<u64>,
             generation: u64,
         ) {
+            // Drop callbacks scheduled before a close/reopen before touching
+            // sampling state, so a stale frame cannot seed the new sampler.
+            let still_open = is_open.try_get_untracked() == Some(true);
+            let same_generation = frame_generation.try_get_untracked() == Some(generation);
+            if !still_open || !same_generation {
+                return;
+            }
+
             let delta_ms = browser_now_ms().and_then(|now| {
                 let prev = last_frame.try_get_untracked().flatten();
                 let _ = last_frame.try_set(Some(now));
