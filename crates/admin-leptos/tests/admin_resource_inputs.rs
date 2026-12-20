@@ -319,3 +319,187 @@ fn validate_and_setter_enforce_required_nullable_bool_and_nonblank_min_length() 
     assert!(approval.set_field_value("steps", "first, second"));
     assert!(Approval::validate_resource(&approval).is_ok());
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, AdminResource)]
+#[admin(resource = "edit_probes", label = "Edit Probes")]
+pub struct EditProbe {
+    #[admin(id, readonly, label = "ID")]
+    pub id: u64,
+
+    #[admin(label = "Name", required, min_length = 3)]
+    pub name: String,
+
+    #[admin(label = "Email", input = "email", required)]
+    pub email: String,
+
+    #[admin(label = "Amount", required)]
+    pub amount: i64,
+
+    #[admin(label = "Active")]
+    pub active: bool,
+
+    #[admin(label = "Approved", required)]
+    pub approved: Option<bool>,
+
+    #[admin(label = "Due Date", input = "date", required)]
+    pub due_date: String,
+
+    #[admin(label = "Status", select = "active:Active,pending:Pending")]
+    pub status: String,
+
+    #[admin(label = "Customer", reference = "customers", required)]
+    pub customer_id: u64,
+
+    #[admin(label = "Assignee", reference = "users")]
+    pub assignee_id: Option<u64>,
+
+    #[admin(label = "Tags", input = "array", required)]
+    pub tags: Vec<String>,
+
+    #[admin(label = "Secret", hidden)]
+    pub secret: String,
+}
+
+#[test]
+fn field_types_reflect_every_field_type_including_hidden() {
+    let types = EditProbe::field_types();
+    let lookup = |key: &str| {
+        types
+            .iter()
+            .find(|meta| meta.key == key)
+            .map(|meta| meta.field_type)
+            .expect("field type present")
+    };
+    assert_eq!(lookup("id"), admin_core::FieldType::Number);
+    assert_eq!(lookup("name"), admin_core::FieldType::Text);
+    assert_eq!(lookup("email"), admin_core::FieldType::Email);
+    assert_eq!(lookup("amount"), admin_core::FieldType::Number);
+    assert_eq!(lookup("active"), admin_core::FieldType::Boolean);
+    assert_eq!(lookup("approved"), admin_core::FieldType::NullableBoolean);
+    assert_eq!(lookup("due_date"), admin_core::FieldType::Date);
+    assert_eq!(lookup("status"), admin_core::FieldType::Select);
+    assert_eq!(lookup("customer_id"), admin_core::FieldType::Reference);
+    assert_eq!(lookup("assignee_id"), admin_core::FieldType::Reference);
+    assert_eq!(lookup("tags"), admin_core::FieldType::StringList);
+    assert_eq!(lookup("secret"), admin_core::FieldType::Text);
+}
+
+#[test]
+fn validate_field_value_mirrors_form_rules_and_parse_errors() {
+    let probe = EditProbe {
+        id: 7,
+        name: "Ada Lovelace".into(),
+        email: "ada@acme.io".into(),
+        amount: 12,
+        active: true,
+        approved: Some(true),
+        due_date: "2026-03-04".into(),
+        status: "active".into(),
+        customer_id: 42,
+        assignee_id: Some(7),
+        tags: vec!["ops".into()],
+        secret: "hidden".into(),
+    };
+    assert_eq!(probe.validate_field_value("name", "Ada"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("name", "Al"),
+        Err("Name must be at least 3 characters".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("name", "  "),
+        Err("Name is required".into())
+    );
+
+    assert_eq!(probe.validate_field_value("email", "new@acme.io"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("email", ""),
+        Err("Email is required".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("email", "not-an-email"),
+        Err("Enter a valid email address for Email".into())
+    );
+
+    assert_eq!(probe.validate_field_value("amount", "99"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("amount", "abc"),
+        Err("Amount must be a valid number".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("amount", "0"),
+        Err("Amount must be greater than 0".into())
+    );
+
+    assert_eq!(probe.validate_field_value("active", "false"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("active", "maybe"),
+        Err("Active must be true or false".into())
+    );
+
+    assert_eq!(probe.validate_field_value("approved", "false"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("approved", ""),
+        Err("Approved is required".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("approved", "maybe"),
+        Err("Approved must be true or false".into())
+    );
+
+    assert_eq!(probe.validate_field_value("due_date", "2026-12-31"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("due_date", ""),
+        Err("Due Date is required".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("due_date", "2026-02-30"),
+        Err("Due Date must be a valid date (YYYY-MM-DD)".into())
+    );
+
+    assert_eq!(probe.validate_field_value("status", "pending"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("status", "bogus"),
+        Err("Status must be one of: active, pending".into())
+    );
+
+    assert_eq!(probe.validate_field_value("customer_id", "12"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("customer_id", ""),
+        Err("Customer is required".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("customer_id", "0"),
+        Err("Customer is required".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("customer_id", "abc"),
+        Err("Customer requires a valid numeric ID".into())
+    );
+
+    assert_eq!(probe.validate_field_value("assignee_id", ""), Ok(()));
+    assert_eq!(probe.validate_field_value("assignee_id", "9"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("assignee_id", "abc"),
+        Err("Assignee requires a valid numeric ID".into())
+    );
+
+    assert_eq!(probe.validate_field_value("tags", "ops, oncall"), Ok(()));
+    assert_eq!(
+        probe.validate_field_value("tags", " , "),
+        Err("Tags requires at least one item".into())
+    );
+
+    // Non-editable and unknown keys fail safely.
+    assert_eq!(
+        probe.validate_field_value("id", "8"),
+        Err("ID is not editable".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("secret", "new"),
+        Err("Secret is not editable".into())
+    );
+    assert_eq!(
+        probe.validate_field_value("missing", "x"),
+        Err("Unknown field 'missing'".into())
+    );
+}

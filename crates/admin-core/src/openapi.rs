@@ -1,7 +1,7 @@
 //! OpenAPI document generation from resource metadata. Unknown wire fields
 //! remain unspecified in the open object schema.
 
-use crate::resource::{AdminResource, ColumnDef, FieldSchema, FieldType};
+use crate::resource::{AdminResource, ColumnDef, FieldSchema, SchemaFieldType};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -55,36 +55,38 @@ pub fn typed_openapi_document(
     )
 }
 
-fn wire_schema(kind: &FieldType) -> Value {
+fn wire_schema(kind: &SchemaFieldType) -> Value {
     match kind {
-        FieldType::String => json!({"type": "string"}),
-        FieldType::Integer => json!({"type": "integer"}),
-        FieldType::Number => json!({"type": "number"}),
-        FieldType::Boolean => json!({"type": "boolean"}),
-        FieldType::RecordId => {
+        SchemaFieldType::String => json!({"type": "string"}),
+        SchemaFieldType::Integer => json!({"type": "integer"}),
+        SchemaFieldType::Number => json!({"type": "number"}),
+        SchemaFieldType::Boolean => json!({"type": "boolean"}),
+        SchemaFieldType::RecordId => {
             json!({"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]})
         }
-        FieldType::Array(item) => json!({"type": "array", "items": wire_schema(item)}),
-        FieldType::Nullable(inner) => json!({"anyOf": [wire_schema(inner), {"type": "null"}]}),
+        SchemaFieldType::Array(item) => json!({"type": "array", "items": wire_schema(item)}),
+        SchemaFieldType::Nullable(inner) => {
+            json!({"anyOf": [wire_schema(inner), {"type": "null"}]})
+        }
     }
 }
 
 fn field_schema(field: &FieldSchema) -> Value {
     let mut kind = &field.kind;
     let mut nullable = false;
-    while let FieldType::Nullable(inner) = kind {
+    while let SchemaFieldType::Nullable(inner) = kind {
         nullable = true;
         kind = inner;
     }
     let mut schema = wire_schema(kind);
-    if *kind == FieldType::String {
+    if *kind == SchemaFieldType::String {
         if let Some(format) = field.format {
             schema["format"] = json!(format);
         }
         if !field.options.is_empty() {
             schema["enum"] = json!(field.options);
         }
-    } else if matches!(kind, FieldType::Array(item) if **item == FieldType::String)
+    } else if matches!(kind, SchemaFieldType::Array(item) if **item == SchemaFieldType::String)
         && !field.options.is_empty()
     {
         schema["items"]["enum"] = json!(field.options);
@@ -342,7 +344,9 @@ mod tests {
         let mut choice = FieldSchema {
             key: "choice",
             label: "Choice",
-            kind: FieldType::Nullable(Box::new(FieldType::Nullable(Box::new(FieldType::String)))),
+            kind: SchemaFieldType::Nullable(Box::new(SchemaFieldType::Nullable(Box::new(
+                SchemaFieldType::String,
+            )))),
             required: true,
             readonly: false,
             format: Some("email"),
@@ -351,7 +355,7 @@ mod tests {
         };
         resource.fields.push(choice.clone());
         choice.key = "owner";
-        choice.kind = FieldType::RecordId;
+        choice.kind = SchemaFieldType::RecordId;
         choice.required = false;
         choice.readonly = true;
         choice.reference = Some("users");

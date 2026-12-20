@@ -40,7 +40,7 @@ the DOM.
 ## Using the grid
 
 ```rust
-use admin_grid::{virtual_data_grid, SelectionController};
+use admin_grid::{virtual_data_grid, CellSaveRequest, SelectionController};
 
 let selection = SelectionController::new();
 
@@ -54,7 +54,18 @@ view! {
         Signal::derive(move || loading.get()),
         Signal::derive(move || auth.role.get()),
         selection,
-        Callback::new(move |(id, field, value)| { /* commit */ }),
+        Callback::new(move |request: CellSaveRequest| {
+            let CellSaveRequest {
+                record_id,
+                column,
+                value,
+                previous_value: _,
+                complete,
+            } = request;
+            // Optimistically apply `value`, persist it, then call
+            // `complete.run(Ok(()))` or `complete.run(Err(message))` once.
+            let _ = (record_id, column, value, complete);
+        }),
         540.0,                                  // viewport_height
         48.0,                                   // row_height
         6,                                      // overscan
@@ -117,26 +128,93 @@ row regardless of dataset size.
 
 ## Inline editing
 
-Double-click a cell whose `FieldPermission` is `ReadWrite`:
+Double-click a cell that is writable for the current role and row. The derive
+macro emits `AdminResource::field_types()` (including hidden fields) and
+`AdminResource::validate_field_value(&row, key, value)`; hand-written resources
+default to text columns and accept writes, and the grid falls back to
+`editable_select_fields()` (then `Text`) when field types are not provided.
+
+### Typed editors
+
+| `FieldType` | Editor |
+| :--- | :--- |
+| `Text` | text `<input>` |
+| `Reference` | text `<input>` for the scalar ID/string |
+| `Email` | `<input type="email">` |
+| `Number` | `<input type="number" step="any">` |
+| `Date` | `<input type="date">` |
+| `Boolean` | `<select>` with `true` / `false` |
+| `NullableBoolean` | `<select>` with empty / `true` / `false` |
+| `Select` | `<select>` from `SelectFieldMeta::options` |
+| `StringList`, `Unsupported` | not editable inline (edit in the form sheet) |
+
+`ColumnDef::readonly`, hidden columns, `FieldPermission::ReadWrite`,
+row-level `can_mutate_row`, and `can_edit` all gate whether a cell can open an
+editor or be traversed to.
+
+### Keyboard matrix
 
 | Key | Action |
 | :--- | :--- |
-| `Enter` / `Tab` | commit the draft |
-| `Escape` | cancel |
-| blur | commit (matching spreadsheet behaviour) |
+| `Enter` | validate + commit, close optimistically, move down |
+| `Tab` / `Shift+Tab` | validate + commit, move to the next / previous editable cell (wraps across rows) |
+| `ArrowUp` / `ArrowDown` | in text/number/email/date/reference inputs: validate + commit and stay in the column, skipping non-editable rows; stop at edges |
+| `ArrowLeft` / `ArrowRight` | native caret movement in text inputs; select/boolean controls keep native arrow behavior |
+| `Escape` | cancel: discard draft and any inline error, never save |
+| blur | commit once (matching spreadsheet behavior); a session already consumed by `Enter`/`Tab` ignores the follow-up blur |
+| change | `<select>` controls commit immediately via change; blur is a no-op |
 
-Select-backed fields render a `<select>` instead of a text input. Commits go
-through the same callback as Kanban drag-and-drop:
+Unchanged drafts close/move without calling the provider. On commit the editor
+closes optimistically and the cell shows a subtle pending indicator until the
+host completes the request.
+
+### `CellSaveRequest` contract
 
 ```rust
-Callback::new(move |(id, field, value)| {
-    // 1. record the before/after pair
-    // 2. set_data.update → T::set_field_value
-    // 3. query_client.optimistic_update
-    // 4. provider.update::<T>(…)
-    // 5. on error: restore the row + rollback the cache
-})
+pub struct CellSaveRequest {
+    pub record_id: RecordId,
+    pub column: &'static str,
+    pub value: String,
+    pub previous_value: String,
+    pub complete: Callback<Result<(), String>>,
+}
 ```
+
+`ResourcePage` wires `on_cell_save` into its optimistic inline-edit path:
+
+1. Run `T::validate_field_value` locally before emitting `CellSaveRequest`; a
+   validation failure keeps the editor open, marks the input
+   `aria-invalid="true"`, links the `role="alert"` popover with
+   `aria-describedby`, and preserves the draft.
+2. Record the before/after row pair and apply `T::set_field_value`.
+3. Update the query cache optimistically.
+4. Call `provider.update::<T>(…)`.
+5. On success, log one `AuditAction::InlineEdit` / `AuditStatus::Committed`
+   entry, bump the cache, settle undo, and call `complete.run(Ok(()))`.
+6. On failure, restore the optimistic row, roll back the cache, log the error,
+   and call `complete.run(Err(message))`.
+
+The host must call `complete` **exactly once** for every request (including
+early returns such as an already-pending record); the callback is
+disposal-safe and late/duplicate completions are ignored by the grid's token
+and session-generation guards. Grid pending/save/stale transitions live in the
+DOM-free `admin_grid::editing::InlineEditingModel` so they can be tested without
+a browser.
+
+### Errors, stale records, and retry
+
+* **Local validation / stale errors** appear in an anchored `role="alert"`
+  popover under the still-open editor. Changing the draft clears the error;
+  `Escape` cancels. A stale error (the record disappeared or the field value
+  changed externally since editing began) does not call the provider and offers
+  **Retry**, which re-snapshots the row value and re-validates before saving.
+* **Provider failures** close the editor (after optimistic close) and leave a
+  red error affordance with a popover showing the message and preserved draft.
+  **Retry** reopens the editor prefilled with that draft; **Dismiss** clears the
+  error. Starting a newer edit on the same cell keeps the newer input and never
+  gets clobbered by a late completion for an older token.
+* Concurrent writes are guarded per record/epoch; duplicate submissions for the
+  same token are ignored, and a newer save token supersedes an older one.
 
 Because the grid is virtualized, committing a cell never re-renders rows outside
 the window.
@@ -145,7 +223,7 @@ the window.
 
 The grid asks `EnterprisePolicy::<T>::field_permission(role, key)` for every cell:
 
-* `ReadWrite` → editable text/select.
+* `ReadWrite` → editable with the typed editor for its `FieldType`.
 * `ReadOnly` → visible, not editable.
 * `Masked` → `•••` via `mask_sensitive_value` (emails keep the domain).
 * `Hidden` → an em dash.

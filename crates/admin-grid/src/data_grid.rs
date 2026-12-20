@@ -5,17 +5,23 @@ use admin_core::aggregation::{aggregate, AggregationKind};
 use admin_core::config::{ColumnLayout, GridDensity};
 use admin_core::querying::MAX_SORT_CHAIN;
 use admin_core::{
-    AdminResource, ColumnDef, EnterprisePolicy, FieldPermission, RecordId, Role, Sort, SortOrder,
+    AdminResource, ColumnDef, EnterprisePolicy, FieldPermission, FieldType, RecordId, Role, Sort,
+    SortOrder,
 };
 use admin_ui::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Checkbox};
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsCast;
 
+use crate::editing::{
+    classify_commit, field_type_for, find_editable_cell, is_inline_editable, resolve_field_types,
+    CellEditErrorKind, CellSaveAttempt, CellSaveRequest, CommitClassification, Direction,
+    InlineEditingModel,
+};
 use crate::selection::SelectionController;
 use crate::virtualizer::calculate_virtual_window;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveCell {
     pub record_id: RecordId,
     pub column: &'static str,
@@ -178,7 +184,7 @@ pub fn virtual_data_grid<T: AdminResource>(
     loading: Signal<bool>,
     role: Signal<Role>,
     selection: SelectionController,
-    on_cell_commit: Callback<(RecordId, String, String)>,
+    on_cell_save: Callback<CellSaveRequest>,
     viewport_height: f64,
     row_height: f64,
     overscan: usize,
@@ -298,10 +304,222 @@ pub fn virtual_data_grid<T: AdminResource>(
         style
     };
     let select_fields = T::editable_select_fields();
+    let field_types = StoredValue::new(resolve_field_types::<T>());
 
-    let active_cell = RwSignal::new(Option::<ActiveCell>::None);
-    let draft = RwSignal::new(String::new());
+    let editing_model = RwSignal::new(InlineEditingModel::default());
     let resize_drag = RwSignal::new(Option::<ResizeDrag>::None);
+
+    let begin_edit_cell = Callback::new(
+        move |(cell, draft_override): (ActiveCell, Option<String>)| -> bool {
+            if !can_edit.get_untracked() {
+                return false;
+            }
+            let current_role = role.get_untracked();
+            let Some(column) = T::columns()
+                .into_iter()
+                .find(|column| column.key == cell.column)
+            else {
+                return false;
+            };
+            if column.readonly {
+                return false;
+            }
+            let field_type = field_types.with_value(|types| field_type_for(types, cell.column));
+            if !is_inline_editable(field_type) {
+                return false;
+            }
+            if <T as EnterprisePolicy<T>>::field_permission(&current_role, cell.column)
+                != FieldPermission::ReadWrite
+            {
+                return false;
+            }
+            let row = data.with_untracked(|rows| {
+                rows.iter()
+                    .find(|row| row.record_id() == cell.record_id)
+                    .cloned()
+            });
+            let Some(row) = row else {
+                return false;
+            };
+            if <T as EnterprisePolicy<T>>::can_mutate_row(&current_role, &row).is_err() {
+                return false;
+            }
+            let base_value = row.field_value(cell.column);
+            editing_model.update(|model| {
+                if let Some(draft) = draft_override {
+                    model.start_edit_with_draft(cell, base_value, draft, field_type);
+                } else {
+                    model.start_edit(cell, base_value, field_type);
+                }
+            });
+            true
+        },
+    );
+
+    let dispatch_save = Callback::new(move |attempt: CellSaveAttempt| {
+        let cell_for_complete = attempt.cell.clone();
+        let cell_for_fallback = cell_for_complete.clone();
+        let token = attempt.token;
+        let complete = Callback::new(move |result: Result<(), String>| {
+            let _ = editing_model.try_update(|model| {
+                model.complete_save(&cell_for_complete, token, result);
+            });
+        });
+        let request = CellSaveRequest {
+            record_id: attempt.cell.record_id.clone(),
+            column: attempt.cell.column,
+            value: attempt.draft.clone(),
+            previous_value: attempt.previous_value.clone(),
+            complete,
+        };
+        if on_cell_save.try_run(request).is_none() {
+            let _ = editing_model.try_update(|model| {
+                model.complete_save(
+                    &cell_for_fallback,
+                    token,
+                    Err("Grid is no longer available".to_string()),
+                );
+            });
+        }
+    });
+
+    let navigate_from = Callback::new(move |(from_cell, direction): (ActiveCell, Direction)| {
+        let current_role = role.get_untracked();
+        let editable = can_edit.get_untracked();
+        let target = data.with_untracked(|rows| {
+            ordered_columns.with(|ordered| {
+                hidden_columns.with(|hidden| {
+                    find_editable_cell::<T>(
+                        rows,
+                        ordered,
+                        hidden,
+                        &current_role,
+                        &from_cell,
+                        direction,
+                        editable,
+                    )
+                })
+            })
+        });
+        if let Some(target) = target {
+            begin_edit_cell.run((target, None));
+        }
+    });
+
+    let commit_session = Callback::new(
+        move |(expected_cell, generation, direction): (ActiveCell, u64, Option<Direction>)| {
+            let Some(session) = editing_model.with_untracked(|model| {
+                model
+                    .session()
+                    .filter(|session| {
+                        session.generation == generation && session.cell == expected_cell
+                    })
+                    .cloned()
+            }) else {
+                return;
+            };
+            let row = data.with_untracked(|rows| {
+                rows.iter()
+                    .find(|row| row.record_id() == expected_cell.record_id)
+                    .cloned()
+            });
+            let Some(row) = row else {
+                editing_model.update(|model| {
+                    model.set_stale_error(
+                        generation,
+                        format!("Record #{} is no longer available", expected_cell.record_id),
+                    );
+                });
+                return;
+            };
+            let current_value = row.field_value(expected_cell.column);
+            let has_changed = session.draft != session.base_value;
+            match classify_commit(has_changed, true, &current_value, &session.base_value, true) {
+                CommitClassification::Stale => {
+                    editing_model.update(|model| {
+                        model.set_stale_error(
+                            generation,
+                            "This record changed externally. Retry to save against the latest value.",
+                        );
+                    });
+                    return;
+                }
+                CommitClassification::Unchanged => {
+                    editing_model.update(|model| {
+                        model.cancel_edit(generation);
+                    });
+                }
+                CommitClassification::Valid => {
+                    if let Err(message) =
+                        T::validate_field_value(&row, expected_cell.column, &session.draft)
+                    {
+                        editing_model.update(|model| {
+                            model.set_validation_error(generation, message);
+                        });
+                        return;
+                    }
+                    let mut attempt = None;
+                    editing_model.update(|model| {
+                        attempt = model.begin_save(generation);
+                    });
+                    let Some(attempt) = attempt else {
+                        return;
+                    };
+                    dispatch_save.run(attempt);
+                }
+            }
+            if let Some(direction) = direction {
+                navigate_from.run((expected_cell, direction));
+            }
+        },
+    );
+
+    let retry_stale_session =
+        Callback::new(move |(expected_cell, generation): (ActiveCell, u64)| {
+            let Some(session) = editing_model.with_untracked(|model| {
+                model
+                    .session()
+                    .filter(|session| {
+                        session.generation == generation && session.cell == expected_cell
+                    })
+                    .cloned()
+            }) else {
+                return;
+            };
+            let row = data.with_untracked(|rows| {
+                rows.iter()
+                    .find(|row| row.record_id() == expected_cell.record_id)
+                    .cloned()
+            });
+            let Some(row) = row else {
+                editing_model.update(|model| {
+                    model.set_stale_error(
+                        generation,
+                        format!("Record #{} is no longer available", expected_cell.record_id),
+                    );
+                });
+                return;
+            };
+            let current_value = row.field_value(expected_cell.column);
+            editing_model.update(|model| {
+                model.rebase_session(generation, current_value);
+            });
+            if let Err(message) =
+                T::validate_field_value(&row, expected_cell.column, &session.draft)
+            {
+                editing_model.update(|model| {
+                    model.set_validation_error(generation, message);
+                });
+                return;
+            }
+            let mut attempt = None;
+            editing_model.update(|model| {
+                attempt = model.begin_save(generation);
+            });
+            if let Some(attempt) = attempt {
+                dispatch_save.run(attempt);
+            }
+        });
 
     // The expanded row's position and height: a Memo on its own so scroll
     // updates reuse the cached result instead of re-running the uncached
@@ -332,14 +550,6 @@ pub fn virtual_data_grid<T: AdminResource>(
             return;
         }
         on_sorts_change.run(next_sort_chain(&sorts.get(), key, additive));
-    };
-
-    let commit_cell = move || {
-        if let Some(active) = active_cell.get_untracked() {
-            let value = draft.get_untracked();
-            active_cell.set(None);
-            on_cell_commit.run((active.record_id, active.column.to_string(), value));
-        }
     };
 
     let i18n = admin_ui::use_i18n();
@@ -624,7 +834,6 @@ pub fn virtual_data_grid<T: AdminResource>(
                             let window = metrics.get();
                             let cols = ordered_columns.get();
                             let current_role = role.get();
-                            let editable = can_edit.get();
                             let is_loading = loading.get();
 
                             data.with(|rows| {
@@ -709,10 +918,47 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                         let raw_value = row_for_cells.field_value(key);
                                                         let is_badge = column.is_badge;
                                                         let column_label = column.label;
-                                                        let row_for_dblclick = row_for_cells.clone();
-                                                        let id_for_dblclick = id_for_cell.clone();
-                                                        let id_for_cell_inner = id_for_cell.clone();
-                                                        let raw_for_dblclick = raw_value.clone();
+                                                        let field_type = field_types.with_value(|types| {
+                                                            field_type_for(types, key)
+                                                        });
+                                                        let cell_identity = ActiveCell {
+                                                            record_id: id_for_cell.clone(),
+                                                            column: key,
+                                                        };
+                                                        let cell_for_dblclick = cell_identity.clone();
+                                                        let model_key: (RecordId, &'static str) =
+                                                            (id_for_cell.clone(), key);
+                                                        let editing_key = Memo::new({
+                                                            let cell_identity = cell_identity.clone();
+                                                            move |_| {
+                                                                editing_model.with(|model| {
+                                                                    model
+                                                                        .session()
+                                                                        .filter(|session| {
+                                                                            session.cell == cell_identity
+                                                                        })
+                                                                        .map(|session| {
+                                                                            (session.cell.clone(), session.generation)
+                                                                        })
+                                                                })
+                                                            }
+                                                        });
+                                                        let pending_memo = Memo::new({
+                                                            let model_key = model_key.clone();
+                                                            move |_| {
+                                                                editing_model.with(|model| {
+                                                                    model.is_pending(&model_key)
+                                                                })
+                                                            }
+                                                        });
+                                                        let cell_error_memo = Memo::new({
+                                                            let model_key = model_key.clone();
+                                                            move |_| {
+                                                                editing_model.with(|model| {
+                                                                    model.error_for(&model_key).cloned()
+                                                                })
+                                                            }
+                                                        });
                                                         let options: Vec<&'static str> = select_fields
                                                             .iter()
                                                             .find(|meta| meta.key == key)
@@ -729,10 +975,10 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                                             .get()
                                                                             == GridDensity::Compact
                                                                         {
-                                                                            "max-w-[18rem] truncate px-2 py-0.5 text-xs text-zinc-700 dark:text-zinc-300"
+                                                                            "relative max-w-[18rem] px-2 py-0.5 text-xs text-zinc-700 dark:text-zinc-300"
                                                                                 .to_string()
                                                                         } else {
-                                                                            "max-w-[18rem] truncate px-3 text-zinc-700 dark:text-zinc-300"
+                                                                            "relative max-w-[18rem] px-3 text-zinc-700 dark:text-zinc-300"
                                                                                 .to_string()
                                                                         };
                                                                         if is_pinned(key) {
@@ -740,84 +986,297 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                                                 " bg-white dark:bg-zinc-950",
                                                                             );
                                                                         }
+                                                                        if editing_key.get().is_some()
+                                                                            || cell_error_memo.get().is_some()
+                                                                        {
+                                                                            classes.push_str(" overflow-visible");
+                                                                        } else {
+                                                                            classes.push_str(" truncate");
+                                                                        }
                                                                         classes
                                                                     }
                                                                 }
                                                                 style=move || column_style(key, false)
                                                                 on:dblclick=move |_| {
-                                                                    if !editable
-                                                                        || permission != FieldPermission::ReadWrite
-                                                                        || <T as EnterprisePolicy<T>>::can_mutate_row(
-                                                                            &current_role,
-                                                                            &row_for_dblclick,
-                                                                        )
-                                                                        .is_err()
-                                                                    {
-                                                                        return;
-                                                                    }
-                                                                    draft.set(raw_for_dblclick.clone());
-                                                                    active_cell.set(Some(ActiveCell {
-                                                                        record_id: id_for_dblclick.clone(),
-                                                                        column: key,
-                                                                    }));
+                                                                    begin_edit_cell.run((cell_for_dblclick.clone(), None));
                                                                 }
                                                             >
                                                                 {move || {
-                                                                    let editing = active_cell.with(|active| {
-                                                                        active
-                                                                            .as_ref()
-                                                                            .map(|cell| cell.record_id == id_for_cell_inner && cell.column == key)
-                                                                            .unwrap_or(false)
-                                                                    });
+                                                                    if let Some((cell, generation)) = editing_key.get() {
+                                                                        let editor_error_id = format!(
+                                                                            "grid-cell-error-{}-{key}",
+                                                                            cell.record_id
+                                                                        );
+                                                                        let editor_error_id_for_attr = editor_error_id.clone();
+                                                                        let editor_error_id_for_alert = editor_error_id.clone();
+                                                                        let cell_for_keydown = cell.clone();
+                                                                        let cell_for_blur = cell.clone();
+                                                                        let cell_for_select_commit = cell.clone();
+                                                                        let cell_for_select_keydown = cell.clone();
+                                                                        let cell_for_error_retry = cell.clone();
+                                                                        let session_has_error = move || {
+                                                                            editing_model.with(|model| {
+                                                                                model
+                                                                                    .session()
+                                                                                    .filter(|session| session.generation == generation)
+                                                                                    .and_then(|session| session.error.as_ref())
+                                                                                    .is_some()
+                                                                            })
+                                                                        };
+                                                                        let draft_value = move || {
+                                                                            editing_model.with(|model| {
+                                                                                model
+                                                                                    .session()
+                                                                                    .filter(|session| session.generation == generation)
+                                                                                    .map(|session| session.draft.clone())
+                                                                                    .unwrap_or_default()
+                                                                            })
+                                                                        };
+                                                                        let uses_select = matches!(
+                                                                            field_type,
+                                                                            FieldType::Boolean
+                                                                                | FieldType::NullableBoolean
+                                                                                | FieldType::Select
+                                                                        );
+                                                                        let editor_input_class = move || {
+                                                                            if session_has_error() {
+                                                                                "h-7 w-full rounded border border-rose-500 bg-white px-2 font-mono text-xs text-zinc-900 ring-2 ring-rose-500/30 focus:outline-none dark:bg-zinc-900 dark:text-white"
+                                                                            } else {
+                                                                                "h-7 w-full rounded border border-indigo-500 bg-white px-2 font-mono text-xs text-zinc-900 ring-2 ring-indigo-500/30 focus:outline-none dark:bg-zinc-900 dark:text-white"
+                                                                            }
+                                                                        };
+                                                                        let editor_select_class = move || {
+                                                                            if session_has_error() {
+                                                                                "h-7 w-full rounded border border-rose-500 bg-white px-1 text-xs text-zinc-900 ring-2 ring-rose-500/30 focus:outline-none dark:bg-zinc-900 dark:text-white"
+                                                                            } else {
+                                                                                "h-7 w-full rounded border border-indigo-500 bg-white px-1 text-xs text-zinc-900 focus:outline-none dark:bg-zinc-900 dark:text-white"
+                                                                            }
+                                                                        };
+                                                                        let error_view = move || {
+                                                                            let error = editing_model.with(|model| {
+                                                                                model
+                                                                                    .session()
+                                                                                    .filter(|session| session.generation == generation)
+                                                                                    .and_then(|session| session.error.clone())
+                                                                            });
+                                                                            error.map(|error| {
+                                                                                let is_stale = error.kind
+                                                                                    == CellEditErrorKind::Stale;
+                                                                                let retry_cell = cell_for_error_retry.clone();
+                                                                                view! {
+                                                                                    <div
+                                                                                        id=editor_error_id_for_alert.clone()
+                                                                                        role="alert"
+                                                                                        class="absolute left-0 top-full z-50 mt-1 w-64 rounded-md border border-rose-300 bg-white p-2 text-xs shadow-lg dark:border-rose-800 dark:bg-zinc-900"
+                                                                                    >
+                                                                                        <p class="text-rose-700 dark:text-rose-300">
+                                                                                            {error.message}
+                                                                                        </p>
+                                                                                        {is_stale.then(|| view! {
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                class="mt-2 rounded border border-zinc-300 px-2 py-0.5 text-[11px] dark:border-zinc-700"
+                                                                                                on:mousedown=move |ev: web_sys::MouseEvent| ev.prevent_default()
+                                                                                                on:click=move |_| {
+                                                                                                    retry_stale_session.run((retry_cell.clone(), generation));
+                                                                                                }
+                                                                                            >
+                                                                                                "Retry"
+                                                                                            </button>
+                                                                                        })}
+                                                                                    </div>
+                                                                                }
+                                                                            })
+                                                                        };
 
-                                                                    if editing {
-                                                                        if options.is_empty() {
+                                                                        let editor = if uses_select {
+                                                                            let select_options: Vec<(&'static str, &'static str)> =
+                                                                                match field_type {
+                                                                                    FieldType::Boolean => vec![
+                                                                                        ("true", "true"),
+                                                                                        ("false", "false"),
+                                                                                    ],
+                                                                                    FieldType::NullableBoolean => vec![
+                                                                                        ("", "—"),
+                                                                                        ("true", "true"),
+                                                                                        ("false", "false"),
+                                                                                    ],
+                                                                                    _ => options
+                                                                                        .iter()
+                                                                                        .map(|option| (*option, *option))
+                                                                                        .collect(),
+                                                                                };
+                                                                            let option_views = select_options
+                                                                                .into_iter()
+                                                                                .map(|(value, label)| {
+                                                                                    view! {
+                                                                                        <option
+                                                                                            value=value
+                                                                                            selected=move || draft_value() == value
+                                                                                        >
+                                                                                            {label}
+                                                                                        </option>
+                                                                                    }
+                                                                                })
+                                                                                .collect_view();
                                                                             view! {
-                                                                                <input
-                                                                                    type="text"
+                                                                                <select
                                                                                     autofocus=true
-                                                                                    class="h-7 w-full rounded border border-indigo-500 bg-white px-2 font-mono text-xs text-zinc-900 ring-2 ring-indigo-500/30 focus:outline-none dark:bg-zinc-900 dark:text-white"
-                                                                                    prop:value=move || draft.get()
-                                                                                    on:input=move |event| draft.set(event_target_value(&event))
+                                                                                    class=editor_select_class
+                                                                                    prop:value=draft_value
+                                                                                    aria-invalid=move || session_has_error().then_some("true")
+                                                                                    aria-describedby=move || {
+                                                                                        session_has_error()
+                                                                                            .then(|| editor_error_id_for_attr.clone())
+                                                                                    }
+                                                                                    on:change=move |event| {
+                                                                                        let value = event_target_value(&event);
+                                                                                        editing_model.update(|model| {
+                                                                                            model.set_draft(generation, value);
+                                                                                        });
+                                                                                        commit_session.run((
+                                                                                            cell_for_select_commit.clone(),
+                                                                                            generation,
+                                                                                            None,
+                                                                                        ));
+                                                                                    }
                                                                                     on:keydown=move |event| {
                                                                                         match event.key().as_str() {
-                                                                                            "Enter" | "Tab" => {
+                                                                                            "Escape" => {
                                                                                                 event.prevent_default();
-                                                                                                commit_cell();
+                                                                                                editing_model.update(|model| {
+                                                                                                    model.cancel_edit(generation);
+                                                                                                });
                                                                                             }
-                                                                                            "Escape" => active_cell.set(None),
+                                                                                            "Tab" => {
+                                                                                                event.prevent_default();
+                                                                                                let direction = if event.shift_key() {
+                                                                                                    Direction::Left
+                                                                                                } else {
+                                                                                                    Direction::Right
+                                                                                                };
+                                                                                                commit_session.run((
+                                                                                                    cell_for_select_keydown.clone(),
+                                                                                                    generation,
+                                                                                                    Some(direction),
+                                                                                                ));
+                                                                                            }
+                                                                                            "Enter" => {
+                                                                                                event.prevent_default();
+                                                                                                commit_session.run((
+                                                                                                    cell_for_select_keydown.clone(),
+                                                                                                    generation,
+                                                                                                    Some(Direction::Down),
+                                                                                                ));
+                                                                                            }
                                                                                             _ => {}
                                                                                         }
                                                                                     }
-                                                                                    on:blur=move |_| commit_cell()
-                                                                                />
-                                                                            }.into_any()
+                                                                                >
+                                                                                    {option_views}
+                                                                                </select>
+                                                                            }
+                                                                            .into_any()
                                                                         } else {
-                                                                            let options_for_view = options.clone();
+                                                                            let input_type = match field_type {
+                                                                                FieldType::Email => "email",
+                                                                                FieldType::Number => "number",
+                                                                                FieldType::Date => "date",
+                                                                                _ => "text",
+                                                                            };
+                                                                            let step_attr = move || {
+                                                                                (field_type == FieldType::Number)
+                                                                                    .then_some("any")
+                                                                            };
                                                                             view! {
-                                                                                <select
-                                                                                    class="h-7 w-full rounded border border-indigo-500 bg-white px-1 text-xs text-zinc-900 focus:outline-none dark:bg-zinc-900 dark:text-white"
-                                                                                    on:change=move |event| {
-                                                                                        draft.set(event_target_value(&event));
-                                                                                        commit_cell();
+                                                                                <input
+                                                                                    type=input_type
+                                                                                    step=step_attr
+                                                                                    autofocus=true
+                                                                                    class=editor_input_class
+                                                                                    prop:value=draft_value
+                                                                                    aria-invalid=move || session_has_error().then_some("true")
+                                                                                    aria-describedby=move || {
+                                                                                        session_has_error()
+                                                                                            .then(|| editor_error_id_for_attr.clone())
+                                                                                    }
+                                                                                    on:input=move |event| {
+                                                                                        let value = event_target_value(&event);
+                                                                                        editing_model.update(|model| {
+                                                                                            model.set_draft(generation, value);
+                                                                                        });
                                                                                     }
                                                                                     on:keydown=move |event| {
-                                                                                        if event.key() == "Escape" {
-                                                                                            active_cell.set(None);
+                                                                                        match event.key().as_str() {
+                                                                                            "Enter" => {
+                                                                                                event.prevent_default();
+                                                                                                commit_session.run((
+                                                                                                    cell_for_keydown.clone(),
+                                                                                                    generation,
+                                                                                                    Some(Direction::Down),
+                                                                                                ));
+                                                                                            }
+                                                                                            "Tab" => {
+                                                                                                event.prevent_default();
+                                                                                                let direction = if event.shift_key() {
+                                                                                                    Direction::Left
+                                                                                                } else {
+                                                                                                    Direction::Right
+                                                                                                };
+                                                                                                commit_session.run((
+                                                                                                    cell_for_keydown.clone(),
+                                                                                                    generation,
+                                                                                                    Some(direction),
+                                                                                                ));
+                                                                                            }
+                                                                                            "ArrowUp" => {
+                                                                                                event.prevent_default();
+                                                                                                commit_session.run((
+                                                                                                    cell_for_keydown.clone(),
+                                                                                                    generation,
+                                                                                                    Some(Direction::Up),
+                                                                                                ));
+                                                                                            }
+                                                                                            "ArrowDown" => {
+                                                                                                event.prevent_default();
+                                                                                                commit_session.run((
+                                                                                                    cell_for_keydown.clone(),
+                                                                                                    generation,
+                                                                                                    Some(Direction::Down),
+                                                                                                ));
+                                                                                            }
+                                                                                            "Escape" => {
+                                                                                                event.prevent_default();
+                                                                                                editing_model.update(|model| {
+                                                                                                    model.cancel_edit(generation);
+                                                                                                });
+                                                                                            }
+                                                                                            _ => {}
                                                                                         }
                                                                                     }
-                                                                                >
-                                                                                    {options_for_view
-                                                                                        .into_iter()
-                                                                                        .map(|option| {
-                                                                                            view! { <option value=option>{option}</option> }
-                                                                                        })
-                                                                                        .collect_view()}
-                                                                                </select>
-                                                                            }.into_any()
+                                                                                    on:blur=move |_| {
+                                                                                        commit_session.run((
+                                                                                            cell_for_blur.clone(),
+                                                                                            generation,
+                                                                                            None,
+                                                                                        ));
+                                                                                    }
+                                                                                />
+                                                                            }
+                                                                            .into_any()
+                                                                        };
+
+                                                                        view! {
+                                                                            <div class="relative w-full">
+                                                                                {editor}
+                                                                                {error_view}
+                                                                            </div>
                                                                         }
+                                                                        .into_any()
                                                                     } else {
-                                                                        match permission {
+                                                                        let pending = pending_memo.get();
+                                                                        let error = cell_error_memo.get();
+                                                                        let display = match permission {
                                                                             FieldPermission::Hidden => view! {
                                                                                 <span class="text-xs italic text-zinc-400">"—"</span>
                                                                             }.into_any(),
@@ -835,7 +1294,89 @@ pub fn virtual_data_grid<T: AdminResource>(
                                                                             FieldPermission::ReadWrite => {
                                                                                 render_cell_text(key, &raw_value, is_badge, column_label)
                                                                             }
+                                                                        };
+                                                                        let pending_view = pending.then(|| {
+                                                                            view! {
+                                                                                <span
+                                                                                    class="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-500"
+                                                                                    title="Saving…"
+                                                                                ></span>
+                                                                            }
+                                                                        });
+                                                                        let error_view = error.map(|error| {
+                                                                            let error_message = error.message;
+                                                                            let error_title = error_message.clone();
+                                                                            let draft = error.draft;
+                                                                            let draft_display = format!("Draft: {draft}");
+                                                                            let draft_title = draft_display.clone();
+                                                                            let retry_draft = draft;
+                                                                            let cell_retry = cell_identity.clone();
+                                                                            let dismiss_key = model_key.clone();
+                                                                            view! {
+                                                                                <span
+                                                                                    class="shrink-0 font-bold text-rose-600"
+                                                                                    title=error_title
+                                                                                >
+                                                                                    "!"
+                                                                                </span>
+                                                                                <div
+                                                                                    role="alert"
+                                                                                    class="absolute left-0 top-full z-50 mt-1 w-64 rounded-md border border-rose-300 bg-white p-2 text-xs shadow-lg dark:border-rose-800 dark:bg-zinc-900"
+                                                                                >
+                                                                                    <p class="font-medium text-rose-700 dark:text-rose-300">
+                                                                                        {error_message}
+                                                                                    </p>
+                                                                                    <p
+                                                                                        class="mt-1 truncate font-mono text-[11px] text-zinc-500"
+                                                                                        title=draft_title
+                                                                                    >
+                                                                                        {draft_display}
+                                                                                    </p>
+                                                                                    <div class="mt-2 flex items-center gap-2">
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="rounded border border-zinc-300 px-2 py-0.5 text-[11px] dark:border-zinc-700"
+                                                                                            on:mousedown=move |ev: web_sys::MouseEvent| ev.prevent_default()
+                                                                                            on:click=move |_| {
+                                                                                                begin_edit_cell.run((
+                                                                                                    cell_retry.clone(),
+                                                                                                    Some(retry_draft.clone()),
+                                                                                                ));
+                                                                                            }
+                                                                                        >
+                                                                                            "Retry"
+                                                                                        </button>
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="rounded border border-zinc-300 px-2 py-0.5 text-[11px] dark:border-zinc-700"
+                                                                                            on:click=move |_| {
+                                                                                                editing_model.update(|model| {
+                                                                                                    model.dismiss_error(&dismiss_key);
+                                                                                                });
+                                                                                            }
+                                                                                        >
+                                                                                            "Dismiss"
+                                                                                        </button>
+                                                                                    </div>
+                                                                                </div>
+                                                                            }
+                                                                        });
+                                                                        view! {
+                                                                            <div class="relative flex w-full items-center gap-1 overflow-visible">
+                                                                                <span class=move || {
+                                                                                    if pending_memo.get() {
+                                                                                        "min-w-0 flex-1 truncate opacity-60"
+                                                                                    } else {
+                                                                                        "min-w-0 flex-1 truncate"
+                                                                                    }
+                                                                                }>
+                                                                                    {display}
+                                                                                </span>
+                                                                                {pending_view}
+                                                                                {error_view}
+                                                                            </div>
                                                                         }
+                                                                        .into_any()
                                                                     }
                                                                 }}
                                                             </td>

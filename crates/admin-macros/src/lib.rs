@@ -286,11 +286,13 @@ fn wire_field_type(ty: &Type) -> Option<TokenStream2> {
     if let Some(inner) = single_generic_arg(ty, "Option").filter(|_| wire_type_ident(ty).is_some())
     {
         let inner = wire_field_type(inner)?;
-        return Some(quote!(::admin_core::FieldType::Nullable(::std::boxed::Box::new(#inner))));
+        return Some(
+            quote!(::admin_core::SchemaFieldType::Nullable(::std::boxed::Box::new(#inner))),
+        );
     }
     if let Some(inner) = single_generic_arg(ty, "Vec").filter(|_| wire_type_ident(ty).is_some()) {
         let inner = wire_field_type(inner)?;
-        return Some(quote!(::admin_core::FieldType::Array(::std::boxed::Box::new(#inner))));
+        return Some(quote!(::admin_core::SchemaFieldType::Array(::std::boxed::Box::new(#inner))));
     }
     let scalar = if let Type::Reference(reference) = ty {
         if wire_type_ident(&reference.elem).as_deref() != Some("str") {
@@ -301,12 +303,12 @@ fn wire_field_type(ty: &Type) -> Option<TokenStream2> {
         wire_type_ident(ty)?
     };
     Some(match scalar.as_str() {
-        "String" | "str" => quote!(::admin_core::FieldType::String),
-        "bool" => quote!(::admin_core::FieldType::Boolean),
+        "String" | "str" => quote!(::admin_core::SchemaFieldType::String),
+        "bool" => quote!(::admin_core::SchemaFieldType::Boolean),
         "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
-        | "isize" => quote!(::admin_core::FieldType::Integer),
-        "f32" | "f64" => quote!(::admin_core::FieldType::Number),
-        "RecordId" => quote!(::admin_core::FieldType::RecordId),
+        | "isize" => quote!(::admin_core::SchemaFieldType::Integer),
+        "f32" | "f64" => quote!(::admin_core::SchemaFieldType::Number),
+        "RecordId" => quote!(::admin_core::SchemaFieldType::RecordId),
         _ => return None,
     })
 }
@@ -436,6 +438,8 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut set_field_arms: Vec<TokenStream2> = Vec::new();
     let mut select_meta_items: Vec<TokenStream2> = Vec::new();
     let mut reference_meta_items: Vec<TokenStream2> = Vec::new();
+    let mut field_type_meta_items: Vec<TokenStream2> = Vec::new();
+    let mut validate_field_arms: Vec<TokenStream2> = Vec::new();
     let mut validation_checks: Vec<TokenStream2> = Vec::new();
     let mut form_fields: Vec<TokenStream2> = Vec::new();
 
@@ -631,6 +635,201 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 }
             });
         }
+
+        // ---- field_types() / validate_field_value() -----------------------
+        let is_date = ref_type.is_none()
+            && kind == FieldKind::Text
+            && spec.input_type.as_deref() == Some("date");
+        let field_type_tokens = if ref_type.is_some() {
+            quote! { ::admin_core::FieldType::Reference }
+        } else if kind == FieldKind::StringList {
+            quote! { ::admin_core::FieldType::StringList }
+        } else if kind == FieldKind::NullableBool {
+            quote! { ::admin_core::FieldType::NullableBoolean }
+        } else if kind == FieldKind::Bool {
+            quote! { ::admin_core::FieldType::Boolean }
+        } else if spec.select_options.is_some() {
+            quote! { ::admin_core::FieldType::Select }
+        } else if kind == FieldKind::Email {
+            quote! { ::admin_core::FieldType::Email }
+        } else if kind == FieldKind::Number {
+            quote! { ::admin_core::FieldType::Number }
+        } else if is_date {
+            quote! { ::admin_core::FieldType::Date }
+        } else if kind == FieldKind::Text {
+            quote! { ::admin_core::FieldType::Text }
+        } else {
+            quote! { ::admin_core::FieldType::Unsupported }
+        };
+        field_type_meta_items.push(quote! {
+            ::admin_core::FieldTypeMeta {
+                key: #name,
+                field_type: #field_type_tokens,
+            }
+        });
+
+        let can_set = !spec.readonly && !spec.hidden && !spec.id;
+        let validate_arm = if !can_set {
+            quote! {
+                #name => ::std::result::Result::Err(format!("{} is not editable", #label)),
+            }
+        } else {
+            let date_guard = if is_date {
+                quote! {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty()
+                        && ::admin_core::calendar::CivilDate::try_parse(trimmed).is_none()
+                    {
+                        return ::std::result::Result::Err(format!(
+                            "{} must be a valid date (YYYY-MM-DD)",
+                            #label
+                        ));
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            let failure_tokens = if let Some(rt) = ref_type {
+                match rt {
+                    ReferenceType::U64 => {
+                        if spec.required {
+                            quote! {
+                                if value.trim().is_empty()
+                                    || value.trim().parse::<u64>().ok()
+                                        == ::std::option::Option::Some(0)
+                                {
+                                    format!("{} is required", #label)
+                                } else {
+                                    format!("{} requires a valid numeric ID", #label)
+                                }
+                            }
+                        } else {
+                            quote! { format!("{} requires a valid numeric ID", #label) }
+                        }
+                    }
+                    ReferenceType::OptionU64 => {
+                        if spec.required {
+                            quote! {
+                                if value.trim().is_empty() {
+                                    format!("{} is required", #label)
+                                } else {
+                                    format!("{} requires a valid numeric ID", #label)
+                                }
+                            }
+                        } else {
+                            quote! { format!("{} requires a valid numeric ID", #label) }
+                        }
+                    }
+                    ReferenceType::String | ReferenceType::OptionString => {
+                        if spec.required {
+                            quote! { format!("{} is required", #label) }
+                        } else {
+                            quote! { format!("Invalid value for {}", #label) }
+                        }
+                    }
+                    ReferenceType::RecordId | ReferenceType::OptionRecordId => {
+                        quote! { format!("{} cannot be edited as plain text", #label) }
+                    }
+                }
+            } else {
+                match kind {
+                    FieldKind::Number => quote! { format!("{} must be a valid number", #label) },
+                    FieldKind::Bool => quote! { format!("{} must be true or false", #label) },
+                    FieldKind::NullableBool => {
+                        if spec.required {
+                            quote! {
+                                match value.trim().to_ascii_lowercase().as_str() {
+                                    "" | "none" | "null" | "unset" => {
+                                        format!("{} is required", #label)
+                                    }
+                                    _ => format!("{} must be true or false", #label),
+                                }
+                            }
+                        } else {
+                            quote! { format!("{} must be true or false", #label) }
+                        }
+                    }
+                    FieldKind::StringList => {
+                        let required_guard = spec.required.then(|| {
+                            quote! {
+                                if parsed.is_empty() {
+                                    return ::std::result::Result::Err(format!(
+                                        "{} requires at least one item",
+                                        #label
+                                    ));
+                                }
+                            }
+                        });
+                        let options_guard = spec.select_options.as_ref().map(|options| {
+                            let values: Vec<&str> =
+                                options.iter().map(|(value, _)| value.as_str()).collect();
+                            let joined = values.join(", ");
+                            quote! {
+                                if !parsed.iter().all(|item| ::std::matches!(item.as_str(), #(#values)|*)) {
+                                    return ::std::result::Result::Err(format!(
+                                        "{} items must be among: {}",
+                                        #label,
+                                        #joined
+                                    ));
+                                }
+                            }
+                        });
+                        let min_guard = spec.min_length.map(|min_length| {
+                            quote! {
+                                if parsed.len() < #min_length {
+                                    return ::std::result::Result::Err(format!(
+                                        "{} must contain at least {} items",
+                                        #label,
+                                        #min_length
+                                    ));
+                                }
+                            }
+                        });
+                        quote! {
+                            {
+                                let parsed: ::std::vec::Vec<::std::string::String> = value
+                                    .split(',')
+                                    .map(::std::primitive::str::trim)
+                                    .filter(|part| !part.is_empty())
+                                    .map(::std::string::ToString::to_string)
+                                    .collect();
+                                #required_guard
+                                #options_guard
+                                #min_guard
+                                format!("Invalid value for {}", #label)
+                            }
+                        }
+                    }
+                    _ => quote! { format!("Invalid value for {}", #label) },
+                }
+            };
+            quote! {
+                #name => {
+                    #date_guard
+                    let mut candidate = self.clone();
+                    if !::admin_core::AdminResource::set_field_value(
+                        &mut candidate,
+                        #name,
+                        value,
+                    ) {
+                        return ::std::result::Result::Err(#failure_tokens);
+                    }
+                    match #struct_name::validate_resource(&candidate) {
+                        ::std::result::Result::Ok(()) => ::std::result::Result::Ok(()),
+                        ::std::result::Result::Err(errors) => {
+                            ::std::result::Result::Err(
+                                errors
+                                    .get(#name)
+                                    .and_then(|messages| messages.first())
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("Invalid value for {}", #label)),
+                            )
+                        }
+                    }
+                }
+            }
+        };
+        validate_field_arms.push(validate_arm);
 
         // ---- editable_select_fields() -------------------------------------
         if kind != FieldKind::StringList {
@@ -1637,6 +1836,21 @@ fn expand(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }
 
+                fn field_types() -> ::std::vec::Vec<::admin_core::FieldTypeMeta> {
+                    ::std::vec![#(#field_type_meta_items),*]
+                }
+
+                fn validate_field_value(
+                    &self,
+                    key: &str,
+                    value: &str,
+                ) -> ::std::result::Result<(), ::std::string::String> {
+                    match key {
+                        #(#validate_field_arms)*
+                        _ => ::std::result::Result::Err(format!("Unknown field '{key}'")),
+                    }
+                }
+
                 fn editable_select_fields() -> ::std::vec::Vec<::admin_core::SelectFieldMeta> {
                     ::std::vec![#(#select_meta_items),*]
                 }
@@ -1760,6 +1974,10 @@ mod tests {
         let tokens = expand(&sample_input()).unwrap().to_string();
         assert!(tokens.contains("impl :: admin_core :: AdminResource for Widget"));
         assert!(tokens.contains("fn validate_resource"));
+        assert!(tokens.contains("fn field_types"));
+        assert!(tokens.contains("fn validate_field_value"));
+        assert!(tokens.contains("FieldTypeMeta"));
+        assert!(tokens.contains("FieldType :: Select"));
         assert!(tokens.contains("WidgetGeneratedForm"));
         assert!(tokens.contains("WidgetPage"));
         assert!(tokens.contains("fn parent_id"));
@@ -1801,6 +2019,8 @@ mod tests {
                 pub tags: Vec<String>,
                 #[admin(select = "a:A,b:B")]
                 pub labels: Vec<String>,
+                #[admin(select = "low:Low,high:High")]
+                pub priority: String,
                 #[admin(input = "array")]
                 pub steps: Vec<String>,
                 #[admin(input = "date")]
@@ -1826,6 +2046,15 @@ mod tests {
         assert!(text.contains("DateTimePicker"));
         assert!(text.contains("ColorPicker"));
         assert!(text.contains("ReferenceFieldMeta"));
+        assert!(text.contains("FieldType :: Reference"));
+        assert!(text.contains("FieldType :: StringList"));
+        assert!(text.contains("FieldType :: Boolean"));
+        assert!(text.contains("FieldType :: NullableBoolean"));
+        assert!(text.contains("FieldType :: Select"));
+        assert!(text.contains("FieldType :: Date"));
+        assert!(text.contains("FieldType :: Text"));
+        assert!(text.contains("CivilDate :: try_parse"));
+        assert!(text.contains("Unknown field"));
         assert!(text.contains("id_filter"));
         assert!(text.contains("ReferenceIdFilter :: NonZeroNumber"));
         assert!(text.contains("ReferenceIdFilter :: Number"));
@@ -1914,7 +2143,8 @@ mod tests {
             .expect("valid soft_delete")
             .to_string();
         assert!(rendered.contains("fn supports_soft_delete () -> bool { true }"));
-        assert!(!rendered.contains("key : \"deleted_at\""));
+        assert!(!rendered.contains("ColumnDef { key : \"deleted_at\""));
+        assert!(rendered.contains("FieldTypeMeta { key : \"deleted_at\""));
         assert!(rendered.contains("\"deleted_at\" =>"));
 
         let opt_soft_delete: DeriveInput = syn::parse_quote! {

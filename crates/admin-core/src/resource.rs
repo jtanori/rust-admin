@@ -15,17 +15,41 @@ pub struct ColumnDef {
     pub readonly: bool,
 }
 
+/// Inline-editable field type resolved from `#[derive(AdminResource)]`
+/// reflection metadata (kept separate from [`ColumnDef`] so adding metadata
+/// never changes the 57 existing column literals).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldType {
+    Text,
+    Email,
+    Number,
+    Boolean,
+    NullableBoolean,
+    Date,
+    Select,
+    Reference,
+    StringList,
+    Unsupported,
+}
+
+/// Metadata for one field's [`FieldType`], including hidden fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldTypeMeta {
+    pub key: &'static str,
+    pub field_type: FieldType,
+}
+
 /// Known JSON wire shapes, independent of display and reference hints.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FieldType {
+pub enum SchemaFieldType {
     String,
     Integer,
     Number,
     Boolean,
     RecordId,
-    Array(Box<FieldType>),
-    Nullable(Box<FieldType>),
+    Array(Box<SchemaFieldType>),
+    Nullable(Box<SchemaFieldType>),
 }
 
 /// Static documentation for a field with a known wire shape.
@@ -33,7 +57,7 @@ pub enum FieldType {
 pub struct FieldSchema {
     pub key: &'static str,
     pub label: &'static str,
-    pub kind: FieldType,
+    pub kind: SchemaFieldType,
     pub required: bool,
     pub readonly: bool,
     pub format: Option<&'static str>,
@@ -170,6 +194,23 @@ pub trait AdminResource: Sized + Clone + Send + Sync + 'static {
     /// recycle bin UI is hidden.
     fn supports_soft_delete() -> bool {
         false
+    }
+
+    /// Every field's inline-editor metadata, including hidden fields.
+    /// Hand-written resources default to an empty list; the grid falls back to
+    /// `editable_select_fields()` and then [`FieldType::Text`].
+    fn field_types() -> Vec<FieldTypeMeta> {
+        Vec::new()
+    }
+
+    /// Validates `value` for `key` using the resource's parse and validation
+    /// rules, returning the field-level error message on failure.
+    ///
+    /// The default keeps hand-written resources source-compatible and accepts
+    /// every value; generated resources reuse `validate_resource` for message
+    /// parity with full-form validation.
+    fn validate_field_value(&self, _key: &str, _value: &str) -> Result<(), String> {
+        Ok(())
     }
 }
 
