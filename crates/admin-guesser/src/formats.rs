@@ -15,12 +15,12 @@ pub(crate) fn hint(value: &str) -> Option<FieldFormat> {
 }
 
 fn is_http_url(value: &str) -> bool {
-    let Some(rest) = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"))
-    else {
+    let Some((scheme, rest)) = value.split_once("://") else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     // The WHATWG parser repairs a missing authority separator; don't assign
     // a format hint to a sample that needed that repair.
     !rest.starts_with('/')

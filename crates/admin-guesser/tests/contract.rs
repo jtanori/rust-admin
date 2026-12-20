@@ -115,6 +115,12 @@ fn formats_require_consensus_and_reject_common_false_positives() {
             "http://example.com",
             Some(FieldFormat::Url),
         ),
+        (
+            "HTTPS://example.org/a",
+            "HtTp://example.com",
+            Some(FieldFormat::Url),
+        ),
+        ("HTTPS://example.org/a", "HTTPS:///example.org", None),
         ("https://example.org/a", "https://", None),
         ("https://example.org/a", "https:///example.org", None),
         (
