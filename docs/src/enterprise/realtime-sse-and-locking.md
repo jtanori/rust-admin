@@ -132,7 +132,8 @@ otherwise collapse into one. Bumping `seq` guarantees a wake-up per batch.
 
 Every view switch would open a new `EventSource` and the old spawned task would
 keep running. A single feed owned by the app root avoids the leak and lets the
-telemetry bar show `SSE live` / `offline`.
+telemetry bar and `<TelemetryHud />` (toggle with `⌘.` / `Ctrl+.`) show `SSE live` /
+`offline`, the sequence number, and lagged-frame counts from the shared feed.
 
 ## Collaborative locks
 

@@ -85,6 +85,7 @@ Trunk compiles the crate to WASM, runs the Tailwind hook, and serves
 | Action | Result |
 | :--- | :--- |
 | `⌘K` / `Ctrl+K` | Command palette: navigate, switch role, toggle chaos |
+| `⌘.` / `Ctrl+.` | Toggle the measured Telemetry HUD (rAF FPS/frame time, memory when exposed else `N/A`, SWR cache counters, SSE state) |
 | Double-click a cell | Inline edit; `Enter` commits, `Escape` cancels |
 | Select rows | Floating bulk toolbar (bulk status, export, delete) |
 | `status:Active amount:>5000` in the filter | Structured DSL filtering |

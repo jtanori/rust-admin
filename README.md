@@ -89,9 +89,10 @@ then discovers the mode at boot and shows a real bootstrap/login form with an
 7. **⌘Z / ⌘⇧Z** — time-travel undo/redo with compensating backend updates.
 8. **Tick "Simulate HTTP 500"** — watch the optimistic row and the 5,000-row batch snap back atomically.
 9. **⚙ View** — switch density (the grid re-measures), hide columns, and add real footer aggregates.
-10. **⬆ Import** — paste CSV, map headers to columns, watch read-only columns get refused, then create rows for real.
-11. **Setup** — test/activate a database, create the first admin (session mode), review the RBAC matrix, reseed rows.
-12. **Settings** — `/settings` (sidebar or `⌘K`): manage database connections (test, activate, add a profile) and workspace preferences (accent, density, mutation mode, locale, dark mode) on semantic `--ra-*` tokens.
+10. **⌘. / Ctrl+.** — toggle the measured Telemetry HUD: real rAF FPS/frame time, `performance.memory` when the browser exposes it (else `N/A`), SWR cache counters, and SSE connected/seq/lagged state.
+11. **⬆ Import** — paste CSV, map headers to columns, watch read-only columns get refused, then create rows for real.
+12. **Setup** — test/activate a database, create the first admin (session mode), review the RBAC matrix, reseed rows.
+13. **Settings** — `/settings` (sidebar or `⌘K`): manage database connections (test, activate, add a profile) and workspace preferences (accent, density, mutation mode, locale, dark mode) on semantic `--ra-*` tokens.
 
 ---
 
