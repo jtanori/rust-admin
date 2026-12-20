@@ -3090,6 +3090,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         current_generation,
                         &ids,
                     );
+                    let mut failure_fetch_token = None;
                     if let Some(id) = failed_id.as_ref() {
                         let reconciliation_seq = trash_reconciliation_seq.try_with_value(|seq| {
                             seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
@@ -3104,6 +3105,7 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                         let fetch_token = trash_fetch_seq
                             .try_with_value(|seq| seq.load(Ordering::SeqCst))
                             .unwrap_or(0);
+                        failure_fetch_token = Some(fetch_token);
                         let _ = trash_unavailable_fetch_token.try_set(fetch_token);
                         let _ = trash_unavailable_ids.try_update(|blocked| {
                             blocked.insert(id.clone());
@@ -3189,8 +3191,17 @@ pub fn resource_page<T: AdminResourceView>() -> impl IntoView {
                     // A newer page or search may have opened another
                     // confirmation while this request was in flight. Only the
                     // snapshot that authorized the purge may be invalidated or
-                    // refreshed by this failure.
-                    let authorizing_snapshot_is_current = if let (
+                    // refreshed by this failure. A list read started after the
+                    // refusal owns reconciliation even if it has not published
+                    // yet, so the old failure cannot supersede it here.
+                    let newer_fetch_started = failure_fetch_token.is_some_and(|token| {
+                        trash_fetch_seq
+                            .try_with_value(|current| current.load(Ordering::SeqCst) != token)
+                            .unwrap_or(true)
+                    });
+                    let authorizing_snapshot_is_current = if newer_fetch_started {
+                        false
+                    } else if let (
                         Some(current_generation),
                         Some(current_trash_generation),
                         Some(current_query),
