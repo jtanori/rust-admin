@@ -365,6 +365,8 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         let generation = state.suggestion_generation.get_untracked();
         let improve_token = state.improve_generation.get_untracked() + 1;
         state.improve_generation.set(improve_token);
+        state.is_improving.set(true);
+        state.completion_error.set(None);
         // Capture the text, identity, and context together at dispatch time so
         // the request and result stay tied to this draft.
         let current_value = value.get_untracked();
@@ -372,8 +374,6 @@ pub fn PredictiveTextInput(props: PredictiveTextInputPropsInternal) -> impl Into
         let context_value = context.as_ref().map(|s| s.get_untracked());
 
         async move {
-            state.is_improving.set(true);
-            state.completion_error.set(None);
             let result = request_improvement(
                 provider,
                 current_value.clone(),
