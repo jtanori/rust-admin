@@ -654,23 +654,63 @@ fn active_html_element() -> Option<web_sys::HtmlElement> {
     active.dyn_into::<web_sys::HtmlElement>().ok()
 }
 
-/// Restores the previously focused element when dropped. Stored in a local
-/// `StoredValue` owner slot so both normal deactivation and component disposal
-/// run the restore; `restore` consumes the element so focus is restored once.
 #[cfg(target_arch = "wasm32")]
-#[derive(Default)]
+fn remaining_tour_tooltip(own_tour_id: &str) -> Option<web_sys::HtmlElement> {
+    let document = web_sys::window()?.document()?;
+    let list = document
+        .query_selector_all(r#"[data-guided-tour="open"]"#)
+        .ok()?;
+    let mut candidate: Option<web_sys::Element> = None;
+    for index in 0..list.length() {
+        let Some(node) = list.item(index) else {
+            continue;
+        };
+        let Ok(element) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        if element.get_attribute("data-guided-tour-id").as_deref() == Some(own_tour_id) {
+            continue;
+        }
+        candidate = Some(element);
+    }
+    candidate?
+        .query_selector(r#"[data-guided-tour-tooltip="true"]"#)
+        .ok()
+        .flatten()?
+        .dyn_into::<web_sys::HtmlElement>()
+        .ok()
+}
+
+/// Restores focus when the tour deactivates or is disposed. If another tour is
+/// still open (this tour was covered), focus moves to that tour's tooltip
+/// instead of the page element behind it. `restore` consumes the element so
+/// focus is restored once.
+#[cfg(target_arch = "wasm32")]
 struct FocusRestoreGuard {
+    tour_id: String,
     element: Option<web_sys::HtmlElement>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl FocusRestoreGuard {
+    fn new(tour_id: String) -> Self {
+        Self {
+            tour_id,
+            element: None,
+        }
+    }
+
     fn capture(&mut self) {
         self.element = active_html_element();
     }
 
     fn restore(&mut self) {
-        if let Some(element) = self.element.take() {
+        let Some(element) = self.element.take() else {
+            return;
+        };
+        if let Some(tooltip) = remaining_tour_tooltip(&self.tour_id) {
+            let _ = tooltip.focus();
+        } else {
             let _ = element.focus();
         }
     }
@@ -802,7 +842,7 @@ pub fn GuidedTourOverlay(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let focus_restore = StoredValue::new_local(FocusRestoreGuard::default());
+        let focus_restore = StoredValue::new_local(FocusRestoreGuard::new(tour_id.get_value()));
         let key_listener = StoredValue::new_local(Option::<WindowKeyListener>::None);
         let listeners = StoredValue::new_local(Option::<TourListeners>::None);
 

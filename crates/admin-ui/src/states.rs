@@ -650,10 +650,8 @@ fn has_higher_overlay() -> bool {
     web_sys::window()
         .and_then(|win| win.document())
         .and_then(|doc| {
-            doc.query_selector(
-                r#"[data-command-palette="open"], [role="alertdialog"][aria-modal="true"], [data-guided-tour="open"]"#,
-            )
-            .ok()
+            doc.query_selector(r#"[data-command-palette="open"], [data-guided-tour="open"]"#)
+                .ok()
         })
         .flatten()
         .is_some()
