@@ -178,6 +178,60 @@ persist_saved_views("rust-admin:views:customers", &views.get_untracked());
 The bar ships with defaults (`All`, `Active`, `Pending`, `High Value > $50k`);
 custom presets are appended and persisted. `on_delete_view` removes one.
 
+## Guided tour overlay
+
+`<GuidedTourOverlay />` walks new users through selector-bound steps with a
+spotlight cutout, clamped tooltip, focus trap, and `localStorage` progress
+persistence. No third-party tour library is required.
+
+```rust
+use admin_ui::{GuidedTourOverlay, TourCloseReason, TourPlacement, TourStep};
+
+let steps = vec![
+    TourStep::new("nav", "[data-tour=\"nav\"]", "Navigate", "Switch resources here.")
+        .placement(TourPlacement::Right),
+    TourStep::new("grid", "[data-tour=\"grid\"]", "Grid", "Sort and edit inline."),
+];
+
+view! {
+    <GuidedTourOverlay
+        steps=steps
+        is_open=move || tour_open.get()
+        on_close=move |reason: TourCloseReason| {
+            if reason == TourCloseReason::Completed {
+                // Show a completion toast or update onboarding state.
+            }
+            set_tour_open.set(false);
+        }
+    />
+}
+```
+
+- **Selectors and fallback:** each step queries its `selector` on the DOM,
+  scrolls the target into view, and measures its bounding rect. When the target
+  is missing or has zero area, the step still renders centered with a
+  `tour.target_missing` note instead of pointing at another element. Scroll and
+  resize events (capture phase) keep the spotlight aligned.
+- **Placement:** `TourPlacement::Auto` tries bottom, top, right, then left.
+  Explicit placements flip to the opposite side when clipped, and the tooltip is
+  always clamped inside the viewport margins (`12px`).
+- **Focus and keyboard:** the overlay is modal (`role="dialog"`,
+  `aria-modal="true"`), marks itself with `data-dialog-open="true"` and
+  `data-guided-tour="open"` so existing sheets/menus treat it as a higher
+  overlay, traps `Tab`/`Shift+Tab` inside the tooltip, closes with `Skipped` on
+  `Escape` or Skip, and restores focus to the previously focused element on
+  close.
+- **Persistence:** completed steps, finished, and skipped flags are stored
+  best-effort under `rust-admin:guided-tour:v1` (override with `storage_key`).
+  Progress is decoded with a version probe; malformed/unsupported entries do
+  not trap the user, and an unsupported newer version is never overwritten.
+  `is_tour_completed(key)` reports whether the tour finished or was skipped.
+- **Labels:** default labels resolve through `I18nController` (`action.back`,
+  `action.next`, `action.skip`, `action.finish`, `tour.step_progress`,
+  `tour.target_missing`); override any of them via `labels=TourLabels { .. }`.
+  Mount standalone without an `I18nProvider`? Labels fall back to an
+  unpersisted en-US controller.
+
 ## Time-travel undo
 
 Unlike a timer-based "undo window", Rust-Admin keeps reversible snapshots:
