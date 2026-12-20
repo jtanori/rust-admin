@@ -98,6 +98,13 @@ pub fn recycle_bin_purge_scope(
     }
 }
 
+/// Only unavailable IDs present on the published page constrain bulk purge.
+/// Failed IDs retained for another query must not disable unrelated rows.
+fn has_unavailable_rows<T: AdminResource>(rows: &[T], unavailable_ids: &HashSet<RecordId>) -> bool {
+    rows.iter()
+        .any(|row| unavailable_ids.contains(&row.record_id()))
+}
+
 const PREFERRED_LABEL_KEYS: [&str; 6] = [
     "name",
     "title",
@@ -240,7 +247,10 @@ where
                                     || loading.get()
                                     || rows.with(Vec::is_empty)
                                     || busy_ids.with(|ids| !ids.is_empty())
-                                    || unavailable_ids.with(|ids| !ids.is_empty())
+                                    || rows.with(|rows| {
+                                        unavailable_ids
+                                            .with(|ids| has_unavailable_rows(rows, ids))
+                                    })
                                     || actions_blocked.and_then(|signal| signal.get()).is_some()
                             })
                             on_click=Callback::new(move |_| on_purge_all.run(()))
@@ -600,5 +610,25 @@ mod tests {
             recycle_bin_purge_scope(&searched, 20, 25),
             RecycleBinPurgeScope::CurrentPage
         );
+    }
+
+    #[test]
+    fn unavailable_ids_only_constrain_matching_published_rows() {
+        let rows = vec![
+            Item {
+                id: 1,
+                name: "one".into(),
+                code: "1".into(),
+            },
+            Item {
+                id: 2,
+                name: "two".into(),
+                code: "2".into(),
+            },
+        ];
+        let unrelated = HashSet::from([RecordId::Number(99)]);
+        assert!(!has_unavailable_rows(&rows, &unrelated));
+        let matching = HashSet::from([RecordId::Number(2)]);
+        assert!(has_unavailable_rows(&rows, &matching));
     }
 }
