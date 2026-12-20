@@ -1,5 +1,5 @@
 use admin_core::{
-    typed_openapi_document, AdminResource, ColumnDef, FieldSchema, FieldType, RecordId,
+    typed_openapi_document, AdminResource, ColumnDef, FieldSchema, SchemaFieldType, RecordId,
     TypedResourceDocumentation,
 };
 use admin_guesser::{import_openapi, Evidence, FieldFormat, FieldKind};
@@ -42,7 +42,7 @@ impl AdminResource for Customer {
             FieldSchema {
                 key: "id",
                 label: "ID",
-                kind: FieldType::Integer,
+                kind: SchemaFieldType::Integer,
                 required: true,
                 readonly: true,
                 format: None,
@@ -52,7 +52,7 @@ impl AdminResource for Customer {
             FieldSchema {
                 key: "email",
                 label: "Email address",
-                kind: FieldType::String,
+                kind: SchemaFieldType::String,
                 required: true,
                 readonly: false,
                 format: Some("email"),
