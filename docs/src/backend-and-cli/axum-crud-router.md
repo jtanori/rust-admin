@@ -352,3 +352,9 @@ properties. Untyped manual resources continue to publish `x-rust-admin-columns`
 without guessed properties. Objects remain open; the catalog is not an
 exhaustive validation schema. Manual resources can opt in via
 `AdminResource::field_schemas()`.
+
+`_admin` is reserved for control-plane routes, including resource names under
+`_admin/`. Rename any resource using that namespace before registering it.
+Declared select options describe the intended values in the admin UI; the
+catalog does not add validation to the CRUD handlers or prove that stored data
+conforms to those options.
