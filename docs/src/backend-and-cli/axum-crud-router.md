@@ -351,7 +351,9 @@ fields with unknown wire types or Serde overrides are not declared as typed
 properties. Untyped manual resources continue to publish `x-rust-admin-columns`
 without guessed properties. Objects remain open; the catalog is not an
 exhaustive validation schema. Manual resources can opt in via
-`AdminResource::field_schemas()`.
+`AdminResource::field_schemas()`. To document the framework's mixed
+string/integer ID type on a derived field, spell it `::admin_core::RecordId`;
+the derive cannot resolve whether a bare `RecordId` names that type.
 
 `_admin` is reserved for control-plane routes, including resource names under
 `_admin/`. Rename any resource using that namespace before registering it.

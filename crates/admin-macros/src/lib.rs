@@ -267,7 +267,8 @@ fn wire_type_ident(ty: &Type) -> Option<String> {
         .collect();
     let path: Vec<_> = segments.iter().map(String::as_str).collect();
     match path.as_slice() {
-        [_] if ty.path.leading_colon.is_none() => {}
+        // Unlike prelude types, bare RecordId has no standard meaning.
+        [name] if *name != "RecordId" && ty.path.leading_colon.is_none() => {}
         ["std" | "core", "primitive", _]
         | ["std" | "alloc", "string", "String"]
         | ["std" | "alloc", "vec", "Vec"]
@@ -1962,7 +1963,9 @@ mod wire_schema_tests {
                 #[admin(required, select = "a:A,b:B")]
                 choice: Option<String>,
                 #[admin(reference = "widgets")]
-                widget: RecordId,
+                widget: ::admin_core::RecordId,
+                #[admin(readonly)]
+                shadowed_id: RecordId,
                 #[admin(hidden)]
                 secret: String,
                 #[serde(with = "custom")]
@@ -1988,7 +1991,7 @@ mod wire_schema_tests {
         ] {
             assert!(fields.contains(known), "missing {known}: {fields}");
         }
-        for omitted in ["secret", "custom_wire", "unknown"] {
+        for omitted in ["secret", "custom_wire", "unknown", "shadowed_id"] {
             assert!(!fields.contains(omitted), "unexpected {omitted}: {fields}");
         }
     }
@@ -1996,6 +1999,8 @@ mod wire_schema_tests {
     #[test]
     fn qualified_wire_types_must_use_known_paths() {
         for ty in [
+            "RecordId",
+            "Option<RecordId>",
             "domain::RecordId",
             "domain::Option<String>",
             "Vec<domain::String>",

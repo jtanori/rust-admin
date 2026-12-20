@@ -30,7 +30,7 @@ pub struct Ticket {
     pub org_id: Option<String>,
 
     #[admin(label = "Parent Ticket", reference = "tickets")]
-    pub parent_ticket: Option<RecordId>,
+    pub parent_ticket: Option<::admin_core::RecordId>,
 
     #[admin(label = "Escalated")]
     pub escalated: bool,
