@@ -175,8 +175,9 @@ fn epoch_drift_needs_invalidation(
 
 /// Return only exact IDs whose single-row operation definitively reported a
 /// missing/conflicting recycle-bin row. A newer snapshot must already match the
-/// live source, and an epoch switch is not treated as the same source. Bulk
-/// errors do not identify which individual rows failed, so they return no IDs.
+/// live source generation, and an epoch or revision switch is not treated as
+/// the same source. Bulk errors do not identify which individual rows failed,
+/// so they return no IDs.
 fn definite_missing_ids(
     is_single: bool,
     error: &DataError,
@@ -192,7 +193,7 @@ fn definite_missing_ids(
     let Some(current) = current else {
         return Vec::new();
     };
-    if current_trash != Some(current) || current.source_epoch != expected.source_epoch {
+    if current_trash != Some(current) || current != expected {
         return Vec::new();
     }
     requested
@@ -5903,7 +5904,7 @@ mod tests {
     }
 
     #[test]
-    fn definite_missing_rows_are_exact_single_ids_on_the_same_epoch() {
+    fn definite_missing_rows_are_exact_single_ids_on_the_same_source_generation() {
         use admin_core::{DataError, RecordId};
 
         let expected = ListGeneration {
@@ -5993,6 +5994,22 @@ mod tests {
                 revision: 8,
             }),
             Some(expected),
+            &requested,
+            &loaded,
+        )
+        .is_empty());
+        assert!(definite_missing_ids(
+            true,
+            &DataError::NotFound("missing".into()),
+            expected,
+            Some(ListGeneration {
+                source_epoch: 2,
+                revision: 8,
+            }),
+            Some(ListGeneration {
+                source_epoch: 2,
+                revision: 8,
+            }),
             &requested,
             &loaded,
         )
