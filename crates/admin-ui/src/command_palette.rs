@@ -86,6 +86,15 @@ fn next_selection(current: usize, len: usize, delta: isize) -> usize {
     (current as isize + delta).rem_euclid(len as isize) as usize
 }
 
+/// Clamps a selection index into the valid range for `len` entries.
+fn clamp_selection(current: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        current.min(len - 1)
+    }
+}
+
 /// Resolves the unified palette index to either a local command or a federated
 /// result. Local commands come first, followed by federated results in group
 /// order.
@@ -291,6 +300,14 @@ pub fn CommandPalette(
         set_selected_idx.set(0);
     });
 
+    // Keep the selection valid when local filtering or federated results
+    // change (e.g. caller changes invalidate results while the query stays the
+    // same).
+    Effect::new(move |_| {
+        let total = filtered.with(Vec::len) + flat_results.with(Vec::len);
+        set_selected_idx.update(|idx| *idx = clamp_selection(*idx, total));
+    });
+
     Effect::new(move |_| {
         if is_open.get() {
             set_query.set(String::new());
@@ -332,7 +349,7 @@ pub fn CommandPalette(
         set_federated_groups.set(Vec::new());
         set_search_status.set(FederatedSearchStatus::Loading);
 
-        leptos::task::spawn_local(async move {
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
             if search_debounce_ms > 0 {
                 gloo_timers::future::TimeoutFuture::new(search_debounce_ms).await;
             }
@@ -730,6 +747,15 @@ mod tests {
         // Out-of-range indices recover inside the list.
         assert_eq!(next_selection(5, 3, 1), 0);
         assert_eq!(next_selection(5, 3, -1), 1);
+    }
+
+    #[test]
+    fn selection_is_clamped_when_entries_invalidate() {
+        assert_eq!(clamp_selection(3, 4), 3);
+        assert_eq!(clamp_selection(3, 2), 1);
+        assert_eq!(clamp_selection(3, 1), 0);
+        assert_eq!(clamp_selection(3, 0), 0);
+        assert_eq!(clamp_selection(0, 0), 0);
     }
 
     #[test]

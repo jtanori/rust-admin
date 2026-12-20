@@ -14,6 +14,7 @@ use crate::AuthGuard;
 use admin_core::{
     filter_search_results, group_search_results, Role, SearchAccessPolicy, SearchCaller,
     SearchError, SearchRequest, SearchResult, SharedSearchProvider, DEFAULT_SEARCH_LIMIT,
+    MAX_SEARCH_LIMIT,
 };
 use axum::{
     extract::{Query, State},
@@ -140,11 +141,19 @@ pub async fn search(
         limit: Some(query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT)),
     }
     .normalized();
-    let limit = request.effective_limit();
+    let response_limit = request.effective_limit();
+    // Ask the provider for the full candidate window, then apply authorization
+    // and only afterwards truncate to the caller's requested limit. Passing the
+    // small response limit to the provider could let denied matches consume it
+    // and hide allowed results.
+    let provider_request = SearchRequest {
+        limit: Some(MAX_SEARCH_LIMIT),
+        ..request
+    };
 
     let results = state
         .provider
-        .search(request, caller.clone())
+        .search(provider_request, caller.clone())
         .await
         .map_err(error_response)?;
 
@@ -153,7 +162,7 @@ pub async fn search(
     let filtered: Vec<SearchResult> =
         filter_search_results(results, &caller, state.policy.as_ref())
             .into_iter()
-            .take(limit)
+            .take(response_limit)
             .collect();
     let grouped = group_search_results(filtered.clone(), &HashMap::new());
 
@@ -363,7 +372,10 @@ mod tests {
         assert_eq!(json["total"], 1);
 
         let capture = provider.capture.lock().unwrap();
-        assert_eq!(capture.request.as_ref().unwrap().limit, Some(1));
+        assert_eq!(
+            capture.request.as_ref().unwrap().limit,
+            Some(admin_core::MAX_SEARCH_LIMIT)
+        );
     }
 
     #[tokio::test]
@@ -502,6 +514,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn authorization_runs_before_response_limit() {
+        let provider: SharedSearchProvider = Arc::new(
+            admin_core::InMemorySearchProvider::new()
+                .with_result(result("billing", 1, "Acme billing"))
+                .with_result(result("customers", 2, "Acme customer")),
+        );
+        let policy = Arc::new(RoleSearchPolicy::new().deny_resource(Role::Viewer, "billing"));
+        let app = search_router(AuthGuard::development(), provider, policy);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/_admin/search?q=acme&limit=1")
+                    .header("x-admin-role", "Viewer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["results"][0]["resource"], "customers");
+        assert_eq!(json["results"][0]["id"], 2);
     }
 
     #[tokio::test]
