@@ -126,7 +126,7 @@ The map is reactive: switching roles recomputes visibility and breadcrumbs in th
 same pass. This is a **convenience only** — the backend remains authoritative for
 every request. A user who types a hidden URL is still rendered the page; the API
 rejects the request. The filtering exists to avoid dead ends, not to enforce
-access. Use [`EnterprisePolicy`](enterprise/rbac-and-abac-policies.md) for
+access. Use [`EnterprisePolicy`](../enterprise/rbac-and-abac-policies.md) for
 enforcement, and issue #57 for the policy engine that will produce this map
 automatically.
 
