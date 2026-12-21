@@ -139,6 +139,107 @@ The new resource is now a full page: grid, Kanban (if it has a select field), tr
 (if it has a `parent`), generated form, bulk actions, exports, revisions and audit
 logging.
 
+## Inferring a resource from data (`cargo admin infer`)
+
+`cargo admin infer resource <name>` writes the module for you from data you
+already have, instead of a field list you type by hand. It reads only: it never
+registers a resource, patches workspace files, fetches pagination, or infers
+write permission. Treat the output as a reviewed starting point.
+
+```bash
+# JSON sample: a record array, a single record, or a {"data": [...]} envelope
+cargo run -p admin-cli -- infer resource customers \
+  --sample crates/admin-cli/tests/fixtures/customers.sample.json --dry-run
+
+# OpenAPI 3.0/3.1 JSON document (the resource is selected by name)
+cargo run -p admin-cli -- infer resource invoices \
+  --schema crates/admin-cli/tests/fixtures/invoices.openapi.json --dry-run
+
+# A running local API (plain http)
+cargo run -p admin-cli -- infer resource invoices \
+  --api http://localhost:3000 --dry-run
+
+# Publish the module; an existing file is never replaced without --force
+cargo run -p admin-cli -- infer resource customers \
+  --sample samples/customers.json --generate --out crates/app/src/customers.rs
+```
+
+| Flag | Purpose |
+| :--- | :--- |
+| `--sample <file>` | JSON sample: record array, single record, or `{"data": [...]}` |
+| `--schema <file>` | OpenAPI 3.0/3.1 JSON document |
+| `--api <base-url>` | Reads `GET {base}/api/<name>` |
+| `--dry-run` | Print the module on stdout; write nothing |
+| `--generate` | Write the module to `--out` (atomic, no-clobber) |
+| `--out <file>` | Destination for `--generate` |
+| `--force` | Replace the `--out` file (generate mode only) |
+| `--id-field <key>` | Identity field when it is not the conventional `id` |
+
+Exactly one input source and exactly one output mode are required; `--out` and
+`--force` are rejected outside generate mode. Dry-run prints **only** source on
+stdout, every diagnostic goes to stderr, usage errors exit `2` and failures exit
+`1`.
+
+Because descriptors are data-only, `--api` is a thin reader, not a client: one
+`GET`, no redirects, no credentials, no pagination, a 5 s connect timeout, a 10 s
+read/write timeout, and a 4 MiB response cap (8 MiB for `--sample`/`--schema`).
+It speaks plain HTTP; `https://` bases are refused with a message pointing at
+`--sample`/`--schema`, because this build carries no TLS stack. Fetch the JSON
+with another tool and pass the file instead.
+
+### What the generator refuses to guess
+
+| Situation | Behaviour |
+| :--- | :--- |
+| No `id` and no `--id-field` | Error listing the available keys; an ID is never synthesized |
+| ID that is not a non-negative JSON integer or a string | Error (the derive's `record_id()` accepts `u64`/`String`) |
+| Sampling a record with a null or missing ID | Error |
+| Integer outside `i64` / number that is not a finite `f64` | Error rather than a silent narrowing |
+| Key that normalizes to a Rust keyword (`type`), starts with a digit, or collides with another key | Error with the key names |
+| Nullable array (`Option<Vec<_>>`) | Error — `field_value()` needs `Display` |
+| Nullable enum (`select` + `Option<String>`) | Error — the generated form requires a plain `String` |
+| Enum on a non-string field | Error — `select` is only rendered for `String`/`Vec<String>` |
+
+Everything else is emitted with a warning when a hint cannot survive the derive:
+nullable scalars become `Option<T>` (display-only in the generated form), mixed
+or undescribed shapes become `::serde_json::Value`, a `date-time` hint renders a
+date-time picker but publishes no `FieldSchema::format`, and reference targets are
+kept only for `String`/`u64` fields.
+
+### Faithfulness notes
+
+* `required` comes only from declarations (OpenAPI `required`), never from
+  sample absence, and is omitted when the field is nullable or missing from the
+  sample.
+* Nulls observed in a sample or declared nullable produce `Option<T>`; keys
+  missing from some records get `#[serde(default)]` so those payloads still
+  deserialize.
+* Wire keys are preserved. A key that is not a plain snake_case identifier (for
+  example `customerEmail`) becomes `customer_email` with
+  `#[serde(rename = "customerEmail")]`. The derive keys columns by the Rust
+  identifier and omits `#[serde]`-annotated fields from `field_schemas()`, so
+  server-side sort/search must use the wire key and the typed OpenAPI entry is
+  absent. That limitation predates the generator and is warned about once per
+  affected field.
+* The route (`#[admin(resource = ...)]`) is the kebab-case form of `<name>`
+  verbatim — no pluralization, because a resource name read from an API path is
+  usually already plural.
+
+### Verified output
+
+`crates/admin-cli/tests/fixtures/` holds the sample input, the OpenAPI input and
+the exact generated modules. `crates/admin-cli/tests/inferred_module_compiles.rs`
+compiles those modules against the real derive and asserts the wire keys,
+identity, columns and schema boundary at runtime; a unit test fails if the
+generator output drifts from the fixtures.
+
+```bash
+# Regenerate after an intentional generator change
+cargo run -p admin-cli -- infer resource customers \
+  --sample crates/admin-cli/tests/fixtures/customers.sample.json --dry-run \
+  > crates/admin-cli/tests/fixtures/generated_customers.rs
+```
+
 ## Tests
 
 ```bash
@@ -147,7 +248,10 @@ cargo test -p admin-cli
 
 Covers: field parsing (including parenthesised selects), `min_length`, automatic
 `id`, snake-casing, code generation, and patcher idempotency against temporary
-files.
+files. `infer` additionally covers argument validation, source adapters and
+envelopes, bounded/failed fetches against a loopback server, identity selection,
+keyword and collision rejection, atomic no-clobber publishing, codegen snapshots,
+and compile-level verification of the checked-in generated modules.
 
 ---
 

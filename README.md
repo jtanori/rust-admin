@@ -26,7 +26,7 @@
 | `admin-db` | `StorageBackend<T>` over in-memory, SQLite and PostgreSQL, connection registry with real probes and live backend switching |
 | `admin-sqlx` | SQL-injection-proof `QueryBuilder` statements for PostgreSQL and SQLite (column whitelisting), plus MongoDB/Firestore query translators |
 | `admin-dashboard` | Pure-Rust SVG area charts, sparklines, KPI cards, distribution bars |
-| `admin-cli` | `cargo admin new resource <Name>` scaffolding in milliseconds |
+| `admin-cli` | `cargo admin new resource <Name>` scaffolding, plus `cargo admin infer` codegen from samples, OpenAPI, or a live API |
 
 Examples:
 
@@ -211,6 +211,7 @@ cargo test --release -p admin-core --test export_bench -- --nocapture
 | `ra-relationships` | `DataLoader<T>` + `reference_field` (batched, no N+1) |
 | `ra-enterprise` bulk actions | `BulkActionToolbar` + `/batch-update` + `/batch-delete` |
 | CLI scaffolding | `cargo admin new resource Invoice --fields "…"` |
+| Codegen from data | `cargo admin infer resource Invoice --sample rows.json --dry-run` |
 
 ---
 
