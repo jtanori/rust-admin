@@ -480,10 +480,11 @@ sandbox used to offer no way to do the latter: no browser is preinstalled, `apt`
 cannot reach `deb.debian.org`, and Playwright's download host is blocked. The npm
 registry — which *is* on the allowlist — carries a self-contained build:
 `@sparticuz/chromium` ships the Chromium binary **plus** the NSS/NSPR/Expat shared
-objects it links against, so no system libraries are needed beyond glibc.
+objects it links against, so nothing has to be installed beyond the glibc and
+libgcc runtime this image already has.
 
 ```bash
-# From the repo root. Provisions ~74 MB into /tmp and exports what you need.
+# From the repo root. ~76 MB download, ~320 MB on disk in /tmp; exports what you need.
 eval "$(./scripts/sandbox_browser.sh --env)"   # LD_LIBRARY_PATH + CHROMIUM_PATH
 "$CHROMIUM_PATH" --version                     # Chromium 158.0.8127.0
 ```
@@ -492,16 +493,19 @@ What the script does, and why each step is necessary:
 
 | Step | Detail |
 | :--- | :--- |
-| Package | `@sparticuz/chromium` (verified: `158.0.1`) + `puppeteer-core` (verified: `26`) from `registry.npmjs.org` |
+| Package | `@sparticuz/chromium` (verified: `158.0.1`) + `puppeteer-core` (verified: `26`) from `registry.npmjs.org` — ~76 MB downloaded, ~320 MB on disk once the binary is decoded |
 | Binary | `bin/chromium.br` — Brotli-compressed headless Chromium; decompressed with node's `zlib.brotliDecompressSync` (there is no `brotli` CLI here) |
-| Libraries | `bin/al2023.tar.br` → `libnss3`, `libnssutil3`, `libnspr4`, `libplc4`, `libplds4`, `libsoftokn3`, `libfreebl3`, `libexpat` (Amazon Linux 2023 build; runs fine on this Debian 12 image) |
+| Libraries | `bin/al2023.tar.br` → `libnss3`, `libnssutil3`, `libnspr4`, `libplc4`, `libplds4`, `libsoftokn3`, `libfreebl3`, `libfreeblpriv3`, `libexpat` (Amazon Linux 2023 build; runs fine on this Debian 12 image). The directory is *discovered* by locating `libnss3.so`, because the archive's internal layout is not a stable contract |
 | `LD_LIBRARY_PATH` | Without it the binary dies with `libnspr4.so: cannot open shared object file` — this is the one step people get wrong |
-| Guard | The script fails unless `ldd` reports **0** missing libraries *and* `--version` runs |
-| Location | `$BROWSER_DIR`, default `/tmp/rust-admin-browser` — outside the repo, **not persisted** across sandbox snapshots |
-| Idempotent | A warm directory is a ~0 s no-op; `--force` reinstalls; a system Chrome/Chromium on `PATH` wins and nothing is downloaded |
+| Guard | `--version` must always run, and when `ldd` is available it must report **0** missing libraries (if `ldd` is absent or silent, the script says so instead of pretending it checked) — a broken install is never reported as ready |
+| Location | `$BROWSER_DIR`, default `/tmp/rust-admin-browser` — outside the repo, **not persisted** across sandbox snapshots, and **owned by the script**: it drops a `.sandbox-browser-dir` marker and refuses to install into a non-empty directory it did not create, so a mistyped `BROWSER_DIR` cannot rewrite another project's `package.json` |
+| Idempotent | A warm directory is a ~0 s no-op; `--force` reinstalls; a **working** system Chrome/Chromium on `PATH` wins and nothing is downloaded (one that fails `--version` is ignored with a note) |
 
 Drive it with `puppeteer-core` (a pure-JS client — no browser download, unlike the
-`puppeteer` package):
+`puppeteer` package). It requires an explicit `executablePath`: `puppeteer-core`
+does **not** read `PUPPETEER_EXECUTABLE_PATH`, so pass `process.env.CHROMIUM_PATH`
+as below — and `NODE_PATH` only affects CommonJS, which is why the example ends in
+`.cjs`:
 
 ```js
 // /tmp/probe.cjs  (CommonJS so NODE_PATH applies; ESM ignores it)
@@ -554,7 +558,8 @@ renders `Workspace / Sales / Orders`, and clicking `CATALOG` collapses it while
 * `bin/fonts.tar.br` and `bin/swiftshader.tar.br` are not extracted: fonts only
   matter for pixel-accurate screenshots, swiftshader only for WebGL.
 * Nothing here is persisted: the binary and the driver live in `/tmp`, so re-run
-  the script in every new sandbox session (~30 s cold, ~0 s warm).
+  the script in every new sandbox session (measured: ~8 s cold with an empty npm
+  cache, ~0 s warm). Budget the ~320 MB on disk when `/tmp` is small.
 * **There is no CI job and deliberately no committed smoke test.** A script that
   needs a locally provisioned browser would never run in CI, and a test that never
   runs is worse than no test. What belongs in the repo are the pure helpers the

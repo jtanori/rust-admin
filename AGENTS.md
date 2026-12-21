@@ -46,7 +46,7 @@ Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolc
 | `cargo metadata --no-deps --offline` | ✅ |
 | `cargo check/test/clippy --workspace` | ✅ **once the bootstrap has fetched `origin/sandbox-vendor`** (it exists on `main`; see below) — run the bootstrap, then add `--offline`. Without the branch ❌: `Cargo.lock` needs 336 crates from crates.io → `SSL connect error`. |
 | `trunk build` / `trunk serve`, `mdbook build docs`, `cargo nextest` | ✅ with the branch (`bin.tar.gz` supplies `trunk` 0.22.2, `wasm-bindgen` 0.2.130, `wasm-bindgen-test-runner`, `mdbook` 0.5.4, `cargo-nextest` 0.9.152); otherwise ❌ — not installable here (crates.io + GitHub releases blocked) |
-| Look at a rendered page / verify UI behaviour | ✅ via npm: `eval "$(./scripts/sandbox_browser.sh --env)"` provisions Chromium 158 + `puppeteer-core` (~74 MB in `/tmp`, not persisted, ~30 s cold). Not available in CI — no browser job exists. |
+| Look at a rendered page / verify UI behaviour | ✅ via npm: `eval "$(./scripts/sandbox_browser.sh --env)"` provisions Chromium 158 + `puppeteer-core` (~76 MB download / ~320 MB on disk in `/tmp`, not persisted; ~8 s cold, ~0 s warm). Not available in CI — no browser job exists. |
 | `scripts/verify.sh` (the acceptance gate) | ✅ **in-sandbox, offline**, after the bootstrap fetched `sandbox-vendor` (`CARGO_NET_OFFLINE=true ./scripts/verify.sh`): fmt → clippy → test → wasm32 check → `mdbook build docs` (mdbook is skipped with a note if not on `PATH`). CI (`.github/workflows/ci.yml`) also runs it on `ubuntu-latest`, plus a dedicated `mdbook build` job. |
 
 ### Vendored crates and prebuilt tools (optional `sandbox-vendor` branch)
