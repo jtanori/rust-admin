@@ -560,9 +560,11 @@ renders `Workspace / Sales / Orders`, and clicking `CATALOG` collapses it while
 * Nothing here is persisted: the binary and the driver live in `/tmp`, so re-run
   the script in every new sandbox session (measured: ~8 s cold with an empty npm
   cache, ~0 s warm). Budget the ~320 MB on disk when `/tmp` is small.
-* **There is no CI job and deliberately no committed smoke test.** A script that
-  needs a locally provisioned browser would never run in CI, and a test that never
-  runs is worse than no test. What belongs in the repo are the pure helpers the
+* **There is no CI job and deliberately no committed browser smoke test.** A
+  script that needs a locally provisioned browser would never run in CI, and a
+  test that never runs is worse than no test. (The provisioning script *itself* is
+  covered by `scripts/check_scripts.sh` — syntax plus its refusals — because those
+  checks need no browser and run in the acceptance gate.) What belongs in the repo are the pure helpers the
   checks would drive (for `admin-ui` that is `navigation.rs`, `breadcrumbs.rs`,
   etc.); the browser is for *verifying* them by hand. The better long-term home for
   component behaviour is the `wasm-bindgen-test` harness tracked in #110 — a
@@ -597,7 +599,7 @@ We checked the obvious bypasses; none work **from inside the sandbox**:
 **The one exception is the pre-provisioned vendor branch** (§2.9): a
 `sandbox-vendor` branch is delivered over **git**, which is allowed. If that
 branch is absent, the acceptance gate (`scripts/verify.sh`: fmt → clippy → test →
-wasm check → `mdbook build docs`) cannot be run end-to-end in this sandbox — say so explicitly rather
+wasm check → shell scripts → `mdbook build docs`) cannot be run end-to-end in this sandbox — say so explicitly rather
 than pretending a check passed. If the branch exists and the bootstrap has
 pulled it, fmt/clippy/test can run with `--offline`; the wasm check
 (`cargo check -p crm-demo --target wasm32-unknown-unknown`) can too, and so can
@@ -615,8 +617,8 @@ pulled it, fmt/clippy/test can run with `--offline`; the wasm check
 Revalidated on 2026-12-17 against this checkout's `Cargo.lock` and
 `sandbox-vendor` tip `a76f7eb`: `cargo fmt --all --check` is **clean** (0
 hunks), and `CARGO_NET_OFFLINE=true ./scripts/verify.sh` passes end-to-end
-(fmt → clippy `-D warnings` → workspace tests → wasm32 check → `mdbook build
-docs`). The phase-0 audit's additional `cargo metadata --locked --no-deps` and
+(fmt → clippy `-D warnings` → workspace tests → wasm32 check → shell scripts →
+`mdbook build docs`). The phase-0 audit's additional `cargo metadata --locked --no-deps` and
 `cargo check --locked --workspace --all-targets` passed too. Treat these as the
 known-green baseline for this snapshot; investigate failures after local edits.
 CI (`.github/workflows/ci.yml`) runs the same gate plus a dedicated `mdbook

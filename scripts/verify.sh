@@ -17,6 +17,9 @@ cargo test --workspace
 echo "▶ wasm32 check"
 cargo check --target wasm32-unknown-unknown -p crm-demo
 
+echo "▶ shell scripts"
+./scripts/check_scripts.sh
+
 if command -v mdbook >/dev/null 2>&1; then
   echo "▶ mdbook build docs"
   mdbook build docs

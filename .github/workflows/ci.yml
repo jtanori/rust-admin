@@ -36,6 +36,11 @@ jobs:
       - name: WASM type-check
         run: cargo check --target wasm32-unknown-unknown -p crm-demo
 
+      # Syntax of every scripts/*.sh plus the sandbox_browser.sh refusals. No
+      # network and no browser: this takes well under a second (issue #117).
+      - name: Shell scripts
+        run: ./scripts/check_scripts.sh
+
   wasm:
     name: trunk build
     runs-on: ubuntu-latest

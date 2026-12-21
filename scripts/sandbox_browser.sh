@@ -61,6 +61,10 @@
 #   * Version resolution: @sparticuz/chromium tracks upstream Chromium releases, so
 #     anything reasonably current works; the default below is the pair verified on
 #     2026-12-21.
+#   * SANDBOX_BROWSER_IGNORE_SYSTEM=1 skips the system-browser shortcut, so the
+#     refusal and export checks in scripts/check_scripts.sh are not masked by a
+#     Chrome/Chromium that happens to be installed on the machine (CI images have
+#     one).
 set -euo pipefail
 
 BROWSER_DIR="${BROWSER_DIR:-/tmp/rust-admin-browser}"
@@ -198,14 +202,12 @@ if [ "$MODE" = "print-env" ]; then
   exit 0
 fi
 
-if system_browser="$(find_system_browser)" && [ "$FORCE" -eq 0 ]; then
+if [ "${SANDBOX_BROWSER_IGNORE_SYSTEM:-0}" != "1" ] &&
+  system_browser="$(find_system_browser)" && [ "$FORCE" -eq 0 ]; then
   say "system browser found, nothing to provision:"
   print_exports "$system_browser" ""
   exit 0
 fi
-
-command -v npm >/dev/null 2>&1 ||
-  die "npm is not on PATH; this recipe needs the npm registry (the sandbox has it)"
 
 # Fast path: a working binary from a previous run. `--version` is the only honest
 # check — the files can exist and still be unusable without LD_LIBRARY_PATH.
@@ -221,6 +223,10 @@ if [ "$FORCE" -eq 0 ] && [ -x "$BROWSER_DIR/chromium" ] && [ -n "$libs" ]; then
 fi
 
 guard_browser_dir
+
+command -v npm >/dev/null 2>&1 ||
+  die "npm is not on PATH; this recipe needs the npm registry (the sandbox has it)"
+
 mkdir -p "$BROWSER_DIR"
 
 say "installing @sparticuz/chromium@$CHROMIUM_VERSION + puppeteer-core@$PUPPETEER_VERSION into $BROWSER_DIR"
