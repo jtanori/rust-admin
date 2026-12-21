@@ -737,6 +737,9 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("editor.list", "List"),
             ("editor.code", "Code"),
             ("editor.mode", "Editor mode"),
+            ("editor.json_valid", "Valid JSON"),
+            ("editor.json_required", "JSON is required"),
+            ("editor.json_invalid", "Invalid JSON: {error}"),
         ],
         Locale::DeDe => &[
             // Core original 15 keys
@@ -1177,6 +1180,9 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("editor.list", "Liste"),
             ("editor.code", "Code"),
             ("editor.mode", "Editor-Modus"),
+            ("editor.json_valid", "Gültiges JSON"),
+            ("editor.json_required", "JSON ist erforderlich"),
+            ("editor.json_invalid", "Ungültiges JSON: {error}"),
         ],
         Locale::FrFr => &[
             // Core original 15 keys
@@ -1629,6 +1635,9 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("editor.list", "Liste"),
             ("editor.code", "Code"),
             ("editor.mode", "Mode d'édition"),
+            ("editor.json_valid", "JSON valide"),
+            ("editor.json_required", "JSON requis"),
+            ("editor.json_invalid", "JSON invalide : {error}"),
         ],
         Locale::EsEs => &[
             // Core original 15 keys
@@ -2075,6 +2084,9 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("editor.list", "Lista"),
             ("editor.code", "Código"),
             ("editor.mode", "Modo del editor"),
+            ("editor.json_valid", "JSON válido"),
+            ("editor.json_required", "JSON obligatorio"),
+            ("editor.json_invalid", "JSON no válido: {error}"),
         ],
         Locale::JaJp => &[
             // Core original 15 keys
@@ -2503,6 +2515,9 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("editor.list", "リスト"),
             ("editor.code", "コード"),
             ("editor.mode", "エディターモード"),
+            ("editor.json_valid", "有効な JSON"),
+            ("editor.json_required", "JSON は必須です"),
+            ("editor.json_invalid", "無効な JSON: {error}"),
 ],
     }
 }

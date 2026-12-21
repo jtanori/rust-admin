@@ -268,10 +268,10 @@ signal is available.
 
 ## Markdown and JSON editors
 
-`admin-ui` exports controlled `MarkdownEditor`, `JsonEditor`, and `CodeJsonInput`
-components. They take a `Signal<String>` and `Callback<String>`, so bind the value
-to your form state and route changes through the same update path as other
-fields:
+`admin-ui` exports controlled `MarkdownInput` and `JsonEditor` components, plus
+`MarkdownPreview` and the `MarkdownField` display wrapper. The editors take a
+`Signal<String>` and `Callback<String>`, so bind the value to your form state
+and route changes through the same update path as other fields:
 
 ```rust,ignore
 // `form` is the FormContext returned by `use_form`.
@@ -288,7 +288,7 @@ let markdown_on_input = Callback::new(move |value: String| {
 view! {
     <FormItem>
         <Label for_id="description">"Description"</Label>
-        <MarkdownEditor
+        <MarkdownInput
             id="description"
             value=markdown_value
             on_input=markdown_on_input
@@ -297,7 +297,8 @@ view! {
 }
 ```
 
-Use the same controlled-value pattern for `JsonEditor`/`CodeJsonInput`. The form
+Use the same controlled-value pattern for `JsonEditor`, and `MarkdownField` to
+display a stored value through `MarkdownPreview`. The form
 callback is responsible for updating the relevant value and calling
 `form.validate_field("field_name")`; `FormItem` and `FormMessage` can then
 present the field's touched validation error. This keeps submission, dirty
