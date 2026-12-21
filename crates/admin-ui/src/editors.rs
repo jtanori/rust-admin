@@ -180,7 +180,7 @@ pub fn MarkdownInput(
                 class="min-h-40 w-full resize-y bg-transparent p-3 font-mono text-sm text-ink outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-0"
                 prop:value=move || value.get()
                 on:input=move |ev| cb.run(event_target_value(&ev))
-                placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.markdown_placeholder").into())
+                placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.markdown_placeholder"))
             ></textarea>
         </div>
     }
@@ -236,7 +236,7 @@ pub fn MarkdownField(
                         form_for_edit.set_field_touched(&key_for_input);
                         form_for_edit.validate_field(&key_for_input);
                     }
-                    placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.markdown_placeholder").into())
+                    placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.markdown_placeholder"))
                 ></textarea>
                 {move || error().map(|err| view! { <p class="text-xs text-danger-text" role="alert">{err}</p> })}
             </div>
@@ -275,7 +275,7 @@ pub fn JsonField(
                         (t.trim().is_empty() && empty_input)
                             || serde_json::from_str::<serde_json::Value>(&t).is_err()
                     }.then_some("true")
-                    placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.json_placeholder").into())
+                    placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.json_placeholder"))
                     prop:value=move || value.get()
                     on:input=move |ev| {
                         let ev_val = event_target_value(&ev);
@@ -329,7 +329,7 @@ pub fn JsonEditor(
                     (t.trim().is_empty() && empty_input)
                         || serde_json::from_str::<serde_json::Value>(&t).is_err()
                 }.then_some("true")
-                placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.json_placeholder").into())
+                placeholder=placeholder.unwrap_or_else(|| i18n.t("editor.json_placeholder"))
                 prop:value=move || text.get()
                 on:input=move |ev| cb.run(event_target_value(&ev))
             ></textarea>
