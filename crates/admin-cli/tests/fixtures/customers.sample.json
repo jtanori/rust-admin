@@ -1,0 +1,39 @@
+[
+  {
+    "id": 1,
+    "customerEmail": "ada@example.org",
+    "name": "Ada Lovelace",
+    "active": true,
+    "vip": true,
+    "score": 4.5,
+    "segment": "smb",
+    "tags": ["beta", "eu"],
+    "note": null,
+    "created_on": "2024-03-01",
+    "website": "https://example.org"
+  },
+  {
+    "id": 2,
+    "customerEmail": "grace@example.org",
+    "name": "Grace Hopper",
+    "active": false,
+    "vip": null,
+    "score": 9.25,
+    "segment": "enterprise",
+    "tags": ["us"],
+    "note": "metered billing",
+    "created_on": "2025-01-09",
+    "website": "https://example.net"
+  },
+  {
+    "id": 3,
+    "customerEmail": "alan@example.org",
+    "name": "Alan Turing",
+    "active": true,
+    "vip": false,
+    "score": 2,
+    "segment": "research",
+    "tags": [],
+    "created_on": "2025-02-14"
+  }
+]

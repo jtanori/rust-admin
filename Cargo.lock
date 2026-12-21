@@ -39,10 +39,19 @@ dependencies = [
 name = "admin-cli"
 version = "0.1.0"
 dependencies = [
+ "admin-core",
+ "admin-forms",
+ "admin-guesser",
+ "admin-leptos",
+ "admin-ui",
  "clap",
  "colored",
  "heck",
+ "leptos",
+ "serde",
+ "serde_json",
  "tempfile",
+ "url",
 ]
 
 [[package]]
