@@ -151,6 +151,90 @@ Per `docs/RECONCILIATION.md` (M4), `docs/ADD-06.md` §7, and enterprise coverage
 - Breadcrumbs derive from the current route state (resource, list/show/create/edit view, record). Resource labels use metadata/i18n; record crumb uses a configured label field, then a safe ID fallback. Links lead to resource list and parent views; the current crumb is not a link.
 - Sidebar permission filtering is a convenience only. Resolve against the shared RBAC context; while permission state is unresolved, keep entries hidden or non-actionable to avoid flashing restricted routes, then hide definitively denied entries. Backend authorization remains authoritative.
 
+### Refinement (2026-12-21, from the current tree)
+
+#13 has no child issues; it is one issue with one PR. The proposal above predates
+the shipped shell, so these are the concrete contracts it needs. They resolve the
+two open questions: how #57 plugs in without duplicating policy, and how a
+view/record route state exists at all in a codebase whose only route key is the
+resource.
+
+**Where things live**
+
+| Concern | Module | Notes |
+| :--- | :--- | :--- |
+| `NavGroup` (with `containing` membership), `RouteState`/`RouteView`/`RecordRef`, `NavAccess`/`NavAccessMap` | `admin-core::navigation` | shared by hosts, shell, and #57's engine; exported from `admin_core::prelude` |
+| `ResourceMeta` | `admin-core::resource` | stays a three-field identity (`Copy` added); grouping/order never lands here |
+| tree building, ordering, active-ancestor expansion, access filtering, breadcrumb resolution | `admin-ui::navigation` (`build_tree`, `resolve_breadcrumbs`, …) | pure functions, unit-tested without a DOM |
+| `<Breadcrumbs>` | `admin-ui::breadcrumbs` | renders resolved crumbs |
+| grouped sidebar, collapse state, mobile drawer, header | `admin-ui::app_shell` | all new props optional |
+
+**Decisions (final)**
+
+- **Grouping is navigation layout, not resource metadata.** `NavGroup::containing`
+  lists a group's members in display order; `ResourceMeta` keeps exactly its three
+  original fields. That removes the "resource points at a group nobody declared"
+  failure mode by construction, keeps the public resource contract stable (the
+  only change is an additive `Copy`), and means `cargo admin`'s sidebar patch —
+  which appends `X::meta()` to the resource list — keeps producing visible,
+  top-level entries.
+- **Ordering rules:** a group's members follow the order it lists them; ungrouped
+  resources come first at the top level in declaration order; nested groups follow
+  their parent's members sorted by `(order, declaration index)`. Groups with no
+  visible descendants are pruned, duplicate group keys keep the first declaration,
+  a resource listed twice renders once, and unknown parents or cycles promote the
+  offending group to the root.
+- **Group labels are literal-or-key.** The shell resolves `NavGroup::label` through
+  the locale catalog and falls back to the literal, so `"Sales"` renders as written
+  and `"nav.group.sales"` translates when the host registers that key
+  (`I18nController::with_overrides`). The demo does exactly this in five locales.
+- **Record labels are the host's input.** `RecordRef::labeled(id, label)` carries
+  the label the host read from the record (records expose `field_value`); a blank or
+  absent label renders `#id`. No label-field metadata exists on `ResourceMeta`,
+  because nothing in the framework could read it generically from an untyped
+  record.
+- Rendering keeps a recursive tree model but renders *flattened rows*. Leptos
+  cannot recurse through `impl IntoView` without boxing every level, and `admin-ui`
+  has no wasm component-test harness (#110), so the recursion lives in tested pure
+  functions and the DOM stays simple. Disclosure buttons carry `aria-expanded`; the
+  active resource carries `aria-current="page"`; `aria-controls` is omitted because
+  the flattened list has no child container to point at.
+- Expansion is URL-derived first: every ancestor group of the active resource is
+  open regardless of stored collapse state. Manual collapse state persists
+  best-effort under a versioned `localStorage` key, never in the shared preferences
+  machinery (#65), and the first failed save surfaces a toast instead of failing
+  silently.
+- Breadcrumbs need route state the framework does not have: hosts pass
+  `RouteState { resource, view }`. Ancestors that have a target are links (anchors
+  when the host supplies `href_for_resource`, otherwise buttons); the current crumb
+  is text with `aria-current="page"`. Without `route` the header keeps today's
+  `Workspace / <resource>` line.
+- Permission filtering consumes decisions, it never evaluates roles: hosts pass
+  `Signal<NavAccessMap>`; `Unresolved` is hidden (no flash), `Denied` is hidden,
+  `Allowed` is shown, and an absent map means "show everything". The map is
+  reactive so role switches recompute the tree. Breadcrumbs are not filtered
+  because the backend is authoritative — and because a client-only page has no
+  server-side gate at all, hiding is documented as a convenience, not enforcement.
+- New i18n keys (`nav.menu`, `nav.breadcrumb`, `breadcrumb.create/edit/show`) are
+  added to all five catalogs, with tests that every locale resolves them.
+
+**Test matrix** (pure functions, plus a scripted real-browser run)
+
+nested groups · member order · sibling order and stable ties · empty-group pruning
+· a resource listed by two groups · duplicate group keys · unknown parent · parent
+cycle · access filtering (`Allowed`/`Denied`/`Unresolved`/absent map) · role change
+rebuild · active ancestor path on deep link and after navigation · collapsed group
+hides children unless active · non-collapsible group always open ·
+persisted-collapse encode/decode and version/corruption fallback · breadcrumbs for
+list/show/create/edit, unknown resource, missing/blank record label and the `#id`
+fallback · current crumb not a link · i18n keys present in all locales · a
+scaffolded resource stays visible.
+
+**Non-goals for this PR:** router replacement (the issue forbids it), record-route
+implementation inside the demo, server-side navigation policy, persisting group
+order per user, and a reusable browser harness (the ad-hoc Chromium recipe is
+documented in #115; the wasm harness is #110).
+
 ## Implementation plan
 
 1. Extend existing route/resource metadata with optional group hierarchy/order and breadcrumb label information using defaults that preserve current resources.

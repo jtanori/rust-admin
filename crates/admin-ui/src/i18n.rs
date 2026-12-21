@@ -356,7 +356,7 @@ impl I18nController {
     }
 
     /// Records the outcome of an external `WorkspacePreferences` save (for
-    /// example from [`crate::SettingsPanel`]) so a failed locale save lets a
+    /// example from [`crate::settings_panel()`]) so a failed locale save lets a
     /// subsequent header selection retry persistence without forcing duplicate
     /// writes after successful saves.
     pub fn mark_persisted(&self, locale: Locale, saved: bool) {

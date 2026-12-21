@@ -22,6 +22,7 @@
 - [Bulk actions & export](views-and-components/bulk-actions-and-export.md)
 - [Grid presentation, aggregates & CSV import](views-and-components/grid-presentation-and-import.md)
 - [Command palette & keyboard UX](views-and-components/command-palette-and-ux.md)
+- [Grouped navigation & breadcrumbs](views-and-components/navigation.md)
 - [Analytics dashboard](views-and-components/analytics-dashboard.md)
 
 # Enterprise

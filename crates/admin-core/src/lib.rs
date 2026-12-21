@@ -29,6 +29,7 @@ pub mod i18n;
 pub mod import;
 pub mod lifecycle;
 pub mod locks;
+pub mod navigation;
 pub mod openapi;
 pub mod query_dsl;
 pub mod querying;
@@ -54,6 +55,7 @@ pub use i18n::*;
 pub use import::*;
 pub use lifecycle::*;
 pub use locks::*;
+pub use navigation::*;
 pub use openapi::*;
 pub use query_dsl::*;
 pub use querying::*;
@@ -79,6 +81,9 @@ pub mod prelude {
     pub use crate::history::{compute_record_diff, FieldDiff, RecordRevision};
     pub use crate::lifecycle::LifecycleDataProvider;
     pub use crate::locks::RecordLock;
+    pub use crate::navigation::{
+        NavAccess, NavAccessMap, NavGroup, RecordRef, RouteState, RouteView,
+    };
     pub use crate::query_dsl::{ComparisonOp, FieldPredicate, ParsedSmartQuery, SavedViewPreset};
     pub use crate::rbac::{mask_sensitive_value, EnterprisePolicy, FieldPermission};
     pub use crate::resource::{

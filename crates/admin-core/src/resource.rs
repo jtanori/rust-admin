@@ -91,8 +91,13 @@ pub struct ReferenceFieldMeta {
     pub label_field: Option<&'static str>,
 }
 
-/// Navigation metadata used by the app shell and command palette.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Navigation metadata used by the app shell, breadcrumbs and command palette.
+///
+/// This deliberately stays a three-field struct: sidebar grouping and ordering are
+/// navigation layout, declared by the host through [`crate::NavGroup`], not
+/// properties of the resource. That keeps the resource contract stable and makes
+/// it impossible for a resource to point at a group that does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceMeta {
     pub name: &'static str,
     pub label: &'static str,

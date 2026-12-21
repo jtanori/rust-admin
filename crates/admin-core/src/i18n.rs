@@ -390,6 +390,11 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("nav.setup", "Setup"),
             ("nav.resources", "Resources"),
             ("nav.workspace", "Workspace"),
+            ("nav.menu", "Menu"),
+            ("nav.breadcrumb", "Breadcrumb"),
+            ("breadcrumb.create", "Create"),
+            ("breadcrumb.edit", "Edit"),
+            ("breadcrumb.show", "View"),
             ("shell.quick_actions", "Quick actions…"),
             ("shell.theme", "Theme"),
             ("shell.role", "Role:"),
@@ -827,6 +832,11 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("nav.setup", "Einrichtung"),
             ("nav.resources", "Ressourcen"),
             ("nav.workspace", "Arbeitsbereich"),
+            ("nav.menu", "Menü"),
+            ("nav.breadcrumb", "Navigationspfad"),
+            ("breadcrumb.create", "Erstellen"),
+            ("breadcrumb.edit", "Bearbeiten"),
+            ("breadcrumb.show", "Ansehen"),
             ("shell.quick_actions", "Schnellaktionen…"),
             ("shell.theme", "Design"),
             ("shell.role", "Rolle:"),
@@ -1270,6 +1280,11 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("nav.setup", "Configuration"),
             ("nav.resources", "Ressources"),
             ("nav.workspace", "Espace de travail"),
+            ("nav.menu", "Menu"),
+            ("nav.breadcrumb", "Fil d'Ariane"),
+            ("breadcrumb.create", "Créer"),
+            ("breadcrumb.edit", "Modifier"),
+            ("breadcrumb.show", "Afficher"),
             ("shell.quick_actions", "Actions rapides…"),
             ("shell.theme", "Thème"),
             ("shell.role", "Rôle :"),
@@ -1725,6 +1740,11 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("nav.setup", "Configuración"),
             ("nav.resources", "Recursos"),
             ("nav.workspace", "Espacio de trabajo"),
+            ("nav.menu", "Menú"),
+            ("nav.breadcrumb", "Ruta de navegación"),
+            ("breadcrumb.create", "Crear"),
+            ("breadcrumb.edit", "Editar"),
+            ("breadcrumb.show", "Ver"),
             ("shell.quick_actions", "Acciones rápidas…"),
             ("shell.theme", "Tema"),
             ("shell.role", "Rol:"),
@@ -2174,6 +2194,11 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
             ("nav.setup", "セットアップ"),
             ("nav.resources", "リソース"),
             ("nav.workspace", "ワークスペース"),
+            ("nav.menu", "メニュー"),
+            ("nav.breadcrumb", "パンくずリスト"),
+            ("breadcrumb.create", "作成"),
+            ("breadcrumb.edit", "編集"),
+            ("breadcrumb.show", "表示"),
             ("shell.quick_actions", "クイックアクション…"),
             ("shell.theme", "テーマ"),
             ("shell.role", "ロール:"),
@@ -2582,6 +2607,49 @@ pub fn resolve_translation<'a>(
         }
     }
     key
+}
+
+#[cfg(test)]
+mod navigation_keys {
+    use super::*;
+
+    /// The grouped navigation and breadcrumbs render these keys, so every locale
+    /// must translate them rather than echoing the key.
+    const NAV_KEYS: [&str; 5] = [
+        "nav.menu",
+        "nav.breadcrumb",
+        "breadcrumb.create",
+        "breadcrumb.edit",
+        "breadcrumb.show",
+    ];
+
+    #[test]
+    fn every_locale_translates_the_navigation_keys() {
+        for locale in Locale::ALL {
+            for key in NAV_KEYS {
+                let translated = resolve_translation(locale, key, None);
+                assert_ne!(translated, key, "{locale:?} is missing {key}");
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{locale:?} has a blank {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_keys_do_not_collide_with_existing_ones() {
+        for locale in Locale::ALL {
+            let keys: Vec<&str> = catalog(locale).iter().map(|(key, _)| *key).collect();
+            for key in NAV_KEYS {
+                assert_eq!(
+                    keys.iter().filter(|existing| **existing == key).count(),
+                    1,
+                    "{locale:?} declares {key} more than once"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

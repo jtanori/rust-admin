@@ -165,6 +165,35 @@ impl EnterprisePolicy<Deal> for DealPolicy {
 > crate graph. Keep a manual policy in the crate that owns the resource, or wrap the
 > resource in a newtype and implement the policy for the wrapper.
 
+## Navigation visibility (display only)
+
+The sidebar can consume role decisions so restricted resources are not offered:
+
+```rust
+let nav_access = Signal::derive(move || {
+    let mut access = NavAccessMap::new();
+    access.set("customers", NavAccess::Allowed);
+    access.set(
+        "settings",
+        if user.role == Role::Admin { NavAccess::Allowed } else { NavAccess::Denied },
+    );
+    access
+});
+```
+
+`NavAccess::Unresolved` (or no entry) is hidden, which keeps routes from flashing
+before policy resolves; omitting `nav_access` entirely shows everything.
+
+> [!IMPORTANT]
+> Hiding a route is **not** enforcement. The router authorizes *operations* (role
+> checks on read/write/delete, soft-deleted records, masked fields), but a page
+> that lives entirely in the client — a settings panel, say — has no server-side
+> gate at all. A user who navigates directly to a hidden route still receives its
+> page shell; only the API calls behind it are rejected. Treat the map as a
+> convenience that removes dead ends, and keep server-side policy as the single
+> source of truth. See
+> [Grouped navigation & breadcrumbs](../views-and-components/navigation.md).
+
 ## Auditing
 
 Every mutation path logs to `AuditController`:
