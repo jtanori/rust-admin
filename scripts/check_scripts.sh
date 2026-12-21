@@ -12,6 +12,9 @@
 #     takes well under a second.
 #
 # Used by scripts/verify.sh and by CI (.github/workflows/ci.yml). See issue #117.
+#
+# Portability: POSIX tools only (find, awk, grep -E, cksum). Exercised on Linux
+# here; the macOS path is untested.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,14 +99,13 @@ sb_env() { env -u LD_LIBRARY_PATH -u CHROMIUM_PATH -u PUPPETEER_EXECUTABLE_PATH 
 # 2. --help is complete (it once printed a fixed line range and ended
 #    mid-sentence when the header grew)
 # ---------------------------------------------------------------------------
+header_block="$(awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$browser")"
 run sb_env "$browser" --help
 assert_rc 0 "--help exits 0"
-help_last="$(last_line "$OUT")"
-header_last="$(awk 'NR > 1 && /^#/ { line = $0; next } NR > 1 { exit } END { sub(/^# ?/, "", line); print line }' "$browser")"
-if [ "$help_last" = "$header_last" ]; then
-  pass "--help prints the whole header comment"
+if [ -n "$header_block" ] && [ "$OUT" = "$header_block" ]; then
+  pass "--help prints the header comment in full"
 else
-  bad "--help stops before the end of the header: last line is '$help_last', header ends '$header_last'"
+  bad "--help does not match the header comment ($(printf '%s\n' "$OUT" | wc -l) vs $(printf '%s\n' "$header_block" | wc -l) lines)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -171,15 +173,53 @@ assert_contains "export LD_LIBRARY_PATH=" "…exports LD_LIBRARY_PATH"
 assert_contains "export CHROMIUM_PATH=" "…exports CHROMIUM_PATH"
 assert_lacks "PUPPETEER_EXECUTABLE_PATH" "…and does not export a variable puppeteer-core ignores"
 
+run sb_env BROWSER_DIR="$fake" "$browser" --env
+assert_rc 0 "--env works on a provisioned directory"
+assert_contains "export LD_LIBRARY_PATH=" "…exports LD_LIBRARY_PATH there too"
+assert_contains "export CHROMIUM_PATH=" "…exports CHROMIUM_PATH there too"
+
 # ---------------------------------------------------------------------------
 # 5. No delete outside the script's own subtree
+#
+# Scoped to sandbox_browser.sh — the other scripts are only syntax-checked here.
+# This script provisions into a caller-supplied directory, so its deletes are the
+# ones that can reach somebody else's files. Two rules, because one pattern cannot
+# express both constraints:
+#   A. an rm that mentions $BROWSER_DIR may only reach $BROWSER_DIR/al2023;
+#   B. a recursive rm (short flags or --recursive) may only reach that subtree.
+# Rule A catches non-recursive deletes of the caller's files; rule B catches
+# recursive deletes anywhere else.
 # ---------------------------------------------------------------------------
-recursive_deletes="$(grep -nE '(^|[^#[:alnum:]_])rm[[:space:]]+-[[:alpha:]]*[rR]' "$browser" || true)"
-undirected="$(printf '%s\n' "$recursive_deletes" | grep -v '\$BROWSER_DIR/al2023' || true)"
-if [ -z "$undirected" ]; then
-  pass "every recursive delete stays inside \$BROWSER_DIR/al2023"
+rm_lines="$(grep -nE '(^|[^#[:alnum:]_])rm[[:space:]]' "$browser" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+
+if [ -z "$rm_lines" ]; then
+  # A canary: if the scan finds nothing, the pattern is broken and the guards
+  # below would pass vacuously. That silent-nothing is how this hole survived the
+  # first review round.
+  bad "found no rm commands in sandbox_browser.sh — the source scan is broken"
 else
-  bad "recursive delete outside \$BROWSER_DIR/al2023: $(printf '%s\n' "$undirected" | head -1)"
+  outside="$(printf '%s\n' "$rm_lines" | grep '\$BROWSER_DIR' \
+    | sed 's|\$BROWSER_DIR/al2023||g' | grep '\$BROWSER_DIR' || true)"
+  if [ -z "$outside" ]; then
+    pass "no rm reaches the caller's files outside \$BROWSER_DIR/al2023"
+  else
+    bad "rm reaches the caller's files: $(printf '%s\n' "$outside" | head -1)"
+  fi
+
+  recursive_deletes="$(printf '%s\n' "$rm_lines" | grep -E '(-[[:alpha:]]*[rR]|--recursive)' || true)"
+  undirected="$(printf '%s\n' "$recursive_deletes" | grep -v '\$BROWSER_DIR/al2023' || true)"
+  if [ -z "$undirected" ]; then
+    pass "every recursive delete stays inside \$BROWSER_DIR/al2023"
+  else
+    bad "recursive delete outside \$BROWSER_DIR/al2023: $(printf '%s\n' "$undirected" | head -1)"
+  fi
+
+  # Second canary: the recursive pattern must still match the cleanup we ship.
+  if printf '%s\n' "$recursive_deletes" | grep -q '\$BROWSER_DIR/al2023'; then
+    pass "the recursive-delete pattern matches the cleanup this script ships"
+  else
+    bad "the recursive-delete pattern misses the cleanup this script ships — the guard is not working"
+  fi
 fi
 
 if [ "$failures" -ne 0 ]; then

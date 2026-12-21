@@ -12,6 +12,6 @@
 - cargo clippy (workspace): PASS (exit 0) — `audit/cargo_clippy.log`
 - cargo test (workspace): PASS (exit 0) — `audit/cargo_test.log`
 - cargo check (crm-demo wasm32): PASS (exit 0) — `audit/cargo_wasm_check.log`
-- Full offline gate: PASS — `CARGO_NET_OFFLINE=true ./scripts/verify.sh` (fmt, clippy, workspace tests, wasm32, mdbook)
+- Full offline gate: PASS — `CARGO_NET_OFFLINE=true ./scripts/verify.sh` (fmt, clippy, workspace tests, wasm32, shell scripts, mdbook)
 - Docs rebuild after documentation updates: PASS — `mdbook build docs`
 - Log note: detailed `audit/*.log` files are gitignored by the repository-wide `*.log` rule and are not included in this PR snapshot.
