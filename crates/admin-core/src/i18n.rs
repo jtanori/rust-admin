@@ -2433,7 +2433,21 @@ pub fn catalog(locale: Locale) -> &'static [(&'static str, &'static str)] {
                 "revisions.empty",
                 "まだリビジョンが記録されていません。フィールドを編集すると差分が作成されます。",
             ),
-        ],
+                    ("editor.markdown", "マークダウン"),
+            ("editor.markdown_placeholder", "マークダウンを入力…"),
+            ("editor.json", "JSON"),
+            ("editor.json_placeholder", "有効な JSON を入力…"),
+            ("editor.edit", "編集"),
+            ("editor.preview", "プレビュー"),
+            ("editor.split", "分割"),
+            ("editor.bold", "太字"),
+            ("editor.italic", "斜体"),
+            ("editor.link", "リンク"),
+            ("editor.heading", "見出し"),
+            ("editor.list", "リスト"),
+            ("editor.code", "コード"),
+            ("editor.mode", "エディターモード"),
+],
     }
 }
 
