@@ -3,20 +3,23 @@
 //! Everything here is a plain function over metadata so the sidebar's structure,
 //! ordering, expansion and breadcrumb text can be unit-tested without a DOM
 //! (`admin-ui` has no wasm component-test harness yet, see issue #110). The
-//! components in [`crate::app_shell`] and [`crate::breadcrumbs`] only render what
+//! components in [`crate::app_shell`] and [`crate::Breadcrumbs`] only render what
 //! these functions return.
 //!
 //! Rules that matter:
 //!
-//! * Resources without a declared group stay at the top level, so a host that
-//!   never declares groups keeps today's flat sidebar.
-//! * A resource naming an undeclared group falls back to the top level instead of
-//!   disappearing; duplicate group keys keep the first declaration.
+//! * A group lists its members (`NavGroup::containing`); resources listed by no
+//!   group stay at the top level in declaration order, so a host that never
+//!   declares groups keeps today's flat sidebar.
+//! * Membership lives on the group, so a resource cannot point at a group that
+//!   does not exist. Duplicate group keys keep the first declaration, and a
+//!   resource listed by several groups renders once, under the first one.
 //! * Unknown parents and parent cycles promote the offending group to the root, so
 //!   the tree can never loop or silently drop entries.
 //! * Groups with nothing visible inside them are pruned.
-//! * Ordering is `(order, declaration index)`: ties keep declaration order, so
-//!   adding `order` to one entry never reshuffles the rest.
+//! * Ordering: a group's members follow the order it lists them; ungrouped entries
+//!   follow declaration order; nested groups come after their parent's members,
+//!   sorted by `(order, declaration index)`.
 //! * Access decisions filter the tree only; the active route always renders.
 
 use admin_core::{NavAccessMap, NavGroup, ResourceMeta, RouteState, RouteView};
@@ -87,46 +90,71 @@ fn effective_parents(
         .collect()
 }
 
+/// Resource name → the group that owns it. The first declared group listing a
+/// resource wins, so a resource accidentally listed twice renders exactly once.
+fn placements(registry: &[(usize, NavGroup)]) -> BTreeMap<&'static str, &'static str> {
+    let mut owners = BTreeMap::new();
+    for (_, group) in registry {
+        for name in group.resources {
+            owners.entry(*name).or_insert(group.key);
+        }
+    }
+    owners
+}
+
 fn build_scope(
-    scope: Option<&'static str>,
+    scope: Option<&NavGroup>,
     resources: &[ResourceMeta],
     registry: &[(usize, NavGroup)],
     parents: &BTreeMap<&'static str, Option<&'static str>>,
+    owners: &BTreeMap<&'static str, &'static str>,
     access: Option<&NavAccessMap>,
 ) -> Vec<NavItem> {
-    let declared = |key: &str| registry.iter().any(|(_, group)| group.key == key);
-    let mut entries: Vec<(i32, usize, NavItem)> = Vec::new();
+    let visible: Vec<ResourceMeta> = resources
+        .iter()
+        .filter(|meta| resource_visible(meta, access))
+        .copied()
+        .collect();
 
-    for (index, meta) in resources.iter().enumerate() {
-        if !resource_visible(meta, access) {
-            continue;
-        }
-        let placement = meta.group.filter(|key| declared(key));
-        if placement == scope {
-            entries.push((meta.order, index, NavItem::Resource(*meta)));
-        }
-    }
+    let mut items: Vec<NavItem> = match scope {
+        // Members render in the order the group lists them.
+        Some(group) => group
+            .resources
+            .iter()
+            .filter(|name| owners.get(*name).copied() == Some(group.key))
+            .filter_map(|name| visible.iter().find(|meta| meta.name == *name).copied())
+            .map(NavItem::Resource)
+            .collect(),
+        // Top level: ungrouped resources first, in declaration order.
+        None => visible
+            .iter()
+            .filter(|meta| !owners.contains_key(meta.name))
+            .map(|meta| NavItem::Resource(*meta))
+            .collect(),
+    };
 
+    // Nested groups follow their parent's members, ordered by (order, declaration).
+    let mut children: Vec<(i32, usize, NavItem)> = Vec::new();
     for (index, group) in registry {
-        if parents.get(group.key).copied().flatten() != scope {
+        if parents.get(group.key).copied().flatten() != scope.map(|group| group.key) {
             continue;
         }
-        let children = build_scope(Some(group.key), resources, registry, parents, access);
-        if children.is_empty() {
+        let nested = build_scope(Some(group), resources, registry, parents, owners, access);
+        if nested.is_empty() {
             continue;
         }
-        entries.push((
+        children.push((
             group.order,
             *index,
             NavItem::Group {
                 group: *group,
-                children,
+                children: nested,
             },
         ));
     }
-
-    entries.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    entries.into_iter().map(|(_, _, item)| item).collect()
+    children.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    items.extend(children.into_iter().map(|(_, _, item)| item));
+    items
 }
 
 /// Builds the sidebar hierarchy.
@@ -141,7 +169,8 @@ pub fn build_tree(
 ) -> Vec<NavItem> {
     let registry = group_registry(groups);
     let parents = effective_parents(&registry);
-    build_scope(None, resources, &registry, &parents, access)
+    let owners = placements(&registry);
+    build_scope(None, resources, &registry, &parents, &owners, access)
 }
 
 /// Group keys on the path to `active`, root first. Empty when the active
@@ -275,6 +304,21 @@ pub fn sidebar_rows(
     rows
 }
 
+/// Resolves a host label that may be an i18n key.
+///
+/// `render` is the locale lookup; when it cannot translate `label` (an unknown key
+/// comes back unchanged) the literal is used, so both `"Sales"` and
+/// `"nav.group.sales"` work. The sidebar and the breadcrumbs share this rule so a
+/// key-style label can never translate in one place and leak in the other.
+pub fn translated_label(render: &dyn Fn(&str) -> String, label: &str) -> String {
+    let translated = render(label);
+    if translated == label {
+        label.to_string()
+    } else {
+        translated
+    }
+}
+
 /// One resolved breadcrumb.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Crumb {
@@ -291,8 +335,10 @@ pub struct Crumb {
 /// `resource_label` localizes resource labels (the shell passes its built-in
 /// label mapping), and `t` resolves the built-in keys. Record crumbs use
 /// `RecordRef::display_label`, so a missing label falls back to `#id` rather than
-/// to a URL segment. Ancestors are linkable, the last crumb is not.
-pub fn breadcrumbs(
+/// to a URL segment — hosts pass the label they read from the record, which is
+/// why no label-field metadata lives on `ResourceMeta`. Crumbs that carry a target
+/// are linkable; the last crumb never is.
+pub fn resolve_breadcrumbs(
     route: &RouteState,
     resources: &[ResourceMeta],
     groups: &[NavGroup],
@@ -307,7 +353,7 @@ pub fn breadcrumbs(
 
     for group in group_chain(resources, groups, &route.resource) {
         crumbs.push(Crumb {
-            label: group.label.to_string(),
+            label: translated_label(t, group.label),
             target: None,
             current: false,
         });
@@ -435,6 +481,31 @@ mod tests {
             .collect()
     }
 
+    fn depths(rows: &[SidebarRow]) -> Vec<usize> {
+        rows.iter()
+            .map(|row| match row {
+                SidebarRow::Group { depth, .. } | SidebarRow::Resource { depth, .. } => *depth,
+            })
+            .collect()
+    }
+
+    fn collapsed(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|key| (*key).to_string()).collect()
+    }
+
+    /// Mirrors `I18nController::t`: known keys translate, unknown keys come back
+    /// unchanged. The key-or-literal rule depends on that pass-through.
+    fn fake_i18n(key: &str) -> String {
+        match key {
+            "nav.workspace" => "<nav.workspace>".into(),
+            "breadcrumb.create" => "<breadcrumb.create>".into(),
+            "breadcrumb.edit" => "<breadcrumb.edit>".into(),
+            "breadcrumb.show" => "<breadcrumb.show>".into(),
+            "nav.group.sales" => "Vertrieb".into(),
+            other => other.to_string(),
+        }
+    }
+
     #[test]
     fn without_groups_the_tree_matches_todays_flat_sidebar() {
         let resources = [meta("dashboard"), meta("orders"), meta("settings")];
@@ -453,63 +524,72 @@ mod tests {
     }
 
     #[test]
-    fn groups_nest_and_keep_declaration_order_among_ties() {
-        let groups = [
-            NavGroup::new("sales", "Sales"),
-            NavGroup::new("catalog", "Catalog"),
-            NavGroup::new("online", "Online").nested_under("sales"),
-        ];
-        let resources = [
-            meta("dashboard"),
-            meta("customers").in_group("sales"),
-            meta("orders").in_group("sales"),
-            meta("products").in_group("catalog"),
-            meta("web-orders").in_group("online"),
-        ];
+    fn groups_list_their_members_in_the_order_they_are_listed() {
+        let resources = [meta("dashboard"), meta("orders"), meta("customers")];
+        let groups = [NavGroup::new("sales", "Sales").containing(&["customers", "orders"])];
         let tree = build_tree(&resources, &groups, None);
+        // Ungrouped entries first (declaration order), then the group with its
+        // members in list order — not in `resources` order.
         assert_eq!(
             names(&sidebar_rows(&tree, &BTreeSet::new(), "dashboard")),
+            ["dashboard", "sales", "customers", "orders"]
+        );
+        assert_eq!(
+            depths(&sidebar_rows(&tree, &BTreeSet::new(), "")),
+            [0, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn nested_groups_follow_their_parents_members() {
+        let resources = [
+            meta("dashboard"),
+            meta("customers"),
+            meta("web-orders"),
+            meta("products"),
+        ];
+        let groups = [
+            NavGroup::new("sales", "Sales").containing(&["customers"]),
+            NavGroup::new("catalog", "Catalog")
+                .ordered(5)
+                .containing(&["products"]),
+            NavGroup::new("online", "Online")
+                .nested_under("sales")
+                .containing(&["web-orders"]),
+        ];
+        let tree = build_tree(&resources, &groups, None);
+        let rows = sidebar_rows(&tree, &BTreeSet::new(), "dashboard");
+        assert_eq!(
+            names(&rows),
             [
                 "dashboard",
                 "sales",
                 "customers",
-                "orders",
                 "online",
                 "web-orders",
                 "catalog",
                 "products"
             ]
         );
-
-        let rows = sidebar_rows(&tree, &BTreeSet::new(), "dashboard");
-        let depths: Vec<(usize, usize)> = rows
-            .iter()
-            .map(|row| match row {
-                SidebarRow::Group { depth, .. } | SidebarRow::Resource { depth, .. } => (*depth, 0),
-            })
-            .collect();
-        assert_eq!(
-            depths.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
-            [0, 0, 1, 1, 1, 2, 0, 1]
-        );
+        assert_eq!(depths(&rows), [0, 0, 1, 1, 2, 0, 1]);
     }
 
     #[test]
-    fn order_beats_declaration_and_ties_keep_it() {
+    fn sibling_groups_sort_by_order_then_declaration() {
+        let resources = [meta("z"), meta("a"), meta("first"), meta("y"), meta("x")];
         let groups = [
-            NavGroup::new("late", "Late").ordered(20),
-            NavGroup::new("early", "Early").ordered(10),
-        ];
-        let resources = [
-            meta("b").in_group("early"),
-            meta("a").in_group("early").ordered(-1),
-            meta("first").ordered(5),
-            meta("later").in_group("late"),
+            NavGroup::new("late", "Late").ordered(20).containing(&["z"]),
+            NavGroup::new("early", "Early")
+                .ordered(10)
+                .containing(&["a"]),
+            NavGroup::new("tie", "Tie")
+                .ordered(10)
+                .containing(&["y", "x"]),
         ];
         let tree = build_tree(&resources, &groups, None);
         assert_eq!(
-            names(&sidebar_rows(&tree, &BTreeSet::new(), "nope")),
-            ["first", "early", "a", "b", "late", "later"]
+            names(&sidebar_rows(&tree, &BTreeSet::new(), "")),
+            ["first", "early", "a", "tie", "y", "x", "late", "z"]
         );
     }
 
@@ -517,9 +597,9 @@ mod tests {
     fn empty_groups_are_pruned() {
         let groups = [
             NavGroup::new("empty", "Empty"),
-            NavGroup::new("full", "Full"),
+            NavGroup::new("full", "Full").containing(&["customers"]),
         ];
-        let resources = [meta("customers").in_group("full")];
+        let resources = [meta("customers")];
         let tree = build_tree(&resources, &groups, None);
         assert_eq!(
             names(&sidebar_rows(&tree, &BTreeSet::new(), "")),
@@ -528,20 +608,37 @@ mod tests {
     }
 
     #[test]
-    fn undeclared_group_falls_back_to_the_top_level() {
-        let resources = [meta("customers").in_group("ghost")];
-        let tree = build_tree(&resources, &[], None);
-        assert_eq!(tree, vec![NavItem::Resource(resources[0])]);
+    fn a_group_listing_an_unknown_resource_still_prunes_when_empty() {
+        let groups = [NavGroup::new("ghost", "Ghost").containing(&["missing"])];
+        let tree = build_tree(&[meta("dashboard")], &groups, None);
+        assert_eq!(resource_keys(&tree), ["dashboard"]);
+    }
+
+    #[test]
+    fn a_resource_listed_by_two_groups_renders_once() {
+        let resources = [meta("customers"), meta("products")];
+        let groups = [
+            NavGroup::new("sales", "Sales").containing(&["customers"]),
+            NavGroup::new("catalog", "Catalog").containing(&["customers", "products"]),
+        ];
+        let tree = build_tree(&resources, &groups, None);
+        let rows = sidebar_rows(&tree, &BTreeSet::new(), "");
+        assert_eq!(names(&rows), ["sales", "customers", "catalog", "products"]);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, SidebarRow::Resource { meta, .. } if meta.name == "customers"))
+                .count(),
+            1
+        );
     }
 
     #[test]
     fn duplicate_group_keys_keep_the_first_label_and_position() {
         let groups = [
-            NavGroup::new("sales", "Sales"),
+            NavGroup::new("sales", "Sales").containing(&["customers"]),
             NavGroup::new("sales", "Duplicated").ordered(-100),
         ];
-        let resources = [meta("customers").in_group("sales")];
-        let tree = build_tree(&resources, &groups, None);
+        let tree = build_tree(&[meta("customers")], &groups, None);
         match &tree[0] {
             NavItem::Group { group, .. } => assert_eq!(group.label, "Sales"),
             other => panic!("expected a group, found {other:?}"),
@@ -550,9 +647,10 @@ mod tests {
 
     #[test]
     fn unknown_parents_promote_the_group_to_the_root() {
-        let groups = [NavGroup::new("orphan", "Orphan").nested_under("missing")];
-        let resources = [meta("customers").in_group("orphan")];
-        let tree = build_tree(&resources, &groups, None);
+        let groups = [NavGroup::new("orphan", "Orphan")
+            .nested_under("missing")
+            .containing(&["customers"])];
+        let tree = build_tree(&[meta("customers")], &groups, None);
         assert_eq!(
             names(&sidebar_rows(&tree, &BTreeSet::new(), "")),
             ["orphan", "customers"]
@@ -562,30 +660,33 @@ mod tests {
     #[test]
     fn parent_cycles_promote_and_terminate() {
         let groups = [
-            NavGroup::new("a", "A").nested_under("b"),
-            NavGroup::new("b", "B").nested_under("a"),
-            NavGroup::new("self", "Self").nested_under("self"),
+            NavGroup::new("a", "A")
+                .nested_under("b")
+                .containing(&["in-a"]),
+            NavGroup::new("b", "B")
+                .nested_under("a")
+                .containing(&["in-b"]),
+            NavGroup::new("self", "Self")
+                .nested_under("self")
+                .containing(&["in-self"]),
         ];
-        let resources = [
-            meta("in-a").in_group("a"),
-            meta("in-b").in_group("b"),
-            meta("in-self").in_group("self"),
-        ];
+        let resources = [meta("in-a"), meta("in-b"), meta("in-self")];
         let tree = build_tree(&resources, &groups, None);
-        let keys = names(&sidebar_rows(&tree, &BTreeSet::new(), ""));
         // A cycle has no valid root, so both members are promoted; rendering
         // terminates and no entry is lost.
-        assert_eq!(keys, ["a", "in-a", "b", "in-b", "self", "in-self"]);
+        assert_eq!(
+            names(&sidebar_rows(&tree, &BTreeSet::new(), "")),
+            ["a", "in-a", "b", "in-b", "self", "in-self"]
+        );
     }
 
     #[test]
     fn access_filters_resources_and_prunes_groups_left_empty() {
-        let groups = [NavGroup::new("sales", "Sales"), NavGroup::new("ops", "Ops")];
-        let resources = [
-            meta("dashboard"),
-            meta("customers").in_group("sales"),
-            meta("settings").in_group("ops"),
+        let groups = [
+            NavGroup::new("sales", "Sales").containing(&["customers"]),
+            NavGroup::new("ops", "Ops").containing(&["settings"]),
         ];
+        let resources = [meta("dashboard"), meta("customers"), meta("settings")];
         let access = NavAccessMap::new()
             .with("customers", NavAccess::Allowed)
             .with("dashboard", NavAccess::Denied)
@@ -639,15 +740,12 @@ mod tests {
 
     #[test]
     fn collapsing_hides_children_but_never_the_active_route() {
-        let groups = [NavGroup::new("sales", "Sales")];
-        let resources = [
-            meta("customers").in_group("sales"),
-            meta("orders").in_group("sales"),
-        ];
+        let groups = [NavGroup::new("sales", "Sales").containing(&["customers", "orders"])];
+        let resources = [meta("customers"), meta("orders")];
         let tree = build_tree(&resources, &groups, None);
-        let collapsed: BTreeSet<String> = ["sales".to_string()].into_iter().collect();
+        let stored = collapsed(&["sales"]);
 
-        let idle = sidebar_rows(&tree, &collapsed, "dashboard");
+        let idle = sidebar_rows(&tree, &stored, "dashboard");
         assert_eq!(names(&idle), ["sales"]);
         match &idle[0] {
             SidebarRow::Group {
@@ -659,7 +757,7 @@ mod tests {
             other => panic!("expected a group, found {other:?}"),
         }
 
-        let deep_link = sidebar_rows(&tree, &collapsed, "orders");
+        let deep_link = sidebar_rows(&tree, &stored, "orders");
         assert_eq!(names(&deep_link), ["sales", "customers", "orders"]);
         assert!(matches!(
             deep_link[0],
@@ -668,7 +766,7 @@ mod tests {
         assert_eq!(
             deep_link[2],
             SidebarRow::Resource {
-                meta: resources[1],
+                meta: meta("orders"),
                 depth: 1,
                 active: true
             }
@@ -677,12 +775,12 @@ mod tests {
 
     #[test]
     fn always_open_groups_ignore_collapse_state() {
-        let groups = [NavGroup::new("sales", "Sales").always_open()];
-        let resources = [meta("customers").in_group("sales")];
-        let tree = build_tree(&resources, &groups, None);
-        let collapsed: BTreeSet<String> = ["sales".to_string()].into_iter().collect();
+        let groups = [NavGroup::new("sales", "Sales")
+            .always_open()
+            .containing(&["customers"])];
+        let tree = build_tree(&[meta("customers")], &groups, None);
         assert_eq!(
-            names(&sidebar_rows(&tree, &collapsed, "dashboard")),
+            names(&sidebar_rows(&tree, &collapsed(&["sales"]), "dashboard")),
             ["sales", "customers"]
         );
     }
@@ -690,10 +788,12 @@ mod tests {
     #[test]
     fn active_group_path_reports_the_ancestor_chain() {
         let groups = [
-            NavGroup::new("sales", "Sales"),
-            NavGroup::new("online", "Online").nested_under("sales"),
+            NavGroup::new("sales", "Sales").containing(&[]),
+            NavGroup::new("online", "Online")
+                .nested_under("sales")
+                .containing(&["web-orders"]),
         ];
-        let resources = [meta("web-orders").in_group("online"), meta("loose")];
+        let resources = [meta("web-orders"), meta("loose")];
         let tree = build_tree(&resources, &groups, None);
         assert_eq!(active_group_path(&tree, "web-orders"), ["sales", "online"]);
         assert!(active_group_path(&tree, "loose").is_empty());
@@ -702,12 +802,12 @@ mod tests {
 
     #[test]
     fn breadcrumbs_cover_every_view() {
-        let groups = [NavGroup::new("sales", "Sales")];
-        let resources = [meta("customers").in_group("sales").labeled_by("name")];
+        let groups = [NavGroup::new("sales", "Sales").containing(&["customers"])];
+        let resources = [meta("customers")];
         let label = |meta: &ResourceMeta| format!("{} (label)", meta.label);
-        let t = |key: &str| format!("<{key}>");
+        let t = fake_i18n;
 
-        let list = breadcrumbs(
+        let list = resolve_breadcrumbs(
             &RouteState::list("customers"),
             &resources,
             &groups,
@@ -735,7 +835,7 @@ mod tests {
             ]
         );
 
-        let create = breadcrumbs(
+        let create = resolve_breadcrumbs(
             &RouteState::create("customers"),
             &resources,
             &groups,
@@ -748,7 +848,7 @@ mod tests {
         assert_eq!(create[3].label, "<breadcrumb.create>");
         assert!(create[3].current);
 
-        let show = breadcrumbs(
+        let show = resolve_breadcrumbs(
             &RouteState::show("customers", admin_core::RecordRef::labeled("7", "Ada")),
             &resources,
             &groups,
@@ -759,7 +859,7 @@ mod tests {
         assert_eq!(show[4].label, "Ada");
         assert!(show[4].current);
 
-        let edit = breadcrumbs(
+        let edit = resolve_breadcrumbs(
             &RouteState::edit("customers", admin_core::RecordRef::new("7")),
             &resources,
             &groups,
@@ -772,10 +872,39 @@ mod tests {
     }
 
     #[test]
-    fn breadcrumbs_fall_back_for_unknown_resources_and_have_one_current_crumb() {
-        let t = |key: &str| format!("<{key}>");
+    fn breadcrumbs_translate_key_style_group_labels_like_the_sidebar() {
+        let groups = [NavGroup::new("sales", "nav.group.sales").containing(&["customers"])];
+        let resources = [meta("customers")];
         let label = |meta: &ResourceMeta| meta.label.to_string();
-        let crumbs = breadcrumbs(&RouteState::list("ghost"), &[], &[], &label, &t);
+        let t = fake_i18n;
+        let crumbs = resolve_breadcrumbs(
+            &RouteState::list("customers"),
+            &resources,
+            &groups,
+            &label,
+            &t,
+        );
+        assert_eq!(crumbs[1].label, "Vertrieb");
+
+        // A literal that no catalog knows stays exactly as written.
+        let literal_groups = [NavGroup::new("sales", "Sales").containing(&["customers"])];
+        let crumbs = resolve_breadcrumbs(
+            &RouteState::list("customers"),
+            &resources,
+            &literal_groups,
+            &label,
+            &t,
+        );
+        assert_eq!(crumbs[1].label, "Sales");
+        assert_eq!(translated_label(&t, "nav.group.sales"), "Vertrieb");
+        assert_eq!(translated_label(&t, "Sales"), "Sales");
+    }
+
+    #[test]
+    fn breadcrumbs_fall_back_for_unknown_resources_and_have_one_current_crumb() {
+        let t = fake_i18n;
+        let label = |meta: &ResourceMeta| meta.label.to_string();
+        let crumbs = resolve_breadcrumbs(&RouteState::list("ghost"), &[], &[], &label, &t);
         assert_eq!(crumbs.len(), 2);
         assert_eq!(crumbs[1].label, "ghost");
         assert!(crumbs[1].current);
@@ -786,11 +915,9 @@ mod tests {
 
     #[test]
     fn collapse_state_round_trips_and_tolerates_junk() {
-        let collapsed: BTreeSet<String> = ["sales".to_string(), "online".to_string()]
-            .into_iter()
-            .collect();
-        let encoded = encode_collapsed(&collapsed);
-        assert_eq!(decode_collapsed(&encoded), collapsed);
+        let stored = collapsed(&["sales", "online"]);
+        let encoded = encode_collapsed(&stored);
+        assert_eq!(decode_collapsed(&encoded), stored);
         assert!(decode_collapsed("not json").is_empty());
         assert!(decode_collapsed("{}").is_empty());
         assert_eq!(
@@ -804,7 +931,7 @@ mod tests {
         assert!(load_collapsed(NAV_COLLAPSE_STORAGE_KEY).is_empty());
         assert!(!save_collapsed(
             NAV_COLLAPSE_STORAGE_KEY,
-            &["sales".to_string()].into_iter().collect()
+            &collapsed(&["sales"])
         ));
     }
 }

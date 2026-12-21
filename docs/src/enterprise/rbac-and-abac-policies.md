@@ -185,10 +185,13 @@ let nav_access = Signal::derive(move || {
 before policy resolves; omitting `nav_access` entirely shows everything.
 
 > [!IMPORTANT]
-> Hiding a route is **not** enforcement. The backend authorizes every request, so a
-> user who navigates directly to a hidden resource still receives its page shell
-> while the API rejects the data. Treat the map as a convenience that removes dead
-> ends, and keep the server-side policy as the single source of truth. See
+> Hiding a route is **not** enforcement. The router authorizes *operations* (role
+> checks on read/write/delete, soft-deleted records, masked fields), but a page
+> that lives entirely in the client — a settings panel, say — has no server-side
+> gate at all. A user who navigates directly to a hidden route still receives its
+> page shell; only the API calls behind it are rejected. Treat the map as a
+> convenience that removes dead ends, and keep server-side policy as the single
+> source of truth. See
 > [Grouped navigation & breadcrumbs](../views-and-components/navigation.md).
 
 ## Auditing

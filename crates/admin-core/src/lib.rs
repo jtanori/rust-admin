@@ -81,6 +81,9 @@ pub mod prelude {
     pub use crate::history::{compute_record_diff, FieldDiff, RecordRevision};
     pub use crate::lifecycle::LifecycleDataProvider;
     pub use crate::locks::RecordLock;
+    pub use crate::navigation::{
+        NavAccess, NavAccessMap, NavGroup, RecordRef, RouteState, RouteView,
+    };
     pub use crate::query_dsl::{ComparisonOp, FieldPredicate, ParsedSmartQuery, SavedViewPreset};
     pub use crate::rbac::{mask_sensitive_value, EnterprisePolicy, FieldPermission};
     pub use crate::resource::{

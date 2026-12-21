@@ -2,7 +2,8 @@
 
 The shell's sidebar is flat by default. Declaring groups turns it into a
 collapsible tree without changing any route: the resource key stays the canonical
-deep-link identity, and the group structure is metadata only.
+deep-link identity, and grouping is layout metadata owned by the group — never by
+the resource.
 
 ## Declaring groups
 
@@ -11,38 +12,57 @@ use admin_core::{NavGroup, ResourceMeta};
 
 fn nav_groups() -> Vec<NavGroup> {
     vec![
-        NavGroup::new("sales", "Sales").ordered(10),
-        NavGroup::new("catalog", "Catalog").ordered(20),
-        // Nested groups point at another declared key.
-        NavGroup::new("online", "Online").nested_under("sales").always_open(),
+        NavGroup::new("sales", "Sales")
+            .ordered(10)
+            .containing(&["customers", "orders"]),
+        NavGroup::new("catalog", "Catalog")
+            .ordered(20)
+            .containing(&["products", "categories"]),
+        // Nested groups point at another declared key and list their own members.
+        NavGroup::new("online", "Online")
+            .nested_under("sales")
+            .always_open()
+            .containing(&["web-orders"]),
     ]
 }
 
 let resources = vec![
-    ResourceMeta::new("dashboard", "Dashboard", "⊞"),          // top level
-    Customer::meta().in_group("sales").labeled_by("name"),
-    Order::meta().in_group("sales"),
-    Product::meta().in_group("catalog"),
-    ResourceMeta::new("setup", "Setup", "⚙").in_group("catalog"),
+    ResourceMeta::new("dashboard", "Dashboard", "⊞"), // listed by no group → top level
+    Customer::meta(),
+    Order::meta(),
+    Product::meta(),
+    Category::meta(),
 ];
 ```
 
 | Builder | Meaning |
 | :--- | :--- |
-| `ResourceMeta::new(name, label, icon)` | unchanged: top-level entry, `order = 0` |
-| `.in_group("sales")` | place inside a declared group |
-| `.ordered(10)` | sibling order, lower first (ties keep declaration order) |
-| `.labeled_by("name")` | field used for the record crumb |
 | `NavGroup::new(key, label)` | declare a collapsible group |
+| `.containing(&["customers", "orders"])` | the group's members, **in display order** |
 | `.nested_under("sales")` | nest under another group |
-| `.ordered(n)` | sibling order for groups |
+| `.ordered(10)` | sibling order among groups |
 | `.always_open()` | no disclosure control; children are always visible |
+| `ResourceMeta::new(name, label, icon)` | unchanged three-field resource identity |
 
-Ordering is `(order, declaration index)`, so adding `order` to one entry never
-reshuffles the rest. Entries without group metadata keep today's flat placement,
-and a resource that names a group nobody declared falls back to the top level
-instead of disappearing. Unknown parents and parent cycles are promoted to the
-root, so the tree can never loop; groups with nothing visible inside are pruned.
+Membership lives on the group, so a resource can never point at a group that does
+not exist, and `ResourceMeta` stays a plain identity. Ordering works out as:
+
+* a group's members follow the order the group lists them;
+* ungrouped resources come first at the top level, in `resources` declaration
+  order;
+* nested groups come after their parent's members, sorted by
+  `(order, declaration index)`.
+
+A resource listed by two groups renders once, under the first declaration;
+duplicate group keys keep the first; a group listing an unknown resource is pruned
+when nothing else is inside it; unknown parents and parent cycles are promoted to
+the root, so the tree can never loop. Groups with nothing visible inside are
+pruned.
+
+Because grouping is declared beside the shell rather than on each resource,
+`cargo admin`'s sidebar patch (which appends `X::meta()` to the resource list)
+keeps working: a scaffolded resource simply lands at the top level until you add
+it to a group.
 
 ## Wire it into the shell
 
@@ -60,6 +80,36 @@ root, so the tree can never loop; groups with nothing visible inside are pruned.
 
 Every new prop is optional, so existing calls compile and render unchanged.
 
+`groups` (like `resources`) is static for the lifetime of the shell; only
+`nav_access`, `route` and `active_resource` are reactive. A role- or
+tenant-dependent *structure* means remounting the shell, not swapping groups at
+runtime.
+
+## Localizing group labels
+
+`NavGroup::label` is either a literal or an i18n key. The shell resolves it
+through the active locale catalog and falls back to the literal, so both of these
+work:
+
+```rust
+NavGroup::new("sales", "Sales")                  // literal, shown as written
+NavGroup::new("sales", "nav.group.sales")        // key, translated when registered
+```
+
+Hosts register their own keys without touching framework catalogs:
+
+```rust
+let mut overrides = TranslationOverrides::new();
+overrides.insert(
+    Locale::DeDe,
+    HashMap::from([("nav.group.sales".to_string(), "Vertrieb".to_string())]),
+);
+let i18n = I18nController::from_preferences().with_overrides(overrides);
+```
+
+A key that is registered nowhere is displayed verbatim, so prefer a readable
+literal over a key you have not translated.
+
 ## Expansion follows the URL
 
 Group expansion is derived, not stored: a group is open when it is not
@@ -68,7 +118,8 @@ collapsed it. Loading `/orders` directly therefore opens `Sales` even if the use
 collapsed it earlier, and collapsing a group containing the current page is a
 no-op until the user navigates away. Manual collapse state is persisted per
 browser in `localStorage` under `ra-nav-collapsed:v1` (best effort: private
-windows and disabled storage degrade to session-only). Active-path expansion is
+windows and disabled storage degrade to session-only, and the first failed save
+raises a toast instead of failing silently). Active-path expansion is
 authoritative and always wins.
 
 Collapse state is not written into the shared preferences store (#65): it is
@@ -87,15 +138,18 @@ RouteState::edit("customers", RecordRef::new("7"))       // … / Edit / #7
 
 * Resource labels come from `ResourceMeta::label` (the three built-in keys still
   translate through `nav.dashboard` / `nav.setup` / `nav.settings`).
-* The record crumb uses the label you pass in `RecordRef::labeled` — normally read
-  from the resource's `record_label_field`. When the label is missing or blank it
-  falls back to `#id`, never to a URL segment.
+* The record crumb renders whatever label *you* pass in `RecordRef::labeled` —
+  normally read from the record itself, e.g.
+  `RecordRef::labeled(id.to_string(), record.field_value("name"))`. When the label
+  is missing or blank it falls back to `#id`, never to a URL segment.
 * Crumbs that have a navigation target are links (the resource crumb on
   show/create/edit routes); `Workspace` and group crumbs are labels because no
   route is defined for them. The last crumb is always text with
   `aria-current="page"`.
-* With `href_for_resource` set, ancestors render as real anchors (middle-click and
-  copy-link work). Without it they are buttons that call `on_select_resource`.
+* With `href_for_resource` set, those crumbs render as real anchors
+  (middle-click and copy-link work). Without it they are buttons that call
+  `on_select_resource`. Anchors assume your server serves the SPA shell for deep
+  paths; otherwise an ancestor click is a full page load.
 * Without `route`, the header keeps the compact `Workspace / <resource>` line.
 
 `<Breadcrumbs>` can also be used on its own:
@@ -125,13 +179,22 @@ let nav_access = Signal::derive(move || access.clone());
 | `NavAccess::Unresolved` (or no entry) | hidden — avoids flashing routes the user may not reach |
 | no `nav_access` signal at all | everything shown (pre-policy behaviour) |
 
+"Hidden when unlisted" means the map must cover every resource you want to offer:
+derive it from your resource list rather than hand-writing names, otherwise a
+newly added resource disappears from the sidebar. The demo does this in
+`nav_access_for(&resource_names, user)`.
+
 The map is reactive: switching roles recomputes visibility and breadcrumbs in the
-same pass. This is a **convenience only** — the backend remains authoritative for
-every request. A user who types a hidden URL is still rendered the page; the API
-rejects the request. The filtering exists to avoid dead ends, not to enforce
-access. Use [`EnterprisePolicy`](../enterprise/rbac-and-abac-policies.md) for
-enforcement, and issue #57 for the policy engine that will produce this map
-automatically.
+same pass. Breadcrumbs are deliberately not filtered — a direct URL still renders
+the page.
+
+This is a **convenience only** and never a substitute for enforcement. The REST
+router authorizes *operations* (role-based read/write/delete, soft-deleted
+records, masked fields), so the API rejects what a role may not do; a purely
+client-side page such as Settings has no server-side gate at all, which is exactly
+why hiding it is not security. See
+[`EnterprisePolicy`](../enterprise/rbac-and-abac-policies.md), and issue #57 for
+the policy engine that will produce this map automatically.
 
 ## Keyboard and screen readers
 
@@ -139,11 +202,14 @@ automatically.
   tabbable and toggled with `Enter`/`Space`; `always_open` groups render a static
   label instead (nothing to toggle).
 * The active resource carries `aria-current="page"`; the current crumb does too.
-* `aria-controls` is omitted: the list is rendered flattened, so there is no child
-  container to point at.
-* Small screens get a drawer: a hamburger button in the header (with
-  `aria-controls`/`aria-expanded`) opens the sidebar over the content; the backdrop
-  and `Esc` close it, as does choosing a resource.
+* `aria-controls` is omitted on disclosure rows: the list is rendered flattened, so
+  there is no child container to point at.
+* Small screens get a drawer: a hamburger in the header (with
+  `aria-controls`/`aria-expanded`) opens the sidebar over the content; the backdrop,
+  `Esc` and choosing a resource all close it. While closed the drawer is
+  `invisible` below `md`, so it is out of the tab order and the accessibility tree
+  instead of being focusable off-screen. Pass `sidebar_id` if two shells can
+  render on one page.
 * Focus rings use the shared `focus-visible:ring-focus` treatment.
 
 ## Testing grouped navigation

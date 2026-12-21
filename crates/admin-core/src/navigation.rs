@@ -10,16 +10,23 @@
 
 use std::collections::BTreeMap;
 
-/// A sidebar group. Groups nest by naming another group as [`NavGroup::parent`].
+/// A sidebar group. Groups nest by naming another group as [`NavGroup::parent`]
+/// and list their members with [`NavGroup::containing`].
 ///
-/// Hosts declare groups once and point resources at them with
-/// `ResourceMeta::in_group`. Declaration order breaks `order` ties, so adding a
-/// group without an explicit order never reshuffles existing ones.
+/// Group membership lives here, not on `ResourceMeta`: the resource contract stays
+/// about identity/label/icon, and a resource can never point at a group that does
+/// not exist. Declaration order breaks `order` ties, so adding a group without an
+/// explicit order never reshuffles existing ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavGroup {
     /// Stable identity, referenced by `ResourceMeta::group` and `parent`.
     pub key: &'static str,
-    /// Display label. Localization is the host's job: pass a translated label.
+    /// Display label, or an i18n key when the host wants it translated.
+    ///
+    /// The shell resolves this through the locale catalog and falls back to the
+    /// literal, so `"Sales"` renders as-is and `"nav.group.sales"` translates when
+    /// the host registers that key (for example with
+    /// `I18nController::with_overrides`).
     pub label: &'static str,
     /// Parent group key; `None` places the group at the top level.
     pub parent: Option<&'static str>,
@@ -27,6 +34,10 @@ pub struct NavGroup {
     pub order: i32,
     /// Whether the sidebar may collapse this group. `false` keeps it always open.
     pub collapsible: bool,
+    /// Resource names shown inside this group, in display order. Resources
+    /// listed by no group stay at the top level in declaration order; a resource
+    /// listed by several groups renders once, under the first declaration.
+    pub resources: &'static [&'static str],
 }
 
 impl NavGroup {
@@ -37,6 +48,7 @@ impl NavGroup {
             parent: None,
             order: 0,
             collapsible: true,
+            resources: &[],
         }
     }
 
@@ -55,6 +67,12 @@ impl NavGroup {
     /// Keeps the group permanently expanded (no disclosure control).
     pub const fn always_open(mut self) -> Self {
         self.collapsible = false;
+        self
+    }
+
+    /// Lists the group's resources, in display order.
+    pub const fn containing(mut self, resources: &'static [&'static str]) -> Self {
+        self.resources = resources;
         self
     }
 }
@@ -222,7 +240,8 @@ mod tests {
         const SALES: NavGroup = NavGroup::new("sales", "Sales").ordered(10);
         const DETAIL: NavGroup = NavGroup::new("detail", "Detail")
             .nested_under("sales")
-            .always_open();
+            .always_open()
+            .containing(&["customers"]);
 
         // Copied out of the const items so the assertions are ordinary runtime
         // checks (clippy rejects assertions on constant expressions).
@@ -232,6 +251,8 @@ mod tests {
         assert_eq!(sales.order, 10);
         assert_eq!(detail.parent, Some("sales"));
         assert!(!detail.collapsible);
+        assert_eq!(detail.resources, ["customers"]);
+        assert!(sales.resources.is_empty());
     }
 
     #[test]

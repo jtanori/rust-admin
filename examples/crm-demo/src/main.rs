@@ -1,8 +1,9 @@
 //! RustAdmin CRM workspace — a pure-Rust Leptos + WASM administration UI.
 
+use admin_core::i18n::TranslationOverrides;
 use admin_core::{
-    AdminResource, AuditAction, AuditStatus, NavAccess, NavAccessMap, NavGroup, ResourceMeta, Role,
-    RouteState, SharedProvider, UserIdentity,
+    AdminResource, AuditAction, AuditStatus, Locale, NavAccess, NavAccessMap, NavGroup,
+    ResourceMeta, Role, RouteState, SharedProvider, UserIdentity,
 };
 use admin_grid::DetailRenderer;
 use admin_leptos::{
@@ -81,36 +82,75 @@ fn path_for_route(route: &str) -> String {
     }
 }
 
-/// Sidebar groups. Resources opt in with `ResourceMeta::in_group`; entries that
-/// do not (`dashboard`) stay at the top level, which is the pre-grouping
-/// behaviour.
+/// Sidebar groups.
+///
+/// Membership is declared here (`containing`), not on `ResourceMeta`, so the
+/// resource list stays a plain list of identities. Labels are i18n keys resolved
+/// against the catalog with a verbatim fallback — `nav_group_overrides` supplies
+/// the translations, and a host that does not bother sees the key only if it
+/// registers none, so the keys below double as English fallbacks via the
+/// overrides table.
 fn nav_groups() -> Vec<NavGroup> {
     vec![
-        NavGroup::new("sales", "Sales").ordered(10),
-        NavGroup::new("catalog", "Catalog").ordered(20),
-        NavGroup::new("system", "System").ordered(30),
+        NavGroup::new("sales", "nav.group.sales")
+            .ordered(10)
+            .containing(&["customers", "orders"]),
+        NavGroup::new("catalog", "nav.group.catalog")
+            .ordered(20)
+            .containing(&["products", "categories"]),
+        NavGroup::new("system", "nav.group.system")
+            .ordered(30)
+            .containing(&["setup", "settings"]),
     ]
+}
+
+/// Demo translations for the group keys used by [`nav_groups`]. A real host would
+/// load these with its own locale files; the point here is that group labels go
+/// through the same catalog as the rest of the shell.
+fn nav_group_overrides() -> TranslationOverrides {
+    let mut overrides = TranslationOverrides::new();
+    let table = [
+        (Locale::EnUs, ["Sales", "Catalog", "System"]),
+        (Locale::DeDe, ["Vertrieb", "Katalog", "System"]),
+        (Locale::FrFr, ["Ventes", "Catalogue", "Système"]),
+        (Locale::EsEs, ["Ventas", "Catálogo", "Sistema"]),
+        (Locale::JaJp, ["営業", "カタログ", "システム"]),
+    ];
+    for (locale, [sales, catalog, system]) in table {
+        overrides.insert(
+            locale,
+            HashMap::from([
+                ("nav.group.sales".to_string(), sales.to_string()),
+                ("nav.group.catalog".to_string(), catalog.to_string()),
+                ("nav.group.system".to_string(), system.to_string()),
+            ]),
+        );
+    }
+    overrides
 }
 
 /// Navigation visibility for the active role.
 ///
-/// This is a convenience filter only: the demo's REST server still enforces the
-/// role on every request, and a role switch re-runs this signal so the sidebar
-/// and breadcrumbs refresh together.
-fn nav_access_for(user: Option<&UserIdentity>) -> NavAccessMap {
+/// Derived from the registered resource list rather than a hand-written allow
+/// list, so a resource scaffolded by `cargo admin` (which appends to the sidebar
+/// vec) appears without touching this function. Only `ADMIN_ONLY` is denied.
+///
+/// This is a convenience filter only: the REST router still authorizes every
+/// operation, and a role switch re-runs this signal so the sidebar and
+/// breadcrumbs refresh together.
+const ADMIN_ONLY: [&str; 2] = ["setup", "settings"];
+
+fn nav_access_for(resource_names: &[&'static str], user: Option<&UserIdentity>) -> NavAccessMap {
     let Some(user) = user else {
         // Session still loading: fail closed instead of flashing every route.
         return NavAccessMap::new();
     };
     let mut access = NavAccessMap::new();
-    for resource in ["dashboard", "customers", "products", "orders", "categories"] {
-        access.set(resource, NavAccess::Allowed);
-    }
-    let admin_only = matches!(user.role, Role::Admin);
-    for resource in ["setup", "settings"] {
+    for name in resource_names {
+        let allowed = matches!(user.role, Role::Admin) || !ADMIN_ONLY.contains(name);
         access.set(
-            resource,
-            if admin_only {
+            *name,
+            if allowed {
                 NavAccess::Allowed
             } else {
                 NavAccess::Denied
@@ -439,7 +479,8 @@ pub fn App() -> impl IntoView {
     });
 
     // ---- Contexts ---------------------------------------------------------
-    let i18n = provide_i18n(I18nController::from_preferences());
+    let i18n =
+        provide_i18n(I18nController::from_preferences().with_overrides(nav_group_overrides()));
     provide_context(provider);
     provide_context(auth);
     provide_context(audit);
@@ -648,14 +689,22 @@ pub fn App() -> impl IntoView {
 
     let resources = vec![
         ResourceMeta::new("dashboard", "Dashboard", "⊞"),
-        Customer::meta().in_group("sales").labeled_by("name"),
-        Product::meta().in_group("catalog"),
-        Order::meta().in_group("sales"),
-        Category::meta().in_group("catalog"),
-        ResourceMeta::new("setup", "Setup", "⚙").in_group("system"),
-        ResourceMeta::new("settings", "Settings", "⚙").in_group("system"),
+        Customer::meta(),
+        Product::meta(),
+        Order::meta(),
+        Category::meta(),
+        ResourceMeta::new("setup", "Setup", "⚙"),
+        ResourceMeta::new("settings", "Settings", "⚙"),
         // <admin:sidebar>
     ];
+    // Sidebar access decisions are derived from whatever the list above contains,
+    // so `cargo admin`'s scaffolded entries stay visible.
+    let resource_names = StoredValue::new(
+        resources
+            .iter()
+            .map(|meta| meta.name)
+            .collect::<Vec<&'static str>>(),
+    );
 
     let switch_role = move |role: Role| {
         auth.switch_role(role);
@@ -877,7 +926,9 @@ pub fn App() -> impl IntoView {
                     allow_role_switch=Signal::derive(move || boot.get() != AuthBoot::Session)
                     groups=nav_groups()
                     route=Signal::derive(move || RouteState::list(active_resource.get()))
-                    nav_access=Signal::derive(move || nav_access_for(auth.user.get().as_ref()))
+                    nav_access=Signal::derive(move || {
+                        nav_access_for(&resource_names.get_value(), auth.user.get().as_ref())
+                    })
                     version="v0.14"
                 >
                     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-900 px-8 py-2 font-mono text-xs text-zinc-200">
@@ -1045,10 +1096,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_history_index, history_restore_delta, nav_access_for, nav_groups,
-        parse_history_index, DeferredHistoryTarget, HistoryRestoreState, PopStateAction,
+        encode_history_index, history_restore_delta, nav_access_for, nav_group_overrides,
+        nav_groups, parse_history_index, DeferredHistoryTarget, HistoryRestoreState,
+        PopStateAction,
     };
-    use admin_core::{NavAccess, Role, UserIdentity};
+    use admin_core::{Locale, NavAccess, Role, UserIdentity};
 
     #[test]
     fn history_index_round_trips_and_computes_restore_deltas() {
@@ -1118,19 +1170,20 @@ mod tests {
 
     #[test]
     fn nav_access_hides_admin_only_routes_and_fails_closed_while_loading() {
-        let admin = nav_access_for(Some(&user(Role::Admin)));
+        let names = ["dashboard", "customers", "setup", "settings"];
+        let admin = nav_access_for(&names, Some(&user(Role::Admin)));
         assert!(admin.get("settings").is_allowed());
         assert!(admin.get("setup").is_allowed());
         assert!(admin.get("customers").is_allowed());
 
-        let viewer = nav_access_for(Some(&user(Role::Viewer)));
+        let viewer = nav_access_for(&names, Some(&user(Role::Viewer)));
         assert!(viewer.get("customers").is_allowed());
         assert_eq!(viewer.get("settings"), NavAccess::Denied);
         assert_eq!(viewer.get("setup"), NavAccess::Denied);
 
         // No session yet: nothing resolves, so the sidebar shows no routes
         // instead of flashing admin entries.
-        let loading = nav_access_for(None);
+        let loading = nav_access_for(&names, None);
         assert!(loading.is_empty());
         assert_eq!(loading.get("customers"), NavAccess::Unresolved);
     }
@@ -1141,5 +1194,31 @@ mod tests {
         let keys: Vec<&str> = groups.iter().map(|group| group.key).collect();
         assert_eq!(keys, ["sales", "catalog", "system"]);
         assert!(groups.iter().all(|group| group.parent.is_none()));
+        let mut seen = std::collections::BTreeSet::new();
+        for group in &groups {
+            for name in group.resources {
+                assert!(seen.insert(*name), "{name} is listed by two groups");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scaffolded_resource_is_visible_without_touching_the_access_map() {
+        // `cargo admin` appends to the sidebar vec; the access map is derived from
+        // it, so a brand-new resource must not resolve to Unresolved (hidden).
+        let names = ["dashboard", "invoices"];
+        let viewer = nav_access_for(&names, Some(&user(Role::Viewer)));
+        assert!(viewer.get("invoices").is_allowed());
+    }
+
+    #[test]
+    fn every_group_key_is_translated_in_each_locale() {
+        let overrides = nav_group_overrides();
+        for locale in Locale::ALL {
+            for key in ["nav.group.sales", "nav.group.catalog", "nav.group.system"] {
+                let value = admin_core::i18n::resolve_translation(locale, key, Some(&overrides));
+                assert_ne!(value, key, "{locale:?} is missing {key}");
+            }
+        }
     }
 }

@@ -7,8 +7,8 @@ use crate::badge::{Badge, BadgeVariant};
 use crate::breadcrumbs::{BreadcrumbLink, Breadcrumbs};
 use crate::i18n::{try_use_i18n, use_i18n, I18nController, LocalesMenuButton};
 use crate::navigation::{
-    breadcrumbs, build_tree, load_collapsed, save_collapsed, sidebar_rows, SidebarRow,
-    NAV_COLLAPSE_STORAGE_KEY,
+    build_tree, load_collapsed, resolve_breadcrumbs, save_collapsed, sidebar_rows,
+    translated_label, SidebarRow, NAV_COLLAPSE_STORAGE_KEY,
 };
 use crate::theme::toggle_dark_mode;
 use crate::toast::ToastController;
@@ -45,9 +45,9 @@ pub fn AppShell(
     /// [`I18nController`] is provided in context. Defaults to `true`.
     #[prop(optional, default = true)]
     show_locale_switcher: bool,
-    /// Sidebar groups declared by the host. Resources opt in with
-    /// [`ResourceMeta::in_group`]; undeclared resources stay at the top level, so
-    /// omitting `groups` keeps today's flat sidebar byte-for-byte.
+    /// Sidebar groups declared by the host, each listing its members with
+    /// [`NavGroup::containing`]. Resources listed by no group stay at the top
+    /// level, so omitting `groups` keeps today's flat sidebar byte-for-byte.
     #[prop(into, optional)]
     groups: Option<Vec<NavGroup>>,
     /// Route state that drives breadcrumbs and active-group expansion. When
@@ -72,6 +72,10 @@ pub fn AppShell(
     /// groups regardless of what is stored.
     #[prop(optional, default = true)]
     persist_nav_state: bool,
+    /// DOM id for the sidebar landmark, targeted by the mobile drawer's
+    /// `aria-controls`. Override it if two shells can render on one page.
+    #[prop(into, optional)]
+    sidebar_id: Option<String>,
     children: Children,
 ) -> impl IntoView {
     let provided_i18n = try_use_i18n();
@@ -87,6 +91,7 @@ pub fn AppShell(
             .collect::<Vec<(String, &'static str)>>(),
     );
 
+    let sidebar_id = sidebar_id.unwrap_or_else(|| "ra-app-sidebar".to_string());
     let groups = groups.unwrap_or_default();
     let stored_resources = StoredValue::new(resources);
     let stored_groups = StoredValue::new(groups);
@@ -113,14 +118,24 @@ pub fn AppShell(
             }
         });
     }
+    let persistence_warned = RwSignal::new(false);
     let toggle_group = Callback::new(move |key: String| {
         collapsed.update(|set| {
             if !set.remove(&key) {
                 set.insert(key);
             }
         });
-        if persist_nav_state {
-            save_collapsed(NAV_COLLAPSE_STORAGE_KEY, &collapsed.get_untracked());
+        if persist_nav_state
+            && !save_collapsed(NAV_COLLAPSE_STORAGE_KEY, &collapsed.get_untracked())
+            && !persistence_warned.get_untracked()
+        {
+            persistence_warned.set(true);
+            if let Some(toaster) = toaster {
+                toaster.warning(
+                    i18n.t_untracked("nav.resources"),
+                    "Group state updated for this session, but browser storage is unavailable — it may not survive a reload.",
+                );
+            }
         }
     });
     let rows =
@@ -155,7 +170,7 @@ pub fn AppShell(
     let crumbs = route.map(|route| {
         Signal::derive(move || {
             let route = route.get();
-            breadcrumbs(
+            resolve_breadcrumbs(
                 &route,
                 &stored_resources.get_value(),
                 &stored_groups.get_value(),
@@ -183,14 +198,16 @@ pub fn AppShell(
                     })
             }}
             <aside
-                id="ra-app-sidebar"
+                id=sidebar_id.clone()
                 class=move || {
                     format!(
-                        "fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 select-none flex-col justify-between border-r border-line bg-panel transition-transform duration-200 md:static md:z-auto md:translate-x-0 {}",
+                        "fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 select-none flex-col justify-between border-r border-line bg-panel transition-[transform,visibility] duration-200 md:static md:z-auto md:translate-x-0 md:visible {}",
                         if mobile_open.get() {
-                            "translate-x-0 shadow-2xl md:shadow-none"
+                            "visible translate-x-0 shadow-2xl md:shadow-none"
                         } else {
-                            "-translate-x-full md:translate-x-0"
+                            // `invisible` keeps the closed off-canvas drawer out
+                            // of the tab order and the accessibility tree.
+                            "invisible -translate-x-full"
                         },
                     )
                 }
@@ -240,6 +257,14 @@ pub fn AppShell(
                                     match row {
                                         SidebarRow::Group { group, depth, expanded } => {
                                             let style = indent(depth);
+                                            // `label` may be an i18n key; the same
+                                            // rule the breadcrumbs use decides
+                                            // whether it translates or shows as a
+                                            // literal.
+                                            let label = translated_label(
+                                                &|key| i18n.t(key),
+                                                group.label,
+                                            );
                                             if group.collapsible {
                                                 let key = group.key.to_string();
                                                 view! {
@@ -257,7 +282,7 @@ pub fn AppShell(
                                                             {if expanded { "▾" } else { "▸" }}
                                                         </span>
                                                         <span class="flex-1 truncate text-[10px] font-semibold uppercase tracking-wider text-subtle">
-                                                            {group.label}
+                                                            {label}
                                                         </span>
                                                     </button>
                                                 }
@@ -270,7 +295,7 @@ pub fn AppShell(
                                                     >
                                                         <span class="w-3 shrink-0" aria-hidden="true"></span>
                                                         <span class="flex-1 truncate text-[10px] font-semibold uppercase tracking-wider text-subtle">
-                                                            {group.label}
+                                                            {label}
                                                         </span>
                                                     </div>
                                                 }
@@ -360,7 +385,7 @@ pub fn AppShell(
                         <button
                             type="button"
                             class="-ml-1 shrink-0 cursor-pointer rounded-md p-1.5 text-subtle transition-colors hover:bg-muted hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus md:hidden"
-                            aria-controls="ra-app-sidebar"
+                            aria-controls=sidebar_id.clone()
                             aria-expanded=move || mobile_open.get().to_string()
                             aria-label=move || i18n.t("nav.menu")
                             on:click=move |_| mobile_open.update(|open| *open = !*open)

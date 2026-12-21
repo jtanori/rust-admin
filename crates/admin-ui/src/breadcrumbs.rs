@@ -1,5 +1,5 @@
 //! `<Breadcrumbs>` renders the trail resolved by
-//! [`crate::navigation::breadcrumbs`].
+//! [`crate::navigation::resolve_breadcrumbs`].
 //!
 //! Ancestors are links: an anchor when the host can produce an `href` (real
 //! path-based routing, so middle-click and copy-link work), otherwise a button
@@ -107,12 +107,10 @@ pub fn Breadcrumbs(
             <ol class="flex flex-wrap items-center gap-1.5 text-sm">
                 {move || {
                     let items = crumbs.get();
-                    let total = items.len();
                     items
                         .into_iter()
                         .enumerate()
                         .map(|(index, crumb)| {
-                            let is_last = index + 1 == total;
                             let separator = (index > 0)
                                 .then(|| {
                                     view! {
@@ -172,10 +170,7 @@ pub fn Breadcrumbs(
                             };
 
                             view! {
-                                <li
-                                    class="flex min-w-0 items-center gap-1.5"
-                                    data-current=is_last.to_string()
-                                >
+                                <li class="flex min-w-0 items-center gap-1.5">
                                     {separator}
                                     {content}
                                 </li>

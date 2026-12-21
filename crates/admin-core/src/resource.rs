@@ -93,63 +93,20 @@ pub struct ReferenceFieldMeta {
 
 /// Navigation metadata used by the app shell, breadcrumbs and command palette.
 ///
-/// The three original fields keep their meaning and [`ResourceMeta::new`] stays
-/// the three-argument constructor, so resources that do not opt into grouping keep
-/// today's flat sidebar placement. Grouping, ordering and record labels are
-/// additive const builders:
-///
-/// ```ignore
-/// const CUSTOMERS: ResourceMeta =
-///     ResourceMeta::new("customers", "Customers", "◍")
-///         .in_group("sales")
-///         .ordered(10)
-///         .labeled_by("name");
-/// ```
+/// This deliberately stays a three-field struct: sidebar grouping and ordering are
+/// navigation layout, declared by the host through [`crate::NavGroup`], not
+/// properties of the resource. That keeps the resource contract stable and makes
+/// it impossible for a resource to point at a group that does not exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceMeta {
     pub name: &'static str,
     pub label: &'static str,
     pub icon: &'static str,
-    /// Sidebar group key declared by the host's [`crate::NavGroup`] list. `None`
-    /// keeps the resource at the top level, which is the pre-grouping behaviour.
-    pub group: Option<&'static str>,
-    /// Order among siblings, lower first. Ties keep declaration order, so the
-    /// default `0` preserves today's appearance.
-    pub order: i32,
-    /// Field used as the record label in breadcrumbs (for example `"name"`).
-    /// Hosts read it to build [`crate::RecordRef::labeled`]; when absent,
-    /// breadcrumbs fall back to `#id`.
-    pub record_label_field: Option<&'static str>,
 }
 
 impl ResourceMeta {
     pub const fn new(name: &'static str, label: &'static str, icon: &'static str) -> Self {
-        Self {
-            name,
-            label,
-            icon,
-            group: None,
-            order: 0,
-            record_label_field: None,
-        }
-    }
-
-    /// Places the resource inside a host-declared group.
-    pub const fn in_group(mut self, group: &'static str) -> Self {
-        self.group = Some(group);
-        self
-    }
-
-    /// Sets the sibling order.
-    pub const fn ordered(mut self, order: i32) -> Self {
-        self.order = order;
-        self
-    }
-
-    /// Names the field that labels this resource's records in breadcrumbs.
-    pub const fn labeled_by(mut self, field: &'static str) -> Self {
-        self.record_label_field = Some(field);
-        self
+        Self { name, label, icon }
     }
 }
 
