@@ -25,13 +25,14 @@ Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolc
 ### Fresh-sandbox baseline (measured 2026-12-15, Debian 12, 2 vCPU, 4 GB)
 
 * **Installed:** `gcc`/`g++`/`make`, `node` 22, `npm`, `python3`, `git`, `gh`, `jq`. `sudo` is NOPASSWD.
-* **NOT installed:** `rustc`, `cargo`, `rustup`, `trunk`, `clang`, `lld`, `mold`, `pkg-config`, `cmake`, `docker`, `psql`, `sqlite3`, Chromium/Playwright. The platform prompt that claims these are available is wrong.
+* **NOT installed:** `rustc`, `cargo`, `rustup`, `trunk`, `clang`, `lld`, `mold`, `pkg-config`, `cmake`, `docker`, `psql`, `sqlite3`, Chromium/Playwright. The platform prompt that claims these are available is wrong — but a self-contained Chromium **is** reachable from npm, see the browser bullet below and the recipe's §2.10.
 * **Network allowlist (only these hosts work):** `github.com`, `codeload.github.com`, `api.github.com`, `registry.npmjs.org`, `pypi.org`.
 * **Blocked:** `sh.rustup.rs`, `static.rust-lang.org`, `crates.io`, `index.crates.io`, `static.crates.io`, `deb.debian.org` (so `apt-get` fails), and GitHub **release asset** downloads (`release-assets.githubusercontent.com`). `git clone https://github.com/...` and the GitHub API do work.
 * `tailwind.css` / demo assets: `cd examples/crm-demo && npm ci` works (npm registry is allowed).
 
 ### Other languages and prebuilt tools (the allowlist is enough)
 
+* **Browser (UI checks):** `eval "$(./scripts/sandbox_browser.sh --env)"` provisions a headless Chromium from npm (`@sparticuz/chromium` ships the binary plus the NSS/NSPR libs it needs) and exports `LD_LIBRARY_PATH` + `CHROMIUM_PATH`; drive it with `puppeteer-core`. `apt` and `playwright install` stay blocked. Recipe, verified version, false-negative traps and limits: [`docs/src/recipes/agent-sandbox-toolchain.md`](docs/src/recipes/agent-sandbox-toolchain.md) §2.10.
 * **C/C++:** `gcc`/`g++`/`make` are preinstalled. No `clang`/`lld`/`cmake` via apt, but `pip install ziglang cmake ninja` gives Zig 0.17 (full `zig cc` / `zig c++` cross-compiler, incl. `-target wasm32-freestanding`) plus CMake 4.5 and Ninja 1.13 in a venv. The `zig` binary lives at `<venv>/lib/python*/site-packages/ziglang/zig`; use `python -m ziglang cc ...`.
 * **Rust-written tools without a Rust compiler:** install from PyPI (`ruff`, `uv`, `maturin`, `cryptography`, `pydantic-core`, `polars`, `tokenizers`) or npm (`esbuild`, `@biomejs/biome`, `@swc/core`, `lightningcss`).
 * **Cargo deps:** `path = ...` works; `git = "https://github.com/..."` works **only if the crate (and its transitive graph) has no crates.io dependencies** (Cargo still resolves the whole graph against crates.io). Verified with `cfg-if`; `serde` from git fails on resolution.
@@ -45,6 +46,7 @@ Full write-up, evidence, and workarounds: [`docs/src/recipes/agent-sandbox-toolc
 | `cargo metadata --no-deps --offline` | ✅ |
 | `cargo check/test/clippy --workspace` | ✅ **once the bootstrap has fetched `origin/sandbox-vendor`** (it exists on `main`; see below) — run the bootstrap, then add `--offline`. Without the branch ❌: `Cargo.lock` needs 336 crates from crates.io → `SSL connect error`. |
 | `trunk build` / `trunk serve`, `mdbook build docs`, `cargo nextest` | ✅ with the branch (`bin.tar.gz` supplies `trunk` 0.22.2, `wasm-bindgen` 0.2.130, `wasm-bindgen-test-runner`, `mdbook` 0.5.4, `cargo-nextest` 0.9.152); otherwise ❌ — not installable here (crates.io + GitHub releases blocked) |
+| Look at a rendered page / verify UI behaviour | ✅ via npm: `eval "$(./scripts/sandbox_browser.sh --env)"` provisions Chromium 158 + `puppeteer-core` (~74 MB in `/tmp`, not persisted, ~30 s cold). Not available in CI — no browser job exists. |
 | `scripts/verify.sh` (the acceptance gate) | ✅ **in-sandbox, offline**, after the bootstrap fetched `sandbox-vendor` (`CARGO_NET_OFFLINE=true ./scripts/verify.sh`): fmt → clippy → test → wasm32 check → `mdbook build docs` (mdbook is skipped with a note if not on `PATH`). CI (`.github/workflows/ci.yml`) also runs it on `ubuntu-latest`, plus a dedicated `mdbook build` job. |
 
 ### Vendored crates and prebuilt tools (optional `sandbox-vendor` branch)

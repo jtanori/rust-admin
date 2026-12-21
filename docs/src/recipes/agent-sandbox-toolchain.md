@@ -4,13 +4,15 @@
 > sandbox and similar locked-down containers. **Verdict:** this environment
 > **can** compile and run Rust — but only after you install a toolchain yourself
 > from npm, and it **cannot** resolve the workspace's crates.io dependencies.
+> It **can**, however, run a real headless browser for UI checks — also from npm
+> (§2.10), even though `apt` and the Playwright CDN are blocked.
 > Read this before concluding "Rust doesn't work here."
 >
 > **Scope:** everything here is for **restricted environments**. On a normal dev
 > machine or CI runner (crates.io reachable) nothing in this page applies — use
-> `rustup`, `cargo install`, `trunk` as usual. Both scripts auto-detect the
+> `rustup`, `cargo install`, `trunk` as usual. The scripts here auto-detect the
 > environment (see [§2.2](#22-one-line-bootstrap)) and turn into no-ops when
-> crates.io is reachable.
+> their prerequisites are already available.
 
 The core sandbox/network constraints below were measured on 2026-12-15
 (Debian 12, 2 vCPU, 4 GB RAM, kernel 6.1). The bootstrap and `sandbox-vendor`
@@ -46,9 +48,14 @@ CARGO_NET_OFFLINE=true ./scripts/verify.sh           # full gate, ~4 min cold
 ( cd examples/crm-demo && npm ci && trunk build --release )   # npm ci: tailwind hook; trunk from bin.tar.gz
 mdbook build docs                                    # mdbook comes from bin.tar.gz
 
-# 4. What still does NOT work — do not burn time on it:
+# 4. A real browser, for looking at UI instead of guessing (npm, §2.10)
+eval "$(./scripts/sandbox_browser.sh --env)"   # LD_LIBRARY_PATH + CHROMIUM_PATH
+"$CHROMIUM_PATH" --version                     # Chromium 158.0.8127.0
+
+# 5. What still does NOT work — do not burn time on it:
 cargo check --workspace          # WITHOUT the branch (unreachable crates.io) → TLS connect error
 cargo install X                  # crates.io blocked; tools come from bin.tar.gz instead
+playwright install               # Playwright's CDN is blocked; use §2.10 instead
 ```
 
 **Never install Rust with `rustup` or `apt` in this sandbox** — see [§3](#3-what-is-blocked-and-why).
@@ -68,7 +75,8 @@ match the sandbox. Measured facts:
 | `apt` / `deb.debian.org` | `sudo apt-get install ...` works | **blocked** (`sudo` exists and is NOPASSWD, but apt cannot connect; no cached indexes) |
 | GitHub **release assets** | — | **blocked** (`github.com/.../releases/download/...` returns 302 to `release-assets.githubusercontent.com`, which is blocked; `raw.githubusercontent.com` and `objects.githubusercontent.com` are blocked too) |
 | GitHub **API + git clone + codeload** | — | **reachable** (`gh`, `git clone https://github.com/...`, tarballs via `codeload.github.com`) |
-| PostgreSQL / SQLite / Playwright / Chromium / Docker | "already working" | **not installed** |
+| PostgreSQL / SQLite / Docker | "already working" | **not installed** (no `apt`, no service, no drivers) |
+| Chromium / Playwright | "already working" | **not installed**, and Playwright's CDN is blocked — but a self-contained Chromium **is** reachable from npm (§2.10) |
 | `gcc` 12.2, `g++`, `make`, `ld` (GNU binutils 2.40) | build-essential | present — enough to link Rust binaries against glibc |
 | `node` 22, `npm` 10.9, `python3` 3.11, `git`, `gh`, `jq` | — | present |
 | Resources | — | 2 vCPU, ~3.9 GB RAM, ~16 GB free disk, no swap |
@@ -465,6 +473,96 @@ the wasm32 check, and `mdbook build docs`. The phase-0 audit's extra `cargo
 metadata --locked --no-deps` and `cargo check --locked --workspace --all-targets`
 also passed.
 
+### 2.10 A real browser for UI checks (Chromium from npm)
+
+Reading component source is not the same as looking at a rendered page, and this
+sandbox used to offer no way to do the latter: no browser is preinstalled, `apt`
+cannot reach `deb.debian.org`, and Playwright's download host is blocked. The npm
+registry — which *is* on the allowlist — carries a self-contained build:
+`@sparticuz/chromium` ships the Chromium binary **plus** the NSS/NSPR/Expat shared
+objects it links against, so no system libraries are needed beyond glibc.
+
+```bash
+# From the repo root. Provisions ~74 MB into /tmp and exports what you need.
+eval "$(./scripts/sandbox_browser.sh --env)"   # LD_LIBRARY_PATH + CHROMIUM_PATH
+"$CHROMIUM_PATH" --version                     # Chromium 158.0.8127.0
+```
+
+What the script does, and why each step is necessary:
+
+| Step | Detail |
+| :--- | :--- |
+| Package | `@sparticuz/chromium` (verified: `158.0.1`) + `puppeteer-core` (verified: `26`) from `registry.npmjs.org` |
+| Binary | `bin/chromium.br` — Brotli-compressed headless Chromium; decompressed with node's `zlib.brotliDecompressSync` (there is no `brotli` CLI here) |
+| Libraries | `bin/al2023.tar.br` → `libnss3`, `libnssutil3`, `libnspr4`, `libplc4`, `libplds4`, `libsoftokn3`, `libfreebl3`, `libexpat` (Amazon Linux 2023 build; runs fine on this Debian 12 image) |
+| `LD_LIBRARY_PATH` | Without it the binary dies with `libnspr4.so: cannot open shared object file` — this is the one step people get wrong |
+| Guard | The script fails unless `ldd` reports **0** missing libraries *and* `--version` runs |
+| Location | `$BROWSER_DIR`, default `/tmp/rust-admin-browser` — outside the repo, **not persisted** across sandbox snapshots |
+| Idempotent | A warm directory is a ~0 s no-op; `--force` reinstalls; a system Chrome/Chromium on `PATH` wins and nothing is downloaded |
+
+Drive it with `puppeteer-core` (a pure-JS client — no browser download, unlike the
+`puppeteer` package):
+
+```js
+// /tmp/probe.cjs  (CommonJS so NODE_PATH applies; ESM ignores it)
+const puppeteer = require('puppeteer-core');
+
+(async () => {
+  const browser = await puppeteer.launch({
+    executablePath: process.env.CHROMIUM_PATH,
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+  });
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1360, height: 900 });
+  await page.goto('http://127.0.0.1:8080/orders', { waitUntil: 'networkidle2' });
+  await new Promise((r) => setTimeout(r, 1500));         // let Leptos hydrate
+  console.log(await page.$$eval('header nav[aria-label] li', (els) =>
+    els.map((el) => el.innerText.replace(/\s+/g, ' ').trim())));
+  await browser.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+```
+
+```bash
+NODE_PATH=/tmp/rust-admin-browser/node_modules node /tmp/probe.cjs
+```
+
+Three things that produce false results if you skip them:
+
+* **Use real input.** `page.mouse.click(x, y)` (or `page.keyboard.press`) exercises
+  the actual listeners; `element.click()` inside `page.evaluate` does not reproduce
+  pointer behaviour and once produced a false negative on a `<summary>`/disclosure
+  widget.
+* **Wait for hydration.** A Leptos page is an empty shell until the wasm module
+  boots: `waitUntil: 'networkidle2'` plus a short sleep. Assertions that run too
+  early see an unstyled, event-less DOM.
+* **Icon glyphs pollute `innerText`.** Read `textContent` of leaf nodes, or strip
+  `aria-hidden="true"` subtrees, before comparing labels.
+
+This is how #13's navigation work was checked: `trunk build` of `examples/crm-demo`,
+served as static files, and 24 scripted DOM/behaviour checks (grouped sidebar,
+`aria-expanded`, `aria-current`, collapse persistence, deep-link expansion,
+breadcrumbs, role-based hiding, mobile drawer) — the evidence quoted in PR #114.
+Re-verified on 2026-12-21 with a fresh `$BROWSER_DIR` from this script: `/orders`
+renders `Workspace / Sales / Orders`, and clicking `CATALOG` collapses it while
+`SALES` stays open because the active route is inside it.
+
+**Limits — do not fight these:**
+
+* `playwright install` still cannot work (its CDN is blocked), and
+  `@playwright/browser-chromium` is a stub that downloads at install time. This
+  recipe is independent of Playwright.
+* `bin/fonts.tar.br` and `bin/swiftshader.tar.br` are not extracted: fonts only
+  matter for pixel-accurate screenshots, swiftshader only for WebGL.
+* Nothing here is persisted: the binary and the driver live in `/tmp`, so re-run
+  the script in every new sandbox session (~30 s cold, ~0 s warm).
+* **There is no CI job and deliberately no committed smoke test.** A script that
+  needs a locally provisioned browser would never run in CI, and a test that never
+  runs is worse than no test. What belongs in the repo are the pure helpers the
+  checks would drive (for `admin-ui` that is `navigation.rs`, `breadcrumbs.rs`,
+  etc.); the browser is for *verifying* them by hand. The better long-term home for
+  component behaviour is the `wasm-bindgen-test` harness tracked in #110 — a
+  runnable browser is what makes that harness useful locally.
+
 ## 3. What is blocked, and why
 
 The failures below are what happens on a **bare sandbox** (no `sandbox-vendor`
@@ -537,6 +635,11 @@ cd /tmp && printf 'fn main(){println!("ok");}\n' > t.rs && rustc t.rs -o t && ./
 printf '#[no_mangle] pub extern "C" fn add(a:i32,b:i32)->i32{a+b}\n' > w.rs
 rustc --target wasm32-unknown-unknown --crate-type=cdylib -O w.rs -o w.wasm && ls -l w.wasm
 
+# Browser (UI checks) — see §2.10
+eval "$(./scripts/sandbox_browser.sh --env)"
+"$CHROMIUM_PATH" --version                                   # Chromium 158.0.8127.0
+ldd "$CHROMIUM_PATH" | grep -c 'not found'                   # 0
+
 # Network allowlist
 for u in https://github.com https://codeload.github.com https://api.github.com \
          https://registry.npmjs.org https://pypi.org \
@@ -564,6 +667,8 @@ the rest `200`); the remaining hosts exit 35 (TLS) or 52/000.
 | Run the workspace tests / clippy / trunk | run the bootstrap first: branch artifacts make `verify.sh`, `trunk build` and `mdbook build` work offline (add `--offline`). Without the branch, state that it could not run. |
 | Install a CLI tool | only if it is on npm (registry) or PyPI; no `cargo install`, no `apt`, no GitHub release binaries |
 | Tailwind CSS | `cd examples/crm-demo && npm ci` works |
+| Look at a rendered page / verify UI behaviour | `eval "$(./scripts/sandbox_browser.sh --env)"`, then drive it with `puppeteer-core` (§2.10). Do not claim UI behaviour from source reading alone. |
 
-See also: [`scripts/bootstrap_rust_npm.sh`](../../../scripts/bootstrap_rust_npm.sh)
-and the root [`AGENTS.md`](../../../AGENTS.md).
+See also: [`scripts/bootstrap_rust_npm.sh`](../../../scripts/bootstrap_rust_npm.sh),
+[`scripts/sandbox_browser.sh`](../../../scripts/sandbox_browser.sh) and the root
+[`AGENTS.md`](../../../AGENTS.md).
