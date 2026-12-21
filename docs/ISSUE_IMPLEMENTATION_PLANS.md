@@ -151,6 +151,87 @@ Per `docs/RECONCILIATION.md` (M4), `docs/ADD-06.md` §7, and enterprise coverage
 - Breadcrumbs derive from the current route state (resource, list/show/create/edit view, record). Resource labels use metadata/i18n; record crumb uses a configured label field, then a safe ID fallback. Links lead to resource list and parent views; the current crumb is not a link.
 - Sidebar permission filtering is a convenience only. Resolve against the shared RBAC context; while permission state is unresolved, keep entries hidden or non-actionable to avoid flashing restricted routes, then hide definitively denied entries. Backend authorization remains authoritative.
 
+### Refinement (2026-12-21, from the current tree)
+
+#13 has no child issues; it is one issue with one PR. The proposal above predates
+the shipped shell, so these are the concrete contracts it needs. They resolve the
+two open questions: how #57 plugs in without duplicating policy, and how a
+view/record route state exists at all in a codebase whose only route key is the
+resource.
+
+**Where things live**
+
+| Concern | Module | Notes |
+| :--- | :--- | :--- |
+| `NavGroup`, `RouteState`/`RouteView`/`RecordRef`, `NavAccess`/`NavAccessMap` | `admin-core::navigation` | shared by hosts, shell, and #57's engine |
+| optional `group`/`order`/`record_label_field` on `ResourceMeta` | `admin-core::resource` | const builders; `ResourceMeta::new` unchanged |
+| tree building, ordering, active-ancestor expansion, access filtering, breadcrumb resolution | `admin-ui::navigation` | pure functions, unit-tested without a DOM |
+| `<Breadcrumbs>` | `admin-ui::breadcrumbs` | renders resolved crumbs |
+| grouped sidebar, collapse state, mobile drawer, header | `admin-ui::app_shell` | all new props optional |
+
+**Decisions**
+
+- `ResourceMeta::new` keeps its three-argument form and zero-value defaults
+  (`group: None`, `order: 0`, `record_label_field: None`). Grouping, ordering and
+  record labels are opt-in through const builders (`.in_group("sales")`,
+  `.ordered(10)`, `.labeled_by("name")`), so every existing resource keeps today's
+  flat placement and appearance byte-for-byte.
+- Groups are declared once by the host (`AppShell::groups`), not repeated on every
+  resource. A resource may name a group that is not declared: it stays at the top
+  level rather than disappearing. Duplicate group keys keep the first declaration.
+  Unknown parents and cycles promote the offending group to the root; nothing is
+  silently dropped and nothing can loop.
+- Groups with no visible descendants are pruned. Resources stay in declaration
+  order unless `order` says otherwise (stable sort, ties keep declaration order).
+- Rendering keeps a recursive tree model but renders *flattened rows* (group rows
+  and indented resource rows). Leptos cannot recurse through `impl IntoView`
+  without boxing every level, and `admin-ui` has no wasm component-test harness
+  (#110), so the recursion lives in tested pure functions and the DOM stays simple.
+  Disclosure buttons carry `aria-expanded`; the active resource carries
+  `aria-current="page"`; group rows are native `<button>`s (keyboard-operable).
+  `aria-controls` is deliberately omitted because the flattened list has no child
+  container to point at.
+- Expansion is URL-derived first: every ancestor group of the active resource is
+  open regardless of stored collapse state, so a deep link can never hide the
+  active page. Manual collapse state persists best-effort per browser under a
+  versioned `localStorage` key (the `guided_tour` pattern), never in the shared
+  preferences machinery (#65).
+- Breadcrumbs need route state that the framework does not have yet: hosts pass
+  `RouteState { resource, view }` with `RouteView::{List, Show(RecordRef),
+  Create, Edit(RecordRef)}`. `RecordRef::display_label` returns the label read from
+  the resource's `record_label_field`, else `#id`, so arbitrary URL segments are
+  never used as labels. Ancestors are links (anchors when the host supplies
+  `href_for_resource`, otherwise buttons using the existing navigation callback);
+  the current crumb is text with `aria-current="page"`. When no route is supplied
+  the header keeps today's workspace/resource line.
+- Permission filtering consumes decisions, it never evaluates roles: hosts pass
+  `Signal<NavAccessMap>`; `Unresolved` is hidden (no flash of a route the user
+  cannot use), `Denied` is hidden, `Allowed` is shown, and an absent map means
+  "show everything" (today's behaviour). #57's engine produces the map; #13 only
+  defines the consumption contract, so no policy logic is duplicated. Breadcrumbs
+  are not filtered: the backend is authoritative and a direct request still
+  renders.
+- New i18n keys (`nav.menu`, `nav.breadcrumb`, `breadcrumb.create`,
+  `breadcrumb.edit`, `breadcrumb.show`) are added to all five catalogs, with a
+  test that every locale resolves them. Host-supplied resource and group labels
+  are used verbatim (the existing `localized_builtin_nav` rule stays for the three
+  built-in keys).
+
+**Test matrix** (pure functions unless noted)
+
+nested groups · sibling order and stable ties · empty-group pruning · undeclared
+group keeps the resource at the root · duplicate group keys · unknown parent ·
+parent cycle · access filtering (`Allowed`/`Denied`/`Unresolved`/absent map) ·
+role change rebuild · active ancestor path on deep link and after navigation ·
+collapsed group hides children unless active · non-collapsible group always open ·
+persisted-collapse encode/decode and version/corruption fallback · breadcrumbs for
+list/show/create/edit, missing resource, missing/blank record label, and the
+`#id` fallback · current crumb not a link · i18n keys present in all locales.
+
+**Non-goals for this PR:** router replacement (the issue forbids it), record-route
+implementation inside the demo, server-side navigation policy, and persisting
+group order per user.
+
 ## Implementation plan
 
 1. Extend existing route/resource metadata with optional group hierarchy/order and breadcrumb label information using defaults that preserve current resources.

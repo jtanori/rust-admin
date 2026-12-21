@@ -1,7 +1,8 @@
 //! RustAdmin CRM workspace — a pure-Rust Leptos + WASM administration UI.
 
 use admin_core::{
-    AdminResource, AuditAction, AuditStatus, ResourceMeta, Role, SharedProvider, UserIdentity,
+    AdminResource, AuditAction, AuditStatus, NavAccess, NavAccessMap, NavGroup, ResourceMeta, Role,
+    RouteState, SharedProvider, UserIdentity,
 };
 use admin_grid::DetailRenderer;
 use admin_leptos::{
@@ -78,6 +79,45 @@ fn path_for_route(route: &str) -> String {
         "dashboard" => "/".to_string(),
         other => format!("/{other}"),
     }
+}
+
+/// Sidebar groups. Resources opt in with `ResourceMeta::in_group`; entries that
+/// do not (`dashboard`) stay at the top level, which is the pre-grouping
+/// behaviour.
+fn nav_groups() -> Vec<NavGroup> {
+    vec![
+        NavGroup::new("sales", "Sales").ordered(10),
+        NavGroup::new("catalog", "Catalog").ordered(20),
+        NavGroup::new("system", "System").ordered(30),
+    ]
+}
+
+/// Navigation visibility for the active role.
+///
+/// This is a convenience filter only: the demo's REST server still enforces the
+/// role on every request, and a role switch re-runs this signal so the sidebar
+/// and breadcrumbs refresh together.
+fn nav_access_for(user: Option<&UserIdentity>) -> NavAccessMap {
+    let Some(user) = user else {
+        // Session still loading: fail closed instead of flashing every route.
+        return NavAccessMap::new();
+    };
+    let mut access = NavAccessMap::new();
+    for resource in ["dashboard", "customers", "products", "orders", "categories"] {
+        access.set(resource, NavAccess::Allowed);
+    }
+    let admin_only = matches!(user.role, Role::Admin);
+    for resource in ["setup", "settings"] {
+        access.set(
+            resource,
+            if admin_only {
+                NavAccess::Allowed
+            } else {
+                NavAccess::Denied
+            },
+        );
+    }
+    access
 }
 
 const HISTORY_INDEX_PREFIX: &str = "ra-nav-idx:";
@@ -608,12 +648,12 @@ pub fn App() -> impl IntoView {
 
     let resources = vec![
         ResourceMeta::new("dashboard", "Dashboard", "⊞"),
-        Customer::meta(),
-        Product::meta(),
-        Order::meta(),
-        Category::meta(),
-        ResourceMeta::new("setup", "Setup", "⚙"),
-        ResourceMeta::new("settings", "Settings", "⚙"),
+        Customer::meta().in_group("sales").labeled_by("name"),
+        Product::meta().in_group("catalog"),
+        Order::meta().in_group("sales"),
+        Category::meta().in_group("catalog"),
+        ResourceMeta::new("setup", "Setup", "⚙").in_group("system"),
+        ResourceMeta::new("settings", "Settings", "⚙").in_group("system"),
         // <admin:sidebar>
     ];
 
@@ -835,6 +875,9 @@ pub fn App() -> impl IntoView {
                         request_nav.run(PendingNav::Logout);
                     })
                     allow_role_switch=Signal::derive(move || boot.get() != AuthBoot::Session)
+                    groups=nav_groups()
+                    route=Signal::derive(move || RouteState::list(active_resource.get()))
+                    nav_access=Signal::derive(move || nav_access_for(auth.user.get().as_ref()))
                     version="v0.14"
                 >
                     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-900 px-8 py-2 font-mono text-xs text-zinc-200">
@@ -1002,9 +1045,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_history_index, history_restore_delta, parse_history_index, DeferredHistoryTarget,
-        HistoryRestoreState, PopStateAction,
+        encode_history_index, history_restore_delta, nav_access_for, nav_groups,
+        parse_history_index, DeferredHistoryTarget, HistoryRestoreState, PopStateAction,
     };
+    use admin_core::{NavAccess, Role, UserIdentity};
 
     #[test]
     fn history_index_round_trips_and_computes_restore_deltas() {
@@ -1064,5 +1108,38 @@ mod tests {
         assert!(state.defer_if_restoring("products", Some(2)));
         assert_eq!(state.on_popstate(Some(0)), PopStateAction::HandleUser);
         assert_eq!(state, HistoryRestoreState::default());
+    }
+
+    fn user(role: Role) -> UserIdentity {
+        let mut user = UserIdentity::demo_admin();
+        user.role = role;
+        user
+    }
+
+    #[test]
+    fn nav_access_hides_admin_only_routes_and_fails_closed_while_loading() {
+        let admin = nav_access_for(Some(&user(Role::Admin)));
+        assert!(admin.get("settings").is_allowed());
+        assert!(admin.get("setup").is_allowed());
+        assert!(admin.get("customers").is_allowed());
+
+        let viewer = nav_access_for(Some(&user(Role::Viewer)));
+        assert!(viewer.get("customers").is_allowed());
+        assert_eq!(viewer.get("settings"), NavAccess::Denied);
+        assert_eq!(viewer.get("setup"), NavAccess::Denied);
+
+        // No session yet: nothing resolves, so the sidebar shows no routes
+        // instead of flashing admin entries.
+        let loading = nav_access_for(None);
+        assert!(loading.is_empty());
+        assert_eq!(loading.get("customers"), NavAccess::Unresolved);
+    }
+
+    #[test]
+    fn demo_groups_place_each_resource_once() {
+        let groups = nav_groups();
+        let keys: Vec<&str> = groups.iter().map(|group| group.key).collect();
+        assert_eq!(keys, ["sales", "catalog", "system"]);
+        assert!(groups.iter().all(|group| group.parent.is_none()));
     }
 }
