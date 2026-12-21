@@ -445,10 +445,21 @@ pub fn AppShell(
 
                         <button
                             type="button"
-                            class="inline-flex cursor-pointer items-center gap-2 rounded-md border border-line bg-panel px-3 py-1.5 text-xs font-medium transition-colors hover:bg-muted"
+                            class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted sm:gap-2 sm:px-3"
                             on:click=move |_| on_open_audit.run(())
                         >
-                            <span>{move || format!("◴ {}", i18n.t("shell.audit_log"))}</span>
+                            <span class="whitespace-nowrap">
+                                <span aria-hidden="true">"◴ "</span>
+                                // The label is dropped on narrow screens (the count
+                                // and the icon keep the control identifiable) so the
+                                // header stays on one line beside the drawer trigger.
+                                <span class="hidden sm:inline">
+                                    {move || i18n.t("shell.audit_log")}
+                                </span>
+                                <span class="sr-only sm:hidden">
+                                    {move || i18n.t("shell.audit_log")}
+                                </span>
+                            </span>
                             <span class="rounded-full bg-ink px-1.5 py-0.5 font-mono text-[10px] text-surface">
                                 {move || i18n.format_count(audit_count.get() as u64)}
                             </span>

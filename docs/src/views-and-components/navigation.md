@@ -90,7 +90,10 @@ RouteState::edit("customers", RecordRef::new("7"))       // … / Edit / #7
 * The record crumb uses the label you pass in `RecordRef::labeled` — normally read
   from the resource's `record_label_field`. When the label is missing or blank it
   falls back to `#id`, never to a URL segment.
-* Ancestors are links; the last crumb is text with `aria-current="page"`.
+* Crumbs that have a navigation target are links (the resource crumb on
+  show/create/edit routes); `Workspace` and group crumbs are labels because no
+  route is defined for them. The last crumb is always text with
+  `aria-current="page"`.
 * With `href_for_resource` set, ancestors render as real anchors (middle-click and
   copy-link work). Without it they are buttons that call `on_select_resource`.
 * Without `route`, the header keeps the compact `Workspace / <resource>` line.
